@@ -173,16 +173,31 @@ Every item of this group has shipped.
   `web/views/<tab>` for the four tabs Setup, Dashboard, Benchmark and Logs.
   The old hash names still open their new tab.
 
-## The next dashboard
+## Direction: ROCm host check, multi-engine ops, modular benchmarks
 
-The design of the new dashboard is written down: the shell, the tokens, the
-eight tabs, the copy of every state and the wireframes are in
-[design-dashboard.md](design-dashboard.md) and in [design/](design/).
+- **Host ROCm readiness without forced vLLM builds.** `bernie doctor --rocm`
+  verifies OS, GPU, kernel, topology/P2P and ROCm without requiring a local
+  Python vLLM venv. Container mode is the default for recipes that ship an
+  image.
+- **Discovery-first multi-engine support.** `bernie attach [--scan]`,
+  `bernie status`, `bernie dash`, and `bernie up` detect already running
+  `hix2`, `radiance`, `vllm-rdna`, `llama.cpp`, and generic OpenAI-compatible
+  servers (processes, containers, and listening ports). `/metrics` is optional
+  on attach.
+- **Native `hix2` and `radiance` metrics priority.** Prometheus scraping
+  checks `hix2_` and `radiance:` prefixes before `vllm:` compatibility
+  metrics, surfaces live decode rates, KV blocks, radix hits, step breakdowns,
+  and adaptive speculation in CLI and Dashboard.
+- **Modular benchmarks and result import.** `bernie bench import` /
+  `POST /api/bench/import` and `bernie bench eval import` /
+  `POST /api/eval/import` let external benchmark suites store results for
+  comparison and visualization in the Dashboard.
 
-The shell has shipped: the eight tabs of design §2.2 open from their hash
-routes, the old routes land on their new tab, every tab has one primary
-action, and no tab scrolls sideways at 390 px (checked 2026-10-31 in the
-demo, light and dark, 1280 and 390 px).
+## Dashboard status
+
+The dashboard lands on `#dashboard` and holds nine tabs (`Dashboard`, `Chat`,
+`Benchmark`, `Quality`, `GPU links`, `Fleet`, `Logs`, `Tools`, `Setup`).
+`dashboard/README.md` is the contract for the UI and its published globals.
 
 The design of the dashboard and parts of its markup and CSS come from
 [CrispyGinger's vllm-rdna-dash](https://github.com/crispyging/vllm-rdna-dash),
@@ -193,12 +208,7 @@ under its Apache-2.0 licence. Each adapted file says so in its header.
 These add surface without helping first-run success. Reopen only with a
 concrete user request.
 
-- Dashboard chat page. The `chat` command covers the check. The page is
-  deferred, not cancelled: its sketch is in
-  [design-dashboard.md](design-dashboard.md) §10, and the Dashboard tab
-  carries a one-prompt `Try it` box meanwhile.
 - `connect --write` and self-check. Print-only first.
-- Demo mode for the dashboard.
 - "Did you mean" suggestions beyond what the flag parser prints.
 - A separate privacy page. The spec's "files and paths" section covers it.
 - Download byte counts in plans. Progress words cover the wait.
@@ -206,7 +216,10 @@ concrete user request.
 
 ## What bernie keeps as its own
 
-- It runs vLLM, with tensor-parallel across cards, topology and P2P tools.
-- Recipes are plain YAML that anyone can add.
-- CLI first. The dashboard is a view of the same data.
-- It never becomes an inference engine. Engine work goes to the fork.
+- Host GPU, ROCm, topology and P2P checks.
+- Discovery, attach and live monitoring for `hix2`, `radiance`, `vllm-rdna`,
+  `llama.cpp` and other OpenAI-compatible servers.
+- Modular benchmark launching, importing and visualization.
+- Recipes as plain YAML that anyone can add.
+- CLI first. The dashboard and MCP server are views over the same Go packages.
+- It never becomes an inference engine. Engine work stays in its own repo.

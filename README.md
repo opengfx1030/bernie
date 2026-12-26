@@ -1,11 +1,15 @@
 # bernie
 
-Run vLLM on AMD ROCm GPUs without the guesswork.
+Check your AMD ROCm host, detect and monitor running inference engines, and
+keep benchmarks modular.
 
-bernie is one static binary. It checks your machine, tells you what is
-missing, installs the stack, starts vLLM from a recipe, applies tuning,
-benchmarks the server and shows it all in a web dashboard. Every feature is a
-CLI command with `--json` output, so scripts and AI agents can drive it.
+bernie is one static binary. It verifies GPU, driver, topology and ROCm
+readiness without forcing a vLLM build from scratch. It discovers and attaches
+running servers (`hix2`, `radiance`, `vllm-rdna`, `llama.cpp`, or any
+OpenAI-compatible endpoint) with native Prometheus metrics prioritized for
+`hix2` and `radiance`. It also runs or imports speed and quality benchmarks
+and visualizes everything in a web dashboard. Every feature is a CLI command
+with `--json` output, so scripts and AI agents can drive it.
 
 What happens on `bernie up`:
 
@@ -107,15 +111,16 @@ Stop and inspect runs with `bernie ps`, `bernie logs -f`, `bernie stop`.
 |---|---|
 | `bernie` (`status`) | Overview of the host and the next command to type. |
 | `up` | The whole path in one command, with one confirmation. |
-| `doctor` | Checks GPU access, ROCm, libraries, Python venv, containers, resources, tuning. `--log`/`--run` explain a failed vLLM log. |
+| `doctor` | Checks GPU access, ROCm, libraries, Python venv, containers, resources, tuning. `--rocm` checks host GPU/ROCm readiness only. `--log`/`--run` explain a failed vLLM log. |
 | `hw`, `topo` | GPU inventory; PCIe tree, link classes (PIX/PXB/PHB/SYS), P2P, bandwidth. |
-| `setup plan\|apply` | Ordered install steps for this host. Never runs `sudo`. |
+| `attach` | Detect and attach already running inference servers (`hix2`, `radiance`, `vllm`, `llama.cpp`, OpenAI-compatible). `--scan` lists them without recording. |
+| `setup plan\|apply` | Ordered install steps for this host (container default). Never runs `sudo`. |
 | `setup report\|log` | The record of the last setup run: every step, its time, its log and the evidence of the venv check. |
 | `recipe list\|show\|plan\|validate` | Recipes, fit to this host, resolved launch. |
-| `serve`, `ps`, `logs`, `stop` | Run vLLM as a host process or a Docker/Podman container. |
+| `serve`, `ps`, `logs`, `stop` | Run vLLM as a container or host process, and track attached servers. |
 | `compose` | Write a `compose.yml` for a recipe (Docker and Podman). |
 | `tune tunableop\|power` | TunableOp rows for your rocBLAS build; GPU power cap. |
-| `bench` | Streaming benchmark: TTFT, ITL, decode/prefill/aggregate tok/s. |
+| `bench` | Streaming benchmark, eval runner, and modular JSON result import (`bench import`, `bench eval import`). |
 | `dash` | Web dashboard over the same commands. |
 | `mcp` | MCP server for AI agents on stdin and stdout; read-only unless you pass `--allow-write`. See [docs/mcp.md](docs/mcp.md). |
 

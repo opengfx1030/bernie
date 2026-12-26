@@ -10,6 +10,7 @@ const dash = {
   runs: [],      // /api/runs
   doctor: null,  // /api/doctor
   onboarding: null, // /api/onboarding: host GPU/access/ROCm readiness
+  discovered: null, // /api/discover: healthy local inference servers
   glossary: {},  // the plain meanings from /api/glossary
   tele: null,    // the last telemetry document
   live: {},      // the parts the stream repaints
@@ -81,6 +82,13 @@ function dashAgg(live) {
     running: stats.requests_running, waiting: stats.requests_waiting, kv: stats.kv_cache_usage,
     kvBlocksFree: stats.kv_blocks_free, kvBlocksTotal: stats.kv_blocks_total,
     radixHits: stats.radix_hits_total, prefixEvictions: stats.prefix_evictions_total,
+    tpWorld: stats.tp_world_size, activeConns: stats.active_connections,
+    engineSteps: stats.engine_steps_total, prefillSteps: stats.prefill_steps_total,
+    mixedSteps: stats.mixed_steps_total, decodeSteps: stats.decode_steps_total,
+    megaSteps: stats.megakernel_steps_total, raggedSteps: stats.ragged_steps_total,
+    kvMaxTokens: stats.kv_cache_max_tokens, draftDepth: stats.draft_depth_adaptive,
+    oldestWaitS: stats.oldest_wait_s, visionCalls: stats.vision_calls_total,
+    vcnDecodes: stats.vcn_decodes_total,
     decodeStepBestMS: stats.decode_step_best_ms, decodeStepRecentMS: stats.decode_step_recent_ms,
     linearPrefixHitRate: stats.linear_prefix_hit_rate,
     spec: stats.spec_draft_tokens_total > 0 || stats.spec_accept_rate > 0 ? stats.spec_accept_rate * 100 : null,
@@ -171,6 +179,8 @@ async function dashLoad() {
   }
   if (!Array.isArray(dash.runs)) dash.runs = [];
   else state.runs = dash.runs;
+  if (!dash.runs.some((r) => r.state !== "exited")) await one("/api/discover", "discovered");
+  else dash.discovered = null;
   dashUpdateSimple();
 }
 

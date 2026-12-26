@@ -50,3 +50,69 @@ function dashAttachPanel() {
   });
   return attach;
 }
+
+function dashLiveFacts(eng, agg) {
+  if (!agg) return null;
+  if (eng === "hix2") {
+    const kv = agg.kvBlocksTotal > 0 && agg.kvBlocksFree != null
+      ? num(agg.kvBlocksTotal - agg.kvBlocksFree, 0) + " / " + num(agg.kvBlocksTotal, 0) : "–";
+    const steps = [
+      agg.decodeSteps != null ? num(agg.decodeSteps, 0) + " dec" : "",
+      agg.raggedSteps ? num(agg.raggedSteps, 0) + " ragged" : "",
+      agg.megaSteps ? num(agg.megaSteps, 0) + " mega" : "",
+      agg.visionCalls ? num(agg.visionCalls, 0) + " vis" : "",
+      agg.vcnDecodes ? num(agg.vcnDecodes, 0) + " vcn" : "",
+    ].filter(Boolean).join(" · ") || "–";
+    return {
+      source: "Live hix2 telemetry",
+      labels: ["Parallelism", "KV blocks", "Radix cache", "Steps"],
+      values: [
+        agg.tpWorld ? "TP " + num(agg.tpWorld, 0) : "–",
+        kv,
+        num(agg.radixHits || 0, 0) + " hits · " + num(agg.prefixEvictions || 0, 0) + " evict",
+        steps,
+      ],
+    };
+  }
+  if (eng === "radiance") {
+    const step = agg.decodeStepRecentMS != null
+      ? num(agg.decodeStepRecentMS, 1) + " ms" + (agg.decodeStepBestMS != null ? " · best " + num(agg.decodeStepBestMS, 1) + " ms" : "")
+      : "–";
+    const steps = [
+      agg.prefillSteps != null ? num(agg.prefillSteps, 0) + " pre" : "",
+      agg.mixedSteps != null ? num(agg.mixedSteps, 0) + " mix" : "",
+      agg.decodeSteps != null ? num(agg.decodeSteps, 0) + " dec" : "",
+    ].filter(Boolean).join(" / ") || "–";
+    const extra = [
+      agg.linearPrefixHitRate != null ? "linear " + num(agg.linearPrefixHitRate * 100, 0) + "%" : "",
+      agg.draftDepth != null ? "depth " + num(agg.draftDepth, 1) : "",
+    ].filter(Boolean).join(" · ") || "–";
+    return {
+      source: "Live radiance telemetry",
+      labels: ["Decode step", "Steps", "KV capacity", "Cache & draft"],
+      values: [step, steps, agg.kvMaxTokens ? num(agg.kvMaxTokens, 0) + " tok" : "–", extra],
+    };
+  }
+  return null;
+}
+
+function dashQuickFound(box, active) {
+  const free = !active && dash.discovered && Array.isArray(dash.discovered.servers)
+    ? dash.discovered.servers.filter((f) => f.healthy && !f.run) : [];
+  box.hidden = !free.length;
+  if (!free.length) return;
+  put(box, h("span.small.muted", "Running on this host:"), ...free.map((f) => {
+    const b = h("button.small", { type: "button" }, [f.engine || "server", f.url, f.model || ""].filter(Boolean).join(" · "));
+    b.addEventListener("click", async () => {
+      b.disabled = true;
+      try {
+        const fb = f.engine && f.engine !== "openai" ? f.engine : "server-" + f.port;
+        const name = (f.container || (f.model || "").split("/").pop() || fb).toLowerCase().replace(/[^a-z0-9._-]+/g, "-");
+        const res = await api("/api/attach", { method: "POST", body: { url: f.url, name } });
+        toast(res.note, true);
+        await dashLoad();
+      } catch (e) { toast("Attach failed: " + (e.message || e)); b.disabled = false; }
+    });
+    return b;
+  }));
+}

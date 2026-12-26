@@ -162,10 +162,10 @@ func TestPayloadBudget(t *testing.T) {
 	// The numbers are honest: the next commit that breaks a line changes the
 	// doc first.
 	const htmlMax = 12 * 1024
-	const jsMax = 368 * 1024 // 361.2 KB now; the nine tabs of plain JavaScript
+	const jsMax = 374 * 1024 // ~372.2 KB now: auto-discover and live hix2/radiance facts
 	const cssMax = 84 * 1024 // 80.7 KB now: the Quality tab and the look of the Dashboard
 	const fontsMax = 130 * 1024
-	const treeMax = 456 * 1024
+	const treeMax = 462 * 1024 // ~458.4 KB now: whole-tree html+css+js
 	if html > htmlMax {
 		t.Errorf("html %d > %d", html, htmlMax)
 	}
@@ -210,8 +210,8 @@ func TestGzipSizeBudget(t *testing.T) {
 		t.Fatal("no text assets measured")
 	}
 	t.Logf("text assets: raw=%d gz=%d (%.0f%%)", total, gz, 100*float64(gz)/float64(total))
-	if gz > 161*1024 {
-		t.Errorf("gzipped text assets %d > 161 KB", gz)
+	if gz > 162*1024 {
+		t.Errorf("gzipped text assets %d > 162 KB", gz)
 	}
 }
 

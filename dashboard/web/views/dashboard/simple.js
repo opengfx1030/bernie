@@ -15,6 +15,7 @@ function dashSimpleHero() {
   const connect = h("a.btn", { href: "#dashboard/connect" }, "Connect an app");
   const logs = h("a.btn", { href: "#logs" }, "Open Logs");
   const attach = dashAttachPanel();
+  const quick = h("div.dash-found", { hidden: true });
   const pick = h("select.dash-pick", { "aria-label": "The server the dashboard shows" });
   let pickKey = "";
   pick.addEventListener("change", () => {
@@ -37,7 +38,7 @@ function dashSimpleHero() {
   const eyebrow = h("span.eyebrow", "Inference engine");
   left.append(h("div.dash-simple-top", h("span.dash-pick-row", eyebrow, pick), statusBadge), word,
     h("div.dash-engine-identity", layout, technical), lede,
-    h("div.dash-simple-actions", start, chat, connect, logs, stop), attach, scope,
+    h("div.dash-simple-actions", start, chat, connect, logs, stop), quick, attach, scope,
     h("div.dash-simple-endpoint", endpointLabel, endpointCode, endpointCopy, endpointNone), metricsNote);
   const amount = h("span", "–");
   const unit = h("small.dash-hero-unit", "tokens/s");
@@ -54,9 +55,7 @@ function dashSimpleHero() {
       const status = dashRunStatus(run);
       const tele = status.tele;
       const eng = (tele && (tele.engine || (tele.stats && tele.stats.engine))) || (run && run.server_engine) || "";
-      const engLabel = eng === "hix2" ? "hix2" : eng === "radiance" ? "radiance"
-        : eng === "vllm" ? "vLLM" : eng === "llama.cpp" ? "llama.cpp"
-          : "Inference engine";
+      const engLabel = { hix2: "hix2", radiance: "radiance", vllm: "vLLM", "llama.cpp": "llama.cpp" }[eng] || "Inference engine";
       if (eyebrow.textContent !== engLabel) eyebrow.textContent = engLabel;
       layout.textContent = run ? "Server · " + run.name : "No server on this host";
       technical.textContent = run ? (run.foreign ? "Attached server" + (runRemote(run) ? " on " + run.host : "") : run.mode === "container"
@@ -70,7 +69,10 @@ function dashSimpleHero() {
       }
       el.dataset.state = status.kind;
       lede.textContent = status.ready ? "OpenAI-compatible API · health check passed." : status.message;
-      config.update(run);
+      const last = dash.samples[dash.samples.length - 1];
+      const agg = status.ready && tele && tele.stats && last && last.aggs ? last.aggs[run.name] || null : null;
+      config.update(run, eng, agg);
+      dashQuickFound(quick, status.active);
       const live = state.tele || dash.tele;
       const runs = !status.unknown && live && Array.isArray(live.runs) ? live.runs : runsOf(state.runs);
       const active = runs.filter((r) => r.state !== "exited");
@@ -127,16 +129,26 @@ function dashEngineConfig() {
   const el = h("div.dash-engine-config");
   const source = h("p.dash-engine-source");
   const facts = h("dl.dash-engine-facts");
-  const values = ["Parallelism", "Context limit", "Precision", "Quantization"].map((label) => {
+  const labels = ["Parallelism", "Context limit", "Precision", "Quantization"].map((label) => {
     const row = factRow(label, "–");
     facts.append(row);
-    return row.querySelector("dd");
+    return { dt: row.querySelector("dt"), dd: row.querySelector("dd") };
   });
   el.append(source, facts);
-  return { el, update: (run) => {
+  return { el, update: (run, eng, agg) => {
     el.hidden = !run;
     const plan = run && run.plan;
-    facts.hidden = !plan;
+    const live = !plan ? dashLiveFacts(eng, agg) : null;
+    facts.hidden = !plan && !live;
+    if (live) {
+      source.textContent = live.source;
+      labels.forEach((l, i) => {
+        if (l.dt.textContent !== live.labels[i]) l.dt.textContent = live.labels[i];
+        if (l.dd.textContent !== live.values[i]) l.dd.textContent = live.values[i];
+      });
+      return;
+    }
+    const defs = ["Parallelism", "Context limit", "Precision", "Quantization"];
     source.textContent = plan && plan.model ? "Model source · " + plan.model
       : "Model source and launch configuration were not recorded for this server.";
     const args = plan && Array.isArray(plan.args) ? plan.args : [];
@@ -148,14 +160,14 @@ function dashEngineConfig() {
       }
       return null;
     };
-    const tp = option("tensor-parallel-size"), pp = option("pipeline-parallel-size");
-    const context = option("max-model-len");
+    const tp = option("tensor-parallel-size"), pp = option("pipeline-parallel-size"), context = option("max-model-len");
     const readings = [[tp ? "TP " + tp : "", pp ? "PP " + pp : ""].filter(Boolean).join(" · "),
       context && Number.isFinite(Number(context)) ? num(Number(context), 0) + " tokens" : context,
       option("dtype"), option("quantization")];
     readings.forEach((reading, i) => {
       const value = reading || "Not recorded";
-      if (values[i].textContent !== value) values[i].textContent = value;
+      if (labels[i].dt.textContent !== defs[i]) labels[i].dt.textContent = defs[i];
+      if (labels[i].dd.textContent !== value) labels[i].dd.textContent = value;
     });
   } };
 }
@@ -233,6 +245,7 @@ function dashSimpleTiles() {
           sub = agg.kv == null ? "Not reported by the server" : blk;
           max = 100;
         } else if (key === "prefix") {
+          tile.classList.toggle("advanced-only", !agg.prefixKnown);
           value = agg.prefix == null ? "–" : num(agg.prefix, 1);
           const extra = [];
           if (agg.radixHits != null && agg.radixHits > 0) extra.push(num(agg.radixHits, 0) + " radix hits");
@@ -246,6 +259,7 @@ function dashSimpleTiles() {
               + (extra.length ? " · " + extra.join(" · ") : "");
           max = 100;
         } else if (key === "spec") {
+          tile.classList.toggle("advanced-only", !agg.specOn);
           value = agg.spec == null ? "–" : num(agg.spec, 0);
           sub = agg.spec == null
             ? (agg.specOn === false

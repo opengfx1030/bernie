@@ -1,10 +1,5 @@
 "use strict";
-// The router and the start-up. Loaded last: every view function exists by now.
-//
-// The page has nine tabs: #setup, #dashboard, #chat, #benchmark, #quality, #topology,
-// #fleet, #logs and #advanced. The old links keep working: the router
-// rewrites them and replaces the history entry, so the back button never
-// walks through them.
+// Router and tab-asset manifest. Loaded last.
 
 const VIEWS = {
   setup: "viewSetup",
