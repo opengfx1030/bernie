@@ -147,8 +147,71 @@ async function viewQuality(root) {
   const pick = h("select", { id: "q-pick", "aria-label": "Add a run to compare" });
   const clear = h("button", { type: "button" }, "Clear");
   const head = stateHead("Quality", h("div.head-actions", pick, clear));
-  const chips = h("div.q-chips"), body = h("div");
-  put(root, head, chips, body);
+  const chips = h("div.q-chips"), body = h("div"), extBox = h("div");
+  put(root, head, chips, body, extBox);
+
+  const loadExtQuality = async () => {
+    const sec = h("section.section", sectionLabel("External quality harnesses"));
+    const card = h("div.card.bench-card");
+    const detail = h("div.harness-detail", { hidden: true });
+    let openID = "";
+    sec.append(card);
+    try {
+      const rd = await api("/api/harness/runs");
+      const qruns = ((rd && rd.runs) || []).filter((r) => r.kind === "quality");
+      if (!qruns.length) {
+        put(card, emptyState("No external quality harness runs yet.",
+          "Run BroodBench or QualityBench against your server to store and inspect graded results here.",
+          "bernie bench run qualitybench --quick"));
+      } else {
+        const btns = new Map();
+        const syncBtns = () => {
+          for (const [bid, b] of btns) b.textContent = openID === bid ? "Hide" : "Details";
+        };
+        const showDetail = async (id) => {
+          if (openID === id) { openID = ""; detail.hidden = true; put(detail, null); syncBtns(); return; }
+          openID = id;
+          syncBtns();
+          detail.hidden = false;
+          put(detail, loading("Loading run details…"));
+          try {
+            const doc = await api("/api/harness/runs/" + encodeURIComponent(id));
+            if (openID !== id) return;
+            const closeBtn = h("button.small", { type: "button" }, "Close");
+            closeBtn.addEventListener("click", () => { openID = ""; detail.hidden = true; put(detail, null); syncBtns(); });
+            put(detail, h("div.harness-detail-head",
+              h("b", ((doc.run && (doc.run.tool_name || doc.run.tool)) || "Run") + " · " + id.slice(0, 18)),
+              closeBtn), harnessRunViz(doc.run, doc.lines));
+          } catch (e) {
+            if (openID !== id) return;
+            put(detail, h("p.small.err", String(e.message || e)));
+          }
+        };
+        const tbl = h("table.table",
+          h("thead", h("tr", h("th", "Run"), h("th", "Tool"), h("th", "Model"), h("th", "Status"), h("th", "Summary"), h("th", "Action"))),
+          h("tbody", qruns.map((r) => {
+            const kind = r.status === "done" ? "ok" : r.status === "running" ? "running" : r.status === "cancelled" ? "warn" : "fail";
+            const btn = h("button.small", { type: "button" }, "Details");
+            btns.set(r.id, btn);
+            btn.addEventListener("click", () => showDetail(r.id));
+            return h("tr",
+              h("td", h("code", r.id.slice(0, 18)), r.tag ? h("div.small.muted", r.tag) : null),
+              h("td", r.tool_name || r.tool),
+              h("td", r.model || "–"),
+              h("td", statePill(kind, r.status)),
+              h("td", r.summary && r.summary.headline ? r.summary.headline : (r.error || "–")),
+              h("td", btn));
+          })));
+        put(card, tbl, detail);
+      }
+      put(extBox, sec);
+    } catch (e) {
+      put(card, h("p.small.err", "External quality harnesses could not be loaded: " + String(e.message || e)));
+      put(extBox, sec);
+    }
+  };
+  loadExtQuality();
+
   try {
     quality.runs = (await api("/api/eval")).sort((a, b) => new Date(b.time) - new Date(a.time));
   } catch (e) {

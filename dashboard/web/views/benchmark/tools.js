@@ -6,16 +6,34 @@ function benchToolsPanel() {
   const el = h("section.section", sectionLabel("External harnesses"));
   const toolsBox = h("div.bench-tools-box");
   const runsBox = h("div.bench-runs-box");
+  const detailBox = h("div.harness-detail", { hidden: true });
+  const cmpSection = h("div.harness-compare", { hidden: true });
+  const baseSel = h("select", { id: "harness-cmp-base", "aria-label": "Baseline harness run" });
+  const candSel = h("select", { id: "harness-cmp-cand", "aria-label": "Candidate harness run" });
+  const cmpBtn = h("button.small", { type: "button" }, "Compare");
+  const cmpBox = h("div.harness-cmp-out");
+  put(cmpSection, sectionLabel("Compare harness runs"),
+    h("div.bench-pickers",
+      h("label", { for: "harness-cmp-base" }, "Baseline"), baseSel,
+      h("label", { for: "harness-cmp-cand" }, "Candidate"), candSel,
+      cmpBtn),
+    cmpBox);
+
   const quickInput = h("input", { type: "checkbox", id: "harness-quick" });
+  const tagInput = h("input.harness-tag", { type: "text", id: "harness-tag", placeholder: "optional tag", "aria-label": "Run tag" });
   const refreshBtn = h("button.small", { type: "button" }, "Refresh");
   const controls = h("div.bench-pickers",
     h("label", { for: "harness-quick" }, quickInput, " Quick mode"),
+    h("label", { for: "harness-tag" }, "Tag"), tagInput,
     refreshBtn);
-  const body = h("div.card.bench-card", controls, toolsBox, runsBox);
+  const body = h("div.card.bench-card", controls, toolsBox, runsBox, detailBox, cmpSection);
   el.append(body);
 
   let tools = [];
   let runs = [];
+  let openRunID = "";
+
+  const runOptLabel = (r) => (r.tag ? r.tag + " · " : "") + (r.tool_name || r.tool) + " · " + r.id.slice(0, 12);
 
   async function load() {
     try {
@@ -26,6 +44,12 @@ function benchToolsPanel() {
     } catch (e) {
       put(toolsBox, benchFailed("External harnesses could not be loaded.", e, load));
     }
+  }
+
+  function closeDetail() {
+    openRunID = "";
+    detailBox.hidden = true;
+    put(detailBox, null);
   }
 
   function paint() {
@@ -50,34 +74,64 @@ function benchToolsPanel() {
     }
 
     if (!runs.length) {
-      put(runsBox, h("p.small.muted", "No stored harness runs yet."));
+      closeDetail();
+      cmpSection.hidden = true;
+      put(cmpBox, null);
+      put(runsBox, emptyState("No stored harness runs yet.",
+        "Run an external benchmark above or from the CLI to store and chart results here.",
+        "bernie bench run betterbench --quick"));
       return;
     }
+    if (openRunID && !runs.some((r) => r.id === openRunID)) closeDetail();
     const rtbl = h("table.table",
       h("thead", h("tr", h("th", "Run"), h("th", "Tool"), h("th", "Model"), h("th", "Status"), h("th", "Summary"), h("th", "Action"))),
       h("tbody", runs.map((r) => {
         const pillKind = r.status === "done" ? "ok" : r.status === "running" ? "running" : r.status === "cancelled" ? "warn" : "fail";
-        const act = r.status === "running"
-          ? h("button.small", { type: "button", onclick: () => cancel(r.id) }, "Cancel")
-          : h("button.small", { type: "button", onclick: () => remove(r.id) }, "Delete");
-        const detail = h("button.small", { type: "button", onclick: () => inspect(r.id, detailOut) }, "Details");
-        const detailOut = h("div.small.muted");
+        const act = h("button.small", { type: "button" }, r.status === "running" ? "Cancel" : "Delete");
+        act.addEventListener("click", () => (r.status === "running" ? cancel(r.id) : remove(r.id)));
+        const detail = h("button.small", { type: "button" }, openRunID === r.id ? "Hide" : "Details");
+        detail.addEventListener("click", () => inspect(r.id));
         const summary = r.summary && r.summary.headline ? r.summary.headline : (r.error || "–");
         return h("tr",
-          h("td", h("code", r.id.slice(0, 18))),
+          h("td", h("code", r.id.slice(0, 18)), r.tag ? h("div.small.muted", r.tag) : null),
           h("td", r.tool_name || r.tool),
           h("td", r.model || "–"),
           h("td", statePill(pillKind, r.status), r.duration_s ? h("div.small.muted", num(r.duration_s, 1) + " s") : null),
-          h("td", summary, detailOut),
+          h("td", summary),
           h("td", detail, " ", act));
       })));
     put(runsBox, sectionLabel("Stored harness runs"), rtbl);
+
+    const done = runs.filter((r) => r.status === "done");
+    if (done.length >= 2) {
+      const prevA = baseSel.value, prevB = candSel.value;
+      put(baseSel, done.map((r) => h("option", { value: r.id }, runOptLabel(r))));
+      put(candSel, done.map((r) => h("option", { value: r.id }, runOptLabel(r))));
+      const keepA = done.some((r) => r.id === prevA);
+      const keepB = done.some((r) => r.id === prevB);
+      let nextA = keepA ? prevA : done[1].id;
+      let nextB = keepB ? prevB : done[0].id;
+      if (nextA === nextB) {
+        const alt = done.find((r) => r.id !== nextA);
+        if (alt) nextB = alt.id;
+      }
+      baseSel.value = nextA;
+      candSel.value = nextB;
+      if ((prevA && !keepA) || (prevB && !keepB)) put(cmpBox, null);
+      cmpSection.hidden = false;
+    } else {
+      cmpSection.hidden = true;
+      put(cmpBox, null);
+    }
   }
 
   async function start(toolID, btn) {
     btn.disabled = true;
     try {
-      await api("/api/harness/runs", { method: "POST", body: { tool: toolID, quick: quickInput.checked } });
+      const body = { tool: toolID, quick: quickInput.checked };
+      const tag = tagInput.value.trim();
+      if (tag) body.tag = tag;
+      await api("/api/harness/runs", { method: "POST", body: body });
       toast("Started " + toolID + ".", true);
       await load();
     } catch (e) {
@@ -99,6 +153,7 @@ function benchToolsPanel() {
   async function remove(id) {
     try {
       await api("/api/harness/runs/" + encodeURIComponent(id), { method: "DELETE" });
+      if (openRunID === id) closeDetail();
       toast("Deleted run.", true);
       await load();
     } catch (e) {
@@ -106,29 +161,47 @@ function benchToolsPanel() {
     }
   }
 
-  async function inspect(id, out) {
+  async function inspect(id) {
+    if (openRunID === id) {
+      closeDetail();
+      paint();
+      return;
+    }
+    openRunID = id;
+    detailBox.hidden = false;
+    put(detailBox, loading("Loading run details…"));
+    paint();
     try {
       const doc = await api("/api/harness/runs/" + encodeURIComponent(id));
-      const rows = (doc.run && doc.run.summary && doc.run.summary.rows) || [];
-      const lines = (doc.lines || []).slice(-12);
-      const kids = [];
-      if (rows.length) {
-        kids.push(h("table.table",
-          h("thead", h("tr", h("th", "Group"), h("th", "Decode"), h("th", "Agg"), h("th", "Prefill"), h("th", "Accept%"))),
-          h("tbody", rows.map((row) => h("tr",
-            h("td", row.group),
-            h("td", row.decode_tok_s != null ? num(row.decode_tok_s, 1) : "–"),
-            h("td", row.agg_tok_s != null ? num(row.agg_tok_s, 1) : "–"),
-            h("td", row.prefill_tok_s != null ? num(row.prefill_tok_s, 0) : "–"),
-            h("td", row.accept_pct != null ? num(row.accept_pct, 1) : (row.extra || "–")))))));
-      }
-      if (lines.length) kids.push(h("pre.log-lines", lines.join("\n")));
-      put(out, kids.length ? kids : h("p.small.muted", "No rows or log output yet."));
+      if (openRunID !== id) return;
+      const closeBtn = h("button.small", { type: "button" }, "Close");
+      closeBtn.addEventListener("click", () => { closeDetail(); paint(); });
+      const title = (doc.run && (doc.run.tool_name || doc.run.tool) || "Run") + " · " + id.slice(0, 18);
+      put(detailBox, h("div.harness-detail-head", h("b", title), closeBtn), harnessRunViz(doc.run, doc.lines));
     } catch (e) {
-      put(out, h("p.small", String(e.message || e)));
+      if (openRunID !== id) return;
+      put(detailBox, h("p.small.err", String(e.message || e)));
     }
   }
 
+  async function compare() {
+    const a = baseSel.value, b = candSel.value;
+    if (!a || !b || a === b) {
+      put(cmpBox, h("p.small.muted", "Pick two different runs to compare."));
+      return;
+    }
+    cmpBtn.disabled = true;
+    put(cmpBox, loading("Comparing runs…"));
+    try {
+      const cmp = await api("/api/harness/compare?a=" + encodeURIComponent(a) + "&b=" + encodeURIComponent(b));
+      put(cmpBox, harnessCompareView(cmp));
+    } catch (e) {
+      put(cmpBox, h("p.small.err", "Comparison failed: " + String(e.message || e)));
+    }
+    cmpBtn.disabled = false;
+  }
+
+  cmpBtn.addEventListener("click", compare);
   refreshBtn.addEventListener("click", load);
   load();
   return el;

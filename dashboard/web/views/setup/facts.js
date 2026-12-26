@@ -105,13 +105,13 @@ function paintSetupMode() {
   const busy = setupModeBusy();
   put(box, sectionLabel("Installation method"),
     h("div.segmented-control", { role: "group", "aria-label": "Installation method" },
-      [["container", "Docker / Podman"], ["host", "Python venv"]].map(([mode, label]) => h("button", {
+      [["container", "Docker / Podman"], ["host", "Python venv (vLLM)"]].map(([mode, label]) => h("button", {
         type: "button", class: setupState.mode === mode ? "active" : "", disabled: busy || setupState.modeLoading,
         "aria-pressed": String(setupState.mode === mode), onclick: () => setupSwitchMode(mode),
       }, label))),
     h("p.small.muted", setupState.mode === "container"
-      ? "Pull the vLLM image with Docker or Podman; no host Python environment is built. The GPU driver and device access are still required."
-      : "Build a local Python environment with ROCm PyTorch and vLLM. Docker and Podman are not required."),
+      ? "Run hix2, radiance, vllm-rdna, or llama.cpp in Docker or Podman; no local Python venv is needed. Host GPU/ROCm checks still apply."
+      : "Build a local Python venv for host-mode vLLM only (ROCm PyTorch). Native engines (hix2, radiance, llama.cpp) do not need it."),
     busy ? h("p.small.muted", "Installation method is locked while setup is running.") : null);
 }
 

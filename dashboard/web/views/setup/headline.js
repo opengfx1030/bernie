@@ -36,7 +36,7 @@ function setupHeadline(doc) {
     title: "Review the recipe plan", lede: "The serving plan is not ready. Review the recipe message below before starting setup.", action: "recipe",
   };
   if (!pending.length) return {
-    title: "Ready to start the server", lede: "Setup checks are ready. Start the model server, then try a question.", action: "start",
+    title: "Ready to start the server", lede: "Host GPU/ROCm checks pass for hix2, radiance, vllm-rdna, or llama.cpp. Start the server, then try a question.", action: "start",
   };
   const current = setupCurrentStep(doc);
   return {
