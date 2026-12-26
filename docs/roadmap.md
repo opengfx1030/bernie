@@ -188,10 +188,11 @@ Every item of this group has shipped.
   checks `hix2_` and `radiance:` prefixes before `vllm:` compatibility
   metrics, surfaces live decode rates, KV blocks, radix hits, step breakdowns,
   and adaptive speculation in CLI and Dashboard.
-- **Modular benchmarks and result import.** `bernie bench import` /
-  `POST /api/bench/import` and `bernie bench eval import` /
-  `POST /api/eval/import` let external benchmark suites store results for
-  comparison and visualization in the Dashboard.
+- **External benchmark harness orchestration.** `bernie bench tools`,
+  `bernie bench run <tool>`, `bernie bench runs` and `/api/harness/*` launch,
+  store, cancel and visualize runs from external tools (`betterbench`,
+  `lil-bench`, `specbench`, `broodbench`, `qualitybench`, and custom user
+  YAML definitions in `<config>/harnesses/*.yaml`).
 
 ## Dashboard status
 

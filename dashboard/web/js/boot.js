@@ -47,6 +47,7 @@ const TAB_SCRIPTS = {
     "components/metrics.js",
     "components/compare.js",
     "views/benchmark/report.js",
+    "views/benchmark/tools.js",
     "views/benchmark/benchmark.js",
     "views/benchmark/suites.js",
   ],

@@ -297,6 +297,9 @@ other file, script or compose file is required.
 | `bernie bench [--url U] [flags]` | no | Benchmark a server. Save the result. With no arguments it runs the benchmark with the default flags; it never prints help. |
 | `bernie bench suites` | no | The built-in suites with their digest and their groups. |
 | `bernie bench list` / `bench show <ID> [--csv]` | no | Saved results. `--csv` prints the cells of a result as CSV ([§10.1](#101-what-the-numbers-mean)). |
+| `bernie bench tools` | no | List external benchmark harnesses (`betterbench`, `lil-bench`, `specbench`, `broodbench`, `qualitybench`, plus `<config>/harnesses/*.yaml`) and whether each is installed. |
+| `bernie bench run <tool> [--url U] [--model M] [--tag T] [--quick] [-- <args>...]` | yes | Launch an external benchmark harness, stream output, parse its summary, and store the run under `<state>/bench/runs/<id>/`. |
+| `bernie bench runs [show <id>\|logs <id>\|delete <id>]` | no / yes | List, inspect, view output logs of, or delete stored external harness runs. |
 | `bernie bench compare <ID-A> <ID-B> [--band P] [--markdown]` | no | Two results side by side with a verdict. Refuses two different workloads. `--markdown` prints the receipt of the comparison as markdown. |
 | `bernie bench ab --base ARM --cand ARM` | yes (it starts and stops a server for every arm) | Run a baseline and a candidate in the order base, cand, cand, base and tell the verdict. |
 | `bernie bench eval [--url U] [--kind K] [--model M,...] [--suite S] [--context N,...] [--tracks T,...] [--seed N] [--repeats N]` | no | Grade the answers of a server on seeded technical-workflow cases. Save the result ([§10.5](#105-quality-evaluation)). |
@@ -2450,6 +2453,12 @@ The sparklines of the last minute keep every sample.
 | GET | `/api/bench/{id}/events` | Server-sent events of a benchmark run: one `log` event per progress line, a `progress` event with the job document, then a `done` or `failed` event with the job document. The document carries the typed event of the run, so the page reads the state of the run and not the text of the log. |
 | GET | `/api/bench/compare?a=ID&b=ID&format=markdown` | the receipt of the comparison as `text/markdown`: the text of `bernie bench compare A B --markdown`. |
 | GET | `/api/bench/csv?id=ID` | `bench show ID --csv` as a `text/csv` download named `ID.csv`. 404 for an unknown result. |
+| GET | `/api/harness/tools` | `bernie bench tools --json`: built-in and user harnesses with availability. |
+| GET | `/api/harness/runs` | `bernie bench runs --json`: stored external harness runs, newest first. |
+| POST | `/api/harness/runs` | launch an external harness in the background (`{"tool", "url", "model", "tag", "quick", "args"}`) → `202` with initial `RunRecord`. Returns `409` if another benchmark runs, `400` if unavailable or disallowed URL. |
+| GET | `/api/harness/runs/{id}` | one stored harness run with its recent log tail (`{"run", "lines", "truncated"}`). |
+| POST | `/api/harness/runs/{id}/cancel` | cancel a running harness subprocess. |
+| DELETE | `/api/harness/runs/{id}` | delete a finished harness run (`409` if still running). |
 | GET | `/api/eval` | `bench eval list` JSON: the saved eval results, without their cases. |
 | GET | `/api/eval/{id}` | `bench eval show ID` JSON. With `format=csv`, `bench eval show ID --csv` as a `text/csv` download named `ID.csv`. 404 for an unknown result. |
 | GET | `/api/onboarding` | the onboarding checklist of this host ([§3.3](#33-the-onboarding-checklist)). Optional `mode=host\|container`, `recipe=ID`, and repeated `set=K=V` select the same inputs as setup actions; invalid modes answer 400. Mode and recipe have separate cache entries. The document comes from the cache when younger than 15 s; an older one is served with `stale` and refreshed in the background. |

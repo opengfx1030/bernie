@@ -133,6 +133,7 @@ async function viewBenchmark(root) {
   const abOut = h("div.bench-ab-out");
 
   put(root, head,
+    benchToolsPanel(),
     benchSection("The suites", suitesCard, progress.el),
     benchSection("The result", resultCard),
     benchSection("The comparison", h("div.card.bench-card",

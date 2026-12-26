@@ -7,9 +7,11 @@ bernie is one static binary. It verifies GPU, driver, topology and ROCm
 readiness without forcing a vLLM build from scratch. It discovers and attaches
 running servers (`hix2`, `radiance`, `vllm-rdna`, `llama.cpp`, or any
 OpenAI-compatible endpoint) with native Prometheus metrics prioritized for
-`hix2` and `radiance`. It also runs or imports speed and quality benchmarks
-and visualizes everything in a web dashboard. Every feature is a CLI command
-with `--json` output, so scripts and AI agents can drive it.
+`hix2` and `radiance`. It also launches and manages external benchmark tools
+(`betterbench`, `lil-bench`, `specbench`, `broodbench`, `qualitybench`, plus
+custom YAML harnesses) and visualizes everything in a web dashboard. Every
+feature is a CLI command with `--json` output, so scripts and AI agents can
+drive it.
 
 What happens on `bernie up`:
 
@@ -120,7 +122,7 @@ Stop and inspect runs with `bernie ps`, `bernie logs -f`, `bernie stop`.
 | `serve`, `ps`, `logs`, `stop` | Run vLLM as a container or host process, and track attached servers. |
 | `compose` | Write a `compose.yml` for a recipe (Docker and Podman). |
 | `tune tunableop\|power` | TunableOp rows for your rocBLAS build; GPU power cap. |
-| `bench` | Streaming benchmark, eval runner, and modular JSON result import (`bench import`, `bench eval import`). |
+| `bench` | Launch and manage external benchmark harnesses (`bench tools`, `bench run <tool>`, `bench runs`) plus built-in suites and evals. |
 | `dash` | Web dashboard over the same commands. |
 | `mcp` | MCP server for AI agents on stdin and stdout; read-only unless you pass `--allow-write`. See [docs/mcp.md](docs/mcp.md). |
 

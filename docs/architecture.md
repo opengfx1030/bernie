@@ -188,6 +188,7 @@ tuning data.
 | `internal/serving/tuning/` | the TunableOp profiles, the tuned-MoE folders, the power cap | 2 |
 | `internal/serving/vllm/` | the client: `/health`, `/v1/models`, `/tokenize`, `/metrics` | 2 |
 | `internal/serving/bench/` | the streaming benchmark and the result store | 2 |
+| `internal/serving/bench/harness/` | external benchmark harness registry, launcher, run store and parsers | 2 |
 | `internal/serving/bench/suite/` | the bench suites: the cells, the comparison, the verdict | 2 |
 | `internal/serving/bench/eval/` | the quality evaluation: seeded cases, simulated tools, graders, results | 2 |
 | `internal/serving/weights/` | the model files a server loads, with their hashes | 2 |
