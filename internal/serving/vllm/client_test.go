@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -222,5 +223,35 @@ vllm:time_to_first_token_seconds_count{engine="0",model_name="m"} 3
 	// A server that restarted counts less: there is no delta.
 	if _, ok := h.Delta(vllm.Histogram{Buckets: map[float64]float64{}, Count: 0}); ok {
 		t.Errorf("a restarted server must not report a delta")
+	}
+}
+
+func TestMetricsSendsAcceptHeader(t *testing.T) {
+	var gotAccept, gotHealthAccept string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/metrics":
+			gotAccept = r.Header.Get("Accept")
+			w.Write([]byte("strata:live_tok_s 12.5\n"))
+		case "/health":
+			gotHealthAccept = r.Header.Get("Accept")
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	c := vllm.New(srv.URL)
+	if _, err := c.Metrics(context.Background()); err != nil {
+		t.Fatalf("Metrics: %v", err)
+	}
+	if !strings.HasPrefix(gotAccept, "text/plain") {
+		t.Errorf("GET /metrics Accept = %q, want text/plain prefix", gotAccept)
+	}
+	if err := c.Health(context.Background()); err != nil {
+		t.Fatalf("Health: %v", err)
+	}
+	if gotHealthAccept != "" {
+		t.Errorf("GET /health Accept = %q, want empty", gotHealthAccept)
 	}
 }

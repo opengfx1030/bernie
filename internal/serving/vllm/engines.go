@@ -74,10 +74,10 @@ const (
 )
 
 // DetectEngine identifies which inference engine produced parsed Prometheus
-// samples. hix2 and radiance are tested before vllm because both also emit
-// vllm:* compatibility metrics.
+// samples. Engine-specific prefixes are tested before vllm because those
+// engines also emit vllm:* compatibility metrics.
 func DetectEngine(m map[string]float64) string {
-	hasHix2, hasRad, hasLlama, hasVLLM := false, false, false, false
+	hasHix2, hasRad, hasStrata, hasTF, hasLlama, hasVLLM := false, false, false, false, false, false
 	for k := range m {
 		name := metricName(k)
 		switch {
@@ -85,6 +85,10 @@ func DetectEngine(m map[string]float64) string {
 			hasHix2 = true
 		case strings.HasPrefix(name, "radiance:"):
 			hasRad = true
+		case strings.HasPrefix(name, "strata:"):
+			hasStrata = true
+		case strings.HasPrefix(name, "tensorfold:"):
+			hasTF = true
 		case strings.HasPrefix(name, "llamacpp:"):
 			hasLlama = true
 		case strings.HasPrefix(name, "vllm:"):
@@ -96,6 +100,10 @@ func DetectEngine(m map[string]float64) string {
 		return "hix2"
 	case hasRad:
 		return "radiance"
+	case hasStrata:
+		return "strata"
+	case hasTF:
+		return "tensorfold"
 	case hasLlama:
 		return "llama.cpp"
 	case hasVLLM:
@@ -121,6 +129,10 @@ func enrichEngineStats(s *Stats, m map[string]float64) {
 		enrichRadiance(s, m)
 	case "hix2":
 		enrichHix2(s, m)
+	case "strata":
+		enrichStrata(s, m)
+	case "tensorfold":
+		enrichTensorFold(s, m)
 	case "llama.cpp":
 		enrichLlama(s, m)
 	}

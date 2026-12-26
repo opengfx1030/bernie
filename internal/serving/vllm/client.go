@@ -146,7 +146,7 @@ func (c *Client) Complete(ctx context.Context, model, prompt string, maxTokens i
 // Metrics returns the flattened Prometheus samples of GET /metrics, keyed by
 // `name{labels}` exactly as exposed (just `name` when there are no labels).
 func (c *Client) Metrics(ctx context.Context) (map[string]float64, error) {
-	body, err := c.do(ctx, http.MethodGet, "/metrics", nil)
+	body, err := c.doAccept(ctx, http.MethodGet, "/metrics", nil, "text/plain; version=0.0.4, */*;q=0.1")
 	if err != nil {
 		return nil, err
 	}
@@ -154,6 +154,10 @@ func (c *Client) Metrics(ctx context.Context) (map[string]float64, error) {
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body []byte) ([]byte, error) {
+	return c.doAccept(ctx, method, path, body, "")
+}
+
+func (c *Client) doAccept(ctx context.Context, method, path string, body []byte, accept string) ([]byte, error) {
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, DefaultTimeout)
@@ -170,6 +174,9 @@ func (c *Client) do(ctx context.Context, method, path string, body []byte) ([]by
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if accept != "" {
+		req.Header.Set("Accept", accept)
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {

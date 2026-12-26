@@ -58,37 +58,41 @@ type Stats struct {
 	E2E   *Latency `json:"e2e"`
 	Queue *Latency `json:"queue"`
 	// Engine identifies the server that emitted these metrics:
-	// hix2, radiance, llama.cpp or vllm.
+	// hix2, radiance, strata, tensorfold, llama.cpp or vllm.
 	Engine string `json:"engine,omitempty"`
 	// Engine-native rates and internals (omitempty for plain vLLM).
-	LiveDecodeTokS      *float64 `json:"live_decode_tok_s,omitempty"`
-	LivePrefillTokS     *float64 `json:"live_prefill_tok_s,omitempty"`
-	DecodeStepBestMS    *float64 `json:"decode_step_best_ms,omitempty"`
-	DecodeStepRecentMS  *float64 `json:"decode_step_recent_ms,omitempty"`
-	LinearPrefixHitRate *float64 `json:"linear_prefix_hit_rate,omitempty"`
-	PrefixEvictions     *float64 `json:"prefix_evictions_total,omitempty"`
-	KVBlocksFree        *float64 `json:"kv_blocks_free,omitempty"`
-	KVBlocksTotal       *float64 `json:"kv_blocks_total,omitempty"`
-	RadixHits           *float64 `json:"radix_hits_total,omitempty"`
-	TPWorldSize         *float64 `json:"tp_world_size,omitempty"`
-	ActiveConnections   *float64 `json:"active_connections,omitempty"`
-	EngineSteps         *float64 `json:"engine_steps_total,omitempty"`
-	PrefillSteps        *float64 `json:"prefill_steps_total,omitempty"`
-	MixedSteps          *float64 `json:"mixed_steps_total,omitempty"`
-	DecodeSteps         *float64 `json:"decode_steps_total,omitempty"`
-	MegakernelSteps     *float64 `json:"megakernel_steps_total,omitempty"`
-	RaggedSteps         *float64 `json:"ragged_steps_total,omitempty"`
-	KVCacheMaxTokens    *float64 `json:"kv_cache_max_tokens,omitempty"`
-	DraftDepthAdaptive  *float64 `json:"draft_depth_adaptive,omitempty"`
-	OldestWaitS         *float64 `json:"oldest_wait_s,omitempty"`
-	VisionCalls         *float64 `json:"vision_calls_total,omitempty"`
-	VCNDecodes          *float64 `json:"vcn_decodes_total,omitempty"`
-	HTTPErrors          *float64 `json:"http_errors_total,omitempty"`
-	KFDEvictedMS        *float64 `json:"kfd_evicted_ms,omitempty"`
-	MoEOffloadVRAMMB    *float64 `json:"moe_offload_vram_mb,omitempty"`
-	MoEOffloadHits      *float64 `json:"moe_offload_hits_total,omitempty"`
-	MoEOffloadMisses    *float64 `json:"moe_offload_misses_total,omitempty"`
-	SpecSuffixHitRate   *float64 `json:"spec_suffix_hit_rate,omitempty"`
+	LiveDecodeTokS        *float64 `json:"live_decode_tok_s,omitempty"`
+	LivePrefillTokS       *float64 `json:"live_prefill_tok_s,omitempty"`
+	DecodeStepBestMS      *float64 `json:"decode_step_best_ms,omitempty"`
+	DecodeStepRecentMS    *float64 `json:"decode_step_recent_ms,omitempty"`
+	LinearPrefixHitRate   *float64 `json:"linear_prefix_hit_rate,omitempty"`
+	PrefixEvictions       *float64 `json:"prefix_evictions_total,omitempty"`
+	KVBlocksFree          *float64 `json:"kv_blocks_free,omitempty"`
+	KVBlocksTotal         *float64 `json:"kv_blocks_total,omitempty"`
+	RadixHits             *float64 `json:"radix_hits_total,omitempty"`
+	TPWorldSize           *float64 `json:"tp_world_size,omitempty"`
+	ActiveConnections     *float64 `json:"active_connections,omitempty"`
+	EngineSteps           *float64 `json:"engine_steps_total,omitempty"`
+	PrefillSteps          *float64 `json:"prefill_steps_total,omitempty"`
+	MixedSteps            *float64 `json:"mixed_steps_total,omitempty"`
+	DecodeSteps           *float64 `json:"decode_steps_total,omitempty"`
+	MegakernelSteps       *float64 `json:"megakernel_steps_total,omitempty"`
+	RaggedSteps           *float64 `json:"ragged_steps_total,omitempty"`
+	KVCacheMaxTokens      *float64 `json:"kv_cache_max_tokens,omitempty"`
+	DraftDepthAdaptive    *float64 `json:"draft_depth_adaptive,omitempty"`
+	OldestWaitS           *float64 `json:"oldest_wait_s,omitempty"`
+	VisionCalls           *float64 `json:"vision_calls_total,omitempty"`
+	VCNDecodes            *float64 `json:"vcn_decodes_total,omitempty"`
+	HTTPErrors            *float64 `json:"http_errors_total,omitempty"`
+	KFDEvictedMS          *float64 `json:"kfd_evicted_ms,omitempty"`
+	MoEOffloadVRAMMB      *float64 `json:"moe_offload_vram_mb,omitempty"`
+	MoEOffloadHits        *float64 `json:"moe_offload_hits_total,omitempty"`
+	MoEOffloadMisses      *float64 `json:"moe_offload_misses_total,omitempty"`
+	SpecSuffixHitRate     *float64 `json:"spec_suffix_hit_rate,omitempty"`
+	ExpertCacheHitRate    *float64 `json:"expert_cache_hit_rate,omitempty"`
+	DeviceMemoryBytes     *float64 `json:"device_memory_bytes,omitempty"`
+	DeviceMemoryPeakBytes *float64 `json:"device_memory_peak_bytes,omitempty"`
+	ClientDisconnects     *float64 `json:"client_disconnections_total,omitempty"`
 }
 
 // Latency is one distribution of the server: the median, the 95th
