@@ -253,3 +253,82 @@ func TestHistoryCachesTheAnswer(t *testing.T) {
 		t.Fatalf("the cached answer holds %d points, want %d", second.Points, first.Points)
 	}
 }
+
+func TestHistoryAddWithRunsGapsAndOrder(t *testing.T) {
+	h := NewHistory()
+	now := time.Now()
+	// First point has only engine "zeta".
+	h.AddWithRuns(now.Add(-4*historyStep), []gpu.Sample{{HIPIndex: 0, BusyPct: 10}}, 5, 2, false, []RunSample{
+		{Name: "zeta", Engine: "vllm", Model: "m-zeta", HasStats: true, GenTokS: 5.04, PromptTokS: 2.0, RequestsRunning: 1, RequestsWaiting: 0, KVCacheUsage: 0.2345},
+	})
+	// Second point adds discovered engine "alpha" and a no-stats server "openai-8090".
+	h.AddWithRuns(now.Add(-2*historyStep), []gpu.Sample{{HIPIndex: 0, BusyPct: 20}}, 12, 6, false, []RunSample{
+		{Name: "zeta", Engine: "vllm", Model: "m-zeta", HasStats: true, GenTokS: 7, PromptTokS: 3, RequestsRunning: 2, RequestsWaiting: 1, KVCacheUsage: 0.5},
+		{Name: "alpha", Engine: "hix2", Model: "m-alpha", Source: "docker", Discovered: true, HasStats: true, GenTokS: 5, PromptTokS: 3, RequestsRunning: 1, KVCacheUsage: 0.125},
+		{Name: "openai-8090", Engine: "openai", Source: "port", Discovered: true, HasStats: false},
+	})
+	doc, err := h.Window(Window5m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doc.Points != 2 || len(doc.Series) != 1 {
+		t.Fatalf("unexpected GPU doc: points=%d series=%d", doc.Points, len(doc.Series))
+	}
+	if len(doc.Runs) != 3 {
+		t.Fatalf("got %d run series, want 3", len(doc.Runs))
+	}
+	alpha, oai, zeta := doc.Runs[0], doc.Runs[1], doc.Runs[2]
+	if alpha.Name != "alpha" || oai.Name != "openai-8090" || zeta.Name != "zeta" {
+		t.Fatalf("runs not sorted: %s, %s, %s", alpha.Name, oai.Name, zeta.Name)
+	}
+	if !alpha.Discovered || alpha.Source != "docker" || alpha.Engine != "hix2" {
+		t.Fatalf("unexpected alpha metadata: %+v", alpha)
+	}
+	if alpha.GenTokS[0] != nil || alpha.KVCacheUsage[0] != nil {
+		t.Fatalf("expected null gap before alpha started: gen=%v kv=%v", alpha.GenTokS[0], alpha.KVCacheUsage[0])
+	}
+	if alpha.GenTokS[1] == nil || *alpha.GenTokS[1] != 5 || alpha.KVCacheUsage[1] == nil || *alpha.KVCacheUsage[1] != 0.125 {
+		t.Fatalf("unexpected alpha values at point 1: gen=%v kv=%v", alpha.GenTokS[1], alpha.KVCacheUsage[1])
+	}
+	if oai.GenTokS[0] != nil || oai.GenTokS[1] != nil {
+		t.Fatalf("expected null gaps for no-stats server: %+v", oai.GenTokS)
+	}
+	if zeta.KVCacheUsage[0] == nil || *zeta.KVCacheUsage[0] != 0.235 {
+		t.Fatalf("expected rounded KV usage 0.235, got %v", zeta.KVCacheUsage[0])
+	}
+}
+
+func TestHistoryRunsDownsampleWithMinMax(t *testing.T) {
+	h := NewHistory()
+	now := time.Now()
+	for i := range historyCapacity {
+		at := now.Add(-time.Duration(historyCapacity-i) * historyStep)
+		gen := 10.0
+		if i == historyCapacity/2 {
+			gen = 999
+		}
+		h.AddWithRuns(at, []gpu.Sample{{HIPIndex: 0}}, gen, 1, false, []RunSample{
+			{Name: "srv", Engine: "vllm", HasStats: true, GenTokS: gen, PromptTokS: 1, RequestsRunning: 1, KVCacheUsage: 0.4},
+		})
+	}
+	doc, err := h.Window(Window1h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Runs) != 1 {
+		t.Fatalf("got %d run series, want 1", len(doc.Runs))
+	}
+	s := doc.Runs[0]
+	if len(s.GenTokS) != doc.Points || len(s.PromptTokS) != doc.Points || len(s.RequestsRunning) != doc.Points || len(s.RequestsWaiting) != doc.Points || len(s.KVCacheUsage) != doc.Points {
+		t.Fatalf("run series length mismatch vs doc.Points=%d", doc.Points)
+	}
+	top := 0.0
+	for _, v := range s.GenTokS {
+		if v != nil && *v > top {
+			top = *v
+		}
+	}
+	if top != 999 {
+		t.Fatalf("peak lost in run downsampling: got %v, want 999", top)
+	}
+}

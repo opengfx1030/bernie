@@ -3,6 +3,8 @@ package telemetry
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strconv"
@@ -181,5 +183,165 @@ func TestScrapeCarriesTheWindow(t *testing.T) {
 	}
 	if m.Window.PrefixCacheQueries == 0 {
 		t.Error("the window holds no prefix cache query")
+	}
+}
+
+func mustPort(t *testing.T, rawURL string) int {
+	t.Helper()
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := strconv.Atoi(u.Port())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestSamplerDiscoversAndMergesEngines(t *testing.T) {
+	recSrv := httptest.NewServer(vllmtest.New(vllmtest.Config{Model: "rec-model"}))
+	defer recSrv.Close()
+	docSrv := httptest.NewServer(vllmtest.New(vllmtest.Config{Model: "docker-model"}))
+	defer docSrv.Close()
+	noMetricsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer noMetricsSrv.Close()
+
+	recPort := mustPort(t, recSrv.URL)
+	docPort := mustPort(t, docSrv.URL)
+	procPort := mustPort(t, noMetricsSrv.URL)
+
+	now := time.Now()
+	hist := NewHistory()
+	var discoverCalls int
+	found := []runner.Found{
+		// Same port as recorded run -> must be deduplicated away.
+		{URL: recSrv.URL, Port: recPort, Engine: "vllm", Model: "dup", Source: "process", PID: 100, Healthy: true, Metrics: true},
+		// Healthy docker engine with container name colliding with recorded run name.
+		{URL: docSrv.URL, Port: docPort, Engine: "vllm", Model: "docker-model", Source: "docker", Container: "VLLM/Main", Healthy: true, Metrics: true},
+		// Healthy host process without /metrics -> row kept with no Error noise.
+		{URL: noMetricsSrv.URL, Port: procPort, Engine: "llama.cpp", Model: "local-gguf", Source: "process", PID: 4242, Healthy: true, Metrics: false},
+		// Unhealthy discovered server -> ignored.
+		{URL: "http://127.0.0.1:19999", Port: 19999, Engine: "hix2", Source: "port", Healthy: false, Metrics: true},
+		// Already attached (Run != "") -> ignored.
+		{URL: "http://127.0.0.1:19998", Port: 19998, Engine: "vllm", Source: "port", Healthy: true, Metrics: true, Run: "attached"},
+	}
+
+	s := &Sampler{
+		now:      func() time.Time { return now },
+		gpus:     []gpu.GPU{{HIPIndex: 0}},
+		gpuT:     now,
+		history:  hist,
+		readFast: func(string, []gpu.GPU) []gpu.Sample { return []gpu.Sample{{HIPIndex: 0, BusyPct: 25}} },
+		readSlow: func(string, []gpu.GPU) []gpu.Sample { return []gpu.Sample{{HIPIndex: 0, TempC: 55}} },
+		listRunsFn: func(context.Context) ([]runner.Status, error) {
+			return []runner.Status{{
+				Record: runner.Record{Name: "rec", Host: "127.0.0.1", Port: recPort, ServerEngine: "vllm", Model: "rec-model"},
+				State:  runner.StateRunning,
+			}}, nil
+		},
+		discoverFn: func(context.Context, string) ([]runner.Found, error) {
+			discoverCalls++
+			if discoverCalls == 3 {
+				return nil, errors.New("docker timeout")
+			}
+			if discoverCalls == 4 {
+				return nil, nil
+			}
+			return found, nil
+		},
+	}
+
+	// First sample triggers discovery and merges recorded + docker + process.
+	doc := sampleDoc(t, s)
+	if discoverCalls != 1 {
+		t.Fatalf("discover calls=%d, want 1", discoverCalls)
+	}
+	if len(doc.Runs) != 3 {
+		t.Fatalf("got %d runs, want 3: %+v", len(doc.Runs), doc.Runs)
+	}
+	byName := map[string]runMetrics{}
+	for _, r := range doc.Runs {
+		byName[r.Name] = r
+	}
+	rec, ok := byName["rec"]
+	if !ok || rec.Discovered || rec.Source != "" || rec.Stats == nil {
+		t.Fatalf("unexpected recorded run: %+v", rec)
+	}
+	dRun, ok := byName["vllm-main"]
+	if !ok || !dRun.Discovered || dRun.Source != "docker" || dRun.Container != "VLLM/Main" || dRun.Model != "docker-model" || dRun.Stats == nil {
+		t.Fatalf("unexpected docker run: %+v", dRun)
+	}
+	procName := "llama-cpp-" + strconv.Itoa(procPort)
+	pRun, ok := byName[procName]
+	if !ok || !pRun.Discovered || pRun.Source != "process" || pRun.PID != 4242 || pRun.Error != "" || pRun.Stats != nil {
+		t.Fatalf("unexpected process run: %+v", pRun)
+	}
+
+	// Within discoverEvery, discovery cache is reused.
+	now = now.Add(2 * time.Second)
+	doc = sampleDoc(t, s)
+	if discoverCalls != 1 {
+		t.Fatalf("discover calls=%d within cache window, want 1", discoverCalls)
+	}
+	if len(doc.Runs) != 3 {
+		t.Fatalf("got %d cached runs, want 3", len(doc.Runs))
+	}
+
+	// After discoverEvery, refresh runs; discoverCalls==2 succeeds and keeps servers.
+	now = now.Add(discoverEvery)
+	_ = sampleDoc(t, s)
+	if discoverCalls != 2 {
+		t.Fatalf("discover calls=%d after interval, want 2", discoverCalls)
+	}
+
+	// Transient discovery error keeps previous list instead of flickering.
+	now = now.Add(discoverEvery)
+	doc = sampleDoc(t, s)
+	if discoverCalls != 3 || len(doc.Runs) != 3 {
+		t.Fatalf("on error: calls=%d runs=%d, want 3 and 3", discoverCalls, len(doc.Runs))
+	}
+
+	// Successful empty discovery prunes stopped servers and their watchers/prev.
+	now = now.Add(discoverEvery)
+	doc = sampleDoc(t, s)
+	if discoverCalls != 4 || len(doc.Runs) != 1 {
+		t.Fatalf("after prune: calls=%d runs=%d, want 4 and 1", discoverCalls, len(doc.Runs))
+	}
+	if _, exists := s.watchers["vllm-main"]; exists {
+		t.Error("watcher for stopped discovered server was not pruned")
+	}
+	if _, exists := s.prev["vllm-main"]; exists {
+		t.Error("counters for stopped discovered server were not pruned")
+	}
+
+	// History recorded per-engine series alongside GPU series.
+	hd, err := hist.Window(Window5m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hd.Runs) != 3 {
+		t.Fatalf("history runs=%d, want 3", len(hd.Runs))
+	}
+	if hd.Runs[0].Name > hd.Runs[1].Name || hd.Runs[1].Name > hd.Runs[2].Name {
+		t.Fatalf("history runs not sorted: %s, %s, %s", hd.Runs[0].Name, hd.Runs[1].Name, hd.Runs[2].Name)
+	}
+}
+
+func TestDiscoveredNameCollisions(t *testing.T) {
+	used := map[string]bool{"rec": true, "rec-8001": true, "foo-8002": true}
+	if got := discoveredName(runner.Found{Container: "rec", Port: 8001}, used); got != "rec-8001-2" {
+		t.Errorf("got %q, want rec-8001-2", got)
+	}
+	if got := discoveredName(runner.Found{Container: "foo-8002", Port: 8002}, used); got != "foo-8002-2" {
+		t.Errorf("got %q, want foo-8002-2", got)
+	}
+	if got := discoveredName(runner.Found{Engine: "llama.cpp", Port: 8080}, used); got != "llama-cpp-8080" {
+		t.Errorf("got %q, want llama-cpp-8080", got)
+	}
+	if got := discoveredName(runner.Found{Container: "---", Port: 9000}, used); got != "server-9000" {
+		t.Errorf("got %q, want server-9000", got)
 	}
 }

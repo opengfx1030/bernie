@@ -44,10 +44,11 @@ type History struct {
 	cachedAt time.Time
 }
 
-// point is one sample of every card.
+// point is one sample of every card and every live engine.
 type point struct {
 	at         time.Time
 	cards      []cardPoint
+	runs       []runPoint
 	tokS       float64
 	promptTokS float64
 }
@@ -83,10 +84,11 @@ type HistorySeries struct {
 
 // HistoryDocument is the answer of GET /api/gpus/history.
 type HistoryDocument struct {
-	Window    string          `json:"window"`
-	IntervalS int             `json:"interval_s"`
-	Points    int             `json:"points"`
-	Series    []HistorySeries `json:"series"`
+	Window    string             `json:"window"`
+	IntervalS int                `json:"interval_s"`
+	Points    int                `json:"points"`
+	Series    []HistorySeries    `json:"series"`
+	Runs      []RunHistorySeries `json:"runs,omitempty"`
 }
 
 // NewHistory returns an empty ring buffer.
@@ -103,6 +105,12 @@ func NewHistory() *History {
 // point without a slow measurement holds no slow value: the slow series of
 // the answer carries a gap there, never a value carried forward.
 func (h *History) Add(at time.Time, gpus []gpu.Sample, tokS, promptTokS float64, slowFresh bool) {
+	h.AddWithRuns(at, gpus, tokS, promptTokS, slowFresh, nil)
+}
+
+// AddWithRuns records a sample of the cards and per-engine metrics at the
+// historyStep cadence. Samples arriving before historyStep elapses are dropped.
+func (h *History) AddWithRuns(at time.Time, gpus []gpu.Sample, tokS, promptTokS float64, slowFresh bool, runs []RunSample) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if !h.last.IsZero() && at.Sub(h.last) < historyStep {
@@ -128,7 +136,9 @@ func (h *History) Add(at time.Time, gpus []gpu.Sample, tokS, promptTokS float64,
 		cards = append(cards, c)
 	}
 	h.pts[h.head] = point{
-		at: at, cards: cards,
+		at:         at,
+		cards:      cards,
+		runs:       copyRunPoints(runs),
 		tokS:       round1(tokS),
 		promptTokS: round1(promptTokS),
 	}
@@ -259,6 +269,7 @@ func (h *History) build(name string, dur time.Duration, now time.Time) HistoryDo
 		s.MclkMHz = clocks(minMax(mclk, bucketOf, buckets))
 		doc.Series = append(doc.Series, s)
 	}
+	doc.Runs = buildRunSeries(sel, bucketOf, buckets)
 	return doc
 }
 
@@ -305,120 +316,6 @@ func bucketIndexes(sel []point, width int) []int {
 	return out
 }
 
-// sampleValue is one value of a series and whether it was measured.
-type sampleValue struct {
-	v  float64
-	ok bool
-}
-
-// measured is a value that was measured.
-func measured(v float64) sampleValue { return sampleValue{v: v, ok: true} }
-
-// optional is a value that may be missing.
-func optional(v *float64) sampleValue {
-	if v == nil {
-		return sampleValue{}
-	}
-	return measured(*v)
-}
-
-// optionalInt is an integer that may be missing.
-func optionalInt(v *int) sampleValue {
-	if v == nil {
-		return sampleValue{}
-	}
-	return measured(float64(*v))
-}
-
-// minMax keeps the lowest and the highest measured value of every bucket,
-// in the order of the window: the two values of a bucket are written in the
-// order of the samples, so the line never steps back in time. A bucket
-// without a measurement keeps two gaps, so a gap stays a gap. A window that
-// is not downsampled keeps its values as they are.
-func minMax(vals []sampleValue, bucketOf []int, buckets int) []sampleValue {
-	if bucketOf == nil {
-		out := make([]sampleValue, len(vals))
-		copy(out, vals)
-		return out
-	}
-	lo := make([]int, buckets)
-	hi := make([]int, buckets)
-	for i := range lo {
-		lo[i] = -1
-		hi[i] = -1
-	}
-	for i, v := range vals {
-		if !v.ok {
-			continue
-		}
-		b := bucketOf[i]
-		if lo[b] < 0 || v.v < vals[lo[b]].v {
-			lo[b] = i
-		}
-		if hi[b] < 0 || v.v > vals[hi[b]].v {
-			hi[b] = i
-		}
-	}
-	out := make([]sampleValue, 0, 2*buckets)
-	for b := range buckets {
-		switch {
-		case lo[b] < 0:
-			out = append(out, sampleValue{}, sampleValue{})
-		case lo[b] == hi[b]:
-			out = append(out, vals[lo[b]], vals[lo[b]])
-		case lo[b] < hi[b]:
-			out = append(out, vals[lo[b]], vals[hi[b]])
-		default:
-			out = append(out, vals[hi[b]], vals[lo[b]])
-		}
-	}
-	return out
-}
-
-// floats writes the values of a series that are always measured.
-func floats(vals []sampleValue) []float64 {
-	out := make([]float64, len(vals))
-	for i, v := range vals {
-		out[i] = v.v
-	}
-	return out
-}
-
-// uints writes the values of a series that are always measured.
-func uints(vals []sampleValue) []uint64 {
-	out := make([]uint64, len(vals))
-	for i, v := range vals {
-		out[i] = uint64(v.v)
-	}
-	return out
-}
-
-// temps writes the values of a series that may be missing.
-func temps(vals []sampleValue) []*float64 {
-	out := make([]*float64, len(vals))
-	for i, v := range vals {
-		if !v.ok {
-			continue
-		}
-		f := v.v
-		out[i] = &f
-	}
-	return out
-}
-
-// clocks writes the integers of a series that may be missing.
-func clocks(vals []sampleValue) []*int {
-	out := make([]*int, len(vals))
-	for i, v := range vals {
-		if !v.ok {
-			continue
-		}
-		n := int(v.v)
-		out[i] = &n
-	}
-	return out
-}
-
 // hips returns the indexes of the cards of the points, in order.
 func (h *History) hips(sel []point) []int {
 	seen := map[int]bool{}
@@ -434,10 +331,4 @@ func (h *History) hips(sel []point) []int {
 	}
 	sort.Ints(out)
 	return out
-}
-
-// round1 rounds a value to one decimal: the history holds hundreds of
-// points and the reader does not need more.
-func round1(v float64) float64 {
-	return float64(int64(v*10+0.5)) / 10
 }
