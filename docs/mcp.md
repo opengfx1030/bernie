@@ -89,6 +89,10 @@ Read-only by default. Each tool returns the document of its command as
 | `bench_list`, `bench_show` | `bench list`, `bench show` |
 | `bench_suites` | `bench suites`: the built-in suites with their digest and their groups |
 | `bench_compare` | `bench compare <a> <b>`: the verdict of two saved results |
+| `discover` | `attach --scan`: discover running inference servers on this host (read-only) |
+| `harness_tools` | `bench tools`: list built-in and user-configured external benchmark harnesses with host availability |
+| `harness_runs` | `bench runs`: list saved external benchmark harness runs, newest first |
+| `harness_compare` | `bench runs compare`: compare two saved external benchmark harness runs (`a`, `b`) |
 | `tunableop_status`, `power_status` | `tune tunableop status`, `tune power service status` |
 | `onboarding_status` | `status --steps`: the onboarding checklist of this host |
 | `jobs` | the onboarding jobs of this host: the id, the step, the state and the progress of every job, newest first |

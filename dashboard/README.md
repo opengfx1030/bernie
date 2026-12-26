@@ -74,18 +74,18 @@ the readiness callback.
 | `web/js/data.js` | The only place that fetches: `api()`, `apiText()`, the shared state, the SSE streams and the one poller |
 | `web/js/boot.js` | The router, the old-hash aliases, the keyboard shortcuts and the manifest of the files of a tab. Loaded last. |
 | `web/components/` | The shared widgets: cards, command block, charts, metrics, comparison, GPU table |
-| `web/views/<tab>/` | One file per concern of a tab: `viewDashboard`, `viewCheck`, `viewChat`, `viewBenchmark`, `viewRecipes` |
-| `web/views/topology/topology.css` | The Topology tab only: the matrix, the legend, the tree and the checklist |
-| `web/views/chat/chat.css` | The Chat tab only: the prompt box, the answer and the numbers of the answer |
-| `web/views/fleet/fleet.css` | The Fleet tab only: the rows of the other hosts and the form that adds one |
+| `web/views/<tab>/` | One file per concern of a view: `dashboard/` (`viewDashboard`), `check/` (`viewCheck`), `chat/` (`viewChat`), `benchmark/` (`viewBenchmark`, including `tools.js` and `tools_viz.js`), `recipes/` (`viewRecipes`), plus shared sub-views in `quality/`, `logs/`, `topology/`, `fleet/`, and `advanced/` |
+| `web/views/topology/topology.css` | Topology matrix, legend, tree, and P2P checklist styles used in Dashboard and Host Check |
+| `web/views/chat/chat.css` | Chat tab only: the prompt box, the answer and the numbers of the answer |
+| `web/views/fleet/fleet.css` | Fleet section styles inside Dashboard (`#dashboard/fleet`): rows of other hosts and the add form |
 | `web/fonts/` | The self-hosted fonts (Latin subsets, OFL): Montserrat, Inter, JetBrains Mono. No CDN. |
 | `web/css/tokens.css` | The two palettes (dark and light), the type, the fonts, the spacing and the radii |
 | `web/css/layout.css` | The shell, the rail, the grids and the state headline |
 | `web/css/components.css` | The buttons, the pills, the cards, the tables, the meters, the tiles and the states every card can be in |
 | `web/css/overlays.css` | The toast, the tooltip and the spinner: the parts of the page that come and go |
-| `web/css/views.css` | The parts that belong to one tab: the recipes, the doctor, the logs, the tiles and the rings |
-| `web/css/bench.css` | The Benchmark tab only |
-| `web/css/advanced.css` | The Advanced tab only: the doctor report of the console and the raw documents |
+| `web/css/views.css` | View-specific styles for recipes, doctor checks, logs, tiles, and rings |
+| `web/css/bench.css` | Benchmarks tab only (including external harnesses and quality evals) |
+| `web/css/advanced.css` | Host Check and Recipes & Tuning views: doctor report, power controls, jobs, preferences, and raw documents |
 | `dashboard_test.go` | API, auth and stream tests |
 
 ## Published globals
@@ -105,29 +105,27 @@ Regenerate the table rows with `scripts/check-web.sh --print-globals`.
 | `dashboard/web/components/gputable.js` | `gpuValueTable` |
 | `dashboard/web/components/metrics.js` | `METRIC_HELP`, `VERDICTS`, `COMPARE_METRICS`, `benchNum`, `benchDigits`, `SPREAD_STEADY`, `cellFlags`, `verdictChip` |
 | `dashboard/web/js/boot.js` | `VIEWS`, `OLD_ROUTES`, `TAB_SCRIPTS`, `TAB_CSS`, `tabReady`, `tabLoading`, `loadedScripts`, `loadScript`, `loadedStyles`, `loadStyle`, `openTab`, `parseHash`, `route`, `preparePanel`, `focusSection`, `tabsKey`, `pendingG`, `shortcutsKey`, `boot` |
-| `dashboard/web/js/core.js` | `h`, `add`, `put`, `$`, `GiB`, `bytes`, `num`, `ago`, `badge`, `sh`, `SVG_NS`, `chartSvg` |
-| `dashboard/web/js/data.js` | `HISTORY`, `RUN_POLL_MS`, `MAX_POLL_MS`, `STALE_MS`, `state`, `request`, `api`, `loadHW`, `runsOf`, `runURL`, `pushHist`, `slowAgeNote`, `openTelemetry`, `openRunLogs`, `openJobEvents`, `openBenchEvents`, `JOB_POLL_MS`, `watchBenchJob`, `apiText`, `frameJobs`, `frameHandle`, `frameFallback`, `FRAME_FALLBACK_MS`, `runFrameJobs`, `onFrame`, `frameSubs`, `onTabFrame`, `telemetryStream`, `pollTimer`, `pollDelay`, `pollCycle`, `presentTelemetry`, `setLivePaused`, `startTelemetry`, `pollRuns`, `pollCounts`, `schedulePoll`, `startPolling`, `refreshHost` |
+| `dashboard/web/js/core.js` | `h`, `add`, `put`, `$`, `GiB`, `bytes`, `num`, `ago`, `badge`, `sh`, `serverSlug`, `SVG_NS`, `chartSvg` |
+| `dashboard/web/js/data.js` | `HISTORY`, `RUN_POLL_MS`, `MAX_POLL_MS`, `STALE_MS`, `state`, `request`, `api`, `loadHW`, `runsOf`, `runURL`, `refreshHost`, `pushHist`, `slowAgeNote`, `openTelemetry`, `openRunLogs`, `openJobEvents`, `openBenchEvents`, `JOB_POLL_MS`, `watchBenchJob`, `apiText`, `frameJobs`, `frameHandle`, `frameFallback`, `FRAME_FALLBACK_MS`, `runFrameJobs`, `onFrame`, `frameSubs`, `onTabFrame`, `telemetryStream`, `pollTimer`, `pollDelay`, `pollCycle`, `presentTelemetry`, `setLivePaused`, `startTelemetry`, `pollRuns`, `pollCounts`, `schedulePoll`, `startPolling` |
 | `dashboard/web/js/shell.js` | `ADVANCED_KEY`, `toastTimer`, `toast`, `copyText`, `copy`, `copySource`, `tipPanel`, `tipAnchor`, `openTip`, `tooltip`, `closeTip`, `setTabCount`, `SHORTCUT_KEY`, `SHORTCUTS`, `shortcutsOn`, `setShortcuts`, `shortcutsText`, `advancedOn`, `applyAdvanced`, `toggleAdvanced`, `setRunPill`, `setPillAge`, `phaseSentence`, `demoBanner` |
 | `dashboard/web/js/theme.js` | `THEME_KEY`, `THEME_CHOICES`, `themeChoice`, `systemDark`, `applyTheme`, `setTheme`, `watchSystemTheme` |
-| `dashboard/web/views/advanced/console.js` | `adv`, `viewAdvanced`, `advLoad`, `advReload`, `advPaint`, `advHead`, `advSubscribe`, `advRunsTable`, `advCardListText`, `advCopyCardList`, `advServerMeasures` |
 | `dashboard/web/views/advanced/doctor.js` | `advDoctorReport`, `advToolsCard`, `advDoctorCheck` |
 | `dashboard/web/views/advanced/documents.js` | `advDocuments`, `advLoadDocuments`, `advDocument` |
 | `dashboard/web/views/advanced/jobs.js` | `advJobList`, `advJobState` |
+| `dashboard/web/views/advanced/power.js` | `advPowerCard`, `advPaintPower`, `advPowerRow`, `advSavePower` |
 | `dashboard/web/views/advanced/prefs.js` | `advPrefsCard`, `prefsList`, `prefRow`, `setResolved`, `savePref` |
 | `dashboard/web/views/advanced/report.js` | `advReportCard`, `advReportText`, `advCopyReport`, `advDownloadReport` |
-| `dashboard/web/views/advanced/power.js` | `advPowerCard`, `advPaintPower`, `advPowerRow`, `advSavePower` |
 | `dashboard/web/views/benchmark/benchmark.js` | `benchState`, `benchSection`, `benchFailed`, `benchResults`, `benchSuiteLine`, `benchHeadline`, `benchCopy`, `benchReceipt`, `benchStartError`, `cancelBench`, `deleteBenchResult`, `viewBenchmark` |
 | `dashboard/web/views/benchmark/report.js` | `benchCtx`, `benchCtxName`, `benchRefName`, `benchKpis`, `benchAggPrefill`, `BENCH_CHARTS`, `benchGrid`, `benchChart`, `benchCharts`, `benchCellState`, `benchServer`, `BENCH_COLS`, `benchRow`, `benchMatrix`, `benchReport` |
+| `dashboard/web/views/benchmark/suites.js` | `benchSuiteCells`, `benchSuiteEstS`, `benchMinutes`, `benchSuiteCard`, `benchSuiteCards`, `benchSentence`, `benchProgress`, `benchBest`, `benchSuiteOf`, `benchHistoryRow`, `benchHistory`, `benchAB`, `benchAdvanced` |
 | `dashboard/web/views/benchmark/tools.js` | `benchToolsPanel` |
 | `dashboard/web/views/benchmark/tools_viz.js` | `harnessBarChart`, `harnessRunViz`, `harnessCompareView` |
-| `dashboard/web/views/quality/quality.js` | `quality`, `qPct`, `qLabel`, `qSame`, `qScores`, `qRing`, `qHeat`, `qSpeed`, `qWhy`, `qCase`, `qReport`, `viewQuality` |
-| `dashboard/web/views/benchmark/suites.js` | `benchSuiteCells`, `benchSuiteEstS`, `benchMinutes`, `benchSuiteCard`, `benchSuiteCards`, `benchSentence`, `benchProgress`, `benchBest`, `benchSuiteOf`, `benchHistoryRow`, `benchHistory`, `benchAB`, `benchAdvanced` |
 | `dashboard/web/views/chat/chat.js` | `chatState`, `viewChat` |
 | `dashboard/web/views/check/check.js` | `viewCheck` |
-| `dashboard/web/views/dashboard/dashboard.js` | `dash`, `dashGroup`, `dashAgg`, `dashPickRun`, `dashSection`, `dashInfo`, `dashPush`, `dashSeries`, `dashLiveRun`, `dashRunStatus`, `dashPhase`, `dashLoad`, `dashScanEngines`, `dashUpdateSimple`, `dashHistory`, `dashWindowSeries`, `viewDashboard`, `dashSample` |
+| `dashboard/web/views/dashboard/attach.js` | `dashAttachPanel`, `dashLiveFacts`, `dashQuickFound` |
+| `dashboard/web/views/dashboard/dashboard.js` | `dash`, `dashGroup`, `dashSection`, `dashInfo`, `dashPush`, `dashAgg`, `dashSeries`, `dashPickRun`, `dashLiveRun`, `dashRunStatus`, `dashPhase`, `dashLoad`, `dashScanEngines`, `dashUpdateSimple`, `dashHistory`, `dashWindowSeries`, `viewDashboard`, `dashSample` |
 | `dashboard/web/views/dashboard/details.js` | `DASH_DETAIL_WINDOWS`, `dashDetails`, `dashLoadDetails`, `dashDetailsRead`, `dashDetailsWindow`, `dashWindowMinutes`, `dashDetailsPower`, `dashDetailsDocuments` |
 | `dashboard/web/views/dashboard/gpus.js` | `dashTile`, `dashEcc`, `dashGPUOverview`, `renderGPUs`, `dashSubscribe` |
-| `dashboard/web/views/dashboard/attach.js` | `dashAttachPanel`, `dashLiveFacts`, `dashQuickFound` |
 | `dashboard/web/views/dashboard/needed.js` | `DASH_HOST_CHECK_STEPS`, `dashHostIssues`, `dashSetupNeeded` |
 | `dashboard/web/views/dashboard/plx.js` | `dashPLXSection`, `dashFleetSection` |
 | `dashboard/web/views/dashboard/simple.js` | `dashSimpleHero`, `dashEngineConfig`, `runRemote`, `dashStopRun`, `dashMeaning`, `dashSimpleTiles`, `dashSimpleCharts`, `dashSimpleMachine`, `dashBuildSimple`, `dashSimpleConnect` |
@@ -138,12 +136,12 @@ Regenerate the table rows with `scripts/check-web.sh --print-globals`.
 | `dashboard/web/views/logs/logs.js` | `logsTail`, `logsRun`, `stopLogs`, `logSection`, `logRuns`, `viewLogs`, `followLogs`, `stopRun` |
 | `dashboard/web/views/logs/picker.js` | `logRunState`, `logRunPicker` |
 | `dashboard/web/views/logs/tail.js` | `LOG_MAX_LINES`, `LOG_FILTER_LEVELS`, `logCount`, `logTail` |
+| `dashboard/web/views/quality/quality.js` | `quality`, `qPct`, `qLabel`, `qSame`, `qScores`, `qRing`, `qHeat`, `qSpeed`, `qWhy`, `qCase`, `qReport`, `viewQuality` |
 | `dashboard/web/views/recipes/recipes_tab.js` | `viewRecipes` |
-| `dashboard/web/views/topology/advanced.js` | `topoBandwidth`, `topoAdvanced` |
+| `dashboard/web/views/topology/advanced.js` | `topoBandwidth` |
 | `dashboard/web/views/topology/checklist.js` | `topoChecklist` |
 | `dashboard/web/views/topology/links.js` | `topoLegend`, `topoTree` |
 | `dashboard/web/views/topology/matrix.js` | `TOPO_CLASS_WORD`, `TOPO_CLASS_ORDER`, `topoClassWords`, `topoMatrix`, `topoBandwidthMatrix`, `topoPairTable` |
-| `dashboard/web/views/topology/topology.js` | `topo`, `topoSection`, `viewTopology`, `topoLoad`, `topoCheck`, `topoPaint`, `topoSetHead` |
 
 ## The layout
 
@@ -164,7 +162,8 @@ dashboard/
     ├── fonts/           the self-hosted fonts and their licences
     ├── js/              core, theme, shell, data, boot
     ├── components/      the shared widgets
-    └── views/           setup/, dashboard/, benchmark/, logs/, advanced/
+    └── views/           dashboard/, check/, chat/, benchmark/, quality/,
+                         recipes/, logs/, topology/, fleet/, advanced/
 ```
 
 The rule is the role, not the count: one package owns one thing, one file
@@ -198,9 +197,14 @@ number.
 
 ## The five tabs
 
-Each tab answers one question. Legacy hashes (`#setup`, `#topology`, `#fleet`,
-`#quality`, `#logs`, `#advanced`, `#classic`, `#bench`, `#engines`) alias into
-these five menus.
+Each tab answers one question. Legacy hashes alias into these five menus in
+`web/js/boot.js`:
+
+- **Dashboard** (`#dashboard`): `#home`, `#overview`, `#gpus` (`#dashboard/gpus`), `#runs`, `#topology` (`#dashboard/topology`), `#fleet` (`#dashboard/fleet`)
+- **Host Check** (`#check`): `#setup`
+- **Chat** (`#chat`): no legacy aliases
+- **Benchmarks** (`#benchmark`): `#bench`, `#quality` (`#benchmark/quality`)
+- **Recipes & Tuning** (`#recipes`): `#engines` (`#recipes/engines`), `#logs` (`#recipes/logs`), `#advanced` (`#recipes/tuning`), `#classic` (`#recipes/tuning`)
 
 | Tab | Question it answers | Data | Actions |
 |---|---|---|---|
@@ -210,47 +214,44 @@ these five menus.
 | Benchmarks | How fast and accurate are the engines across suites and harnesses? | `/api/harness/*`, `/api/bench/*`, `/api/eval/*`, `/api/runs` | run external harnesses (BetterBench, LIL Bench, SpecBench, BroodBench, QualityBench), browse/compare results & SVG charts, run built-in suites & evals |
 | Recipes & Tuning | Which engine should I attach, launch, inspect or tune? | `/api/discover`, `/api/runs`, `/api/recipes`, `.../plan`, `/api/runs/{name}/logs`, `/api/power`, `/api/tuning`, `/api/doctor`, `/api/jobs` | auto-detect/attach/stop engines, preview plan & launch recipes, read logs & findings, edit power caps, inspect TunableOp profiles |
 
-The Advanced tab is the operator's console: the things about the host that
-belong to no single tab. It holds the full per-GPU sensor table (the Dashboard
-shows a compact comparison and a device inspector), the power caps with the only write of
-the page, the ECC and the power tools (the exact commands of the reference's
-`tools/ecc.sh` and `tools/power.sh`, in the words of bernie; bernie never
-runs them as root), the doctor report in full (every category, every check),
-the jobs of the host, the run record with the measures of the server, and the
-raw documents of every endpoint it reads. The old first-dashboard layout is gone
-from it: the tiles and the cards are on the Dashboard tab, the PCIe tree and
-the P2P checklist are on the Topology tab, and the known problems are on the
-Logs tab. It lives in `web/views/advanced/`, it reads the same `/api/*`
-answers and the shared telemetry stream, and it adds no endpoint. The old
-route `#classic` still lands on it.
+The **Dashboard** (`#dashboard`) leads with the server identity, health and
+recorded launch settings: TP/PP, context limit, precision and quantization.
+Missing settings say “Not recorded”; GPU count is never used to infer
+parallelism. Output speed, prompt processing, active/queued requests,
+first-token latency and KV-cache use remain visible in Regular mode. GPU load
+and VRAM meters accompany exact per-device readings. On small screens, the
+same comparison rows become labeled cards; Inspect adds architecture, PCIe
+link, clocks and secondary temperatures without repeating the primary
+comparison. The PLX/PCIe matrix (`#dashboard/topology`) and Fleet rows
+(`#dashboard/fleet`) live as sections on Dashboard.
 
-The Dashboard leads with the vLLM model/server identity, health and recorded
-launch settings: TP/PP, context limit, precision and quantization. Missing
-settings say “Not recorded”; GPU count is never used to infer parallelism.
-Output speed, prompt processing, active/queued requests, first-token latency
-and KV-cache use remain visible in Regular mode. GPU load and VRAM meters
-accompany exact per-device readings. On small screens, the same comparison
-rows become labeled cards; Inspect adds architecture, PCIe link, clocks and
-secondary temperatures without repeating the primary comparison.
+**Host Check** (`#check`) checks whether this machine is ready to serve. It
+opens with machine readiness (hardware, GPU access, ROCm runtime, container
+runtime, and P2P readiness), the full doctor report, the redacted host report,
+and an optional disclosure for host-mode Python/vLLM setup. Every step that
+needs root shows the exact command and a copy button; bernie never runs root
+commands.
 
-The Setup tab is the first tab. It opens with the state of the machine in one
-sentence, the facts of the host with the reason under every value, the
-checklist of [spec §3.3](../docs/spec.md#33-the-onboarding-checklist): every
-step of the path from a bare machine to a serving model, in order, and the
-recipe chooser below it.
+**Chat** (`#chat`) lets you switch target endpoints, attach a discovered
+server, run a one-click smoke test (`2+2`), and stream one prompt to verify
+answers directly.
 
-Automatic plan adjustments stay visible beside compatibility warnings: the
-setting, old and effective values, and reason appear before launch. Startup
-status on Dashboard and Logs includes the runner's reason for waiting on readiness.
+**Benchmarks** (`#benchmark`) compares engine speed and accuracy. It includes
+the external harness runner (`views/benchmark/tools.js`) and result/comparison
+charts (`views/benchmark/tools_viz.js`) for BetterBench, LIL Bench, SpecBench,
+BroodBench, QualityBench and custom YAML harnesses, plus the built-in suite
+cards, BroodBench-style headline/charts/matrix report, A/B visits, history,
+and quality evaluations (`#benchmark/quality`). A number that was not
+measured shows `–`.
 
-The old links still open their new home: `#overview` and `#home` open Setup,
-`#recipes` opens Setup, `#gpus` opens Dashboard, `#topology` opens the
-Topology tab, `#runs` opens Logs and `#bench` opens Benchmark.
-
-The checklist takes a moment to arrive: until it does, the headline says
-what bernie is checking and the card names the phase. A checklist that is
-older than its time to live is shown with the note that bernie is checking
-the host again.
+**Recipes & Tuning** (`#recipes`) gathers auto-detected engines and active
+runs (`#recipes/engines`), recipe browsing and plan preview (`#recipes/launch`),
+run logs with failure findings (`#recipes/logs`), and engine/GPU tuning
+(`#recipes/tuning`). The tuning section holds power caps (the host write of
+the page), TunableOp status, host diagnostic tools, preferences, background
+jobs, and raw documents of the endpoints it reads. Automatic plan adjustments
+stay visible beside compatibility warnings before launch, and startup status
+includes the runner's reason for waiting on readiness.
 
 ### Regular and Advanced interface modes
 
@@ -261,18 +262,17 @@ either mode and keep their state when the mode changes, including during plan
 loading. Advanced exposes expert controls; it does not expand logs or JSON.
 
 Regular leads with the next action, compact host facts, progress and warnings.
-Setup keeps Stop outside disclosures, uses recorded timestamps for elapsed
-time, and never invents build percentages or an ETA. Installation and standalone
-environment-check records remain separate: passing a check does not repair a
-failed build. Raw errors, commands and saved output remain expandable.
+Host Check keeps re-check and root fix commands outside disclosures. Raw
+errors, commands and saved output remain expandable.
 
 Dashboard shows the named server's readiness, output speed, prompt processing,
 active requests and first-token wait. Health and metrics are independent;
 missing metrics are not a startup state. Chat tests the oldest active server,
 matching the backend; multiple-server and unavailable-status messages explain
 that selection. Stop names the server; detaching an attached server leaves its
-process running. Advanced adds prefix-cache/speculation values and host-wide charts;
-recovery actions and explicit detail disclosures remain available in Regular.
+process running. Advanced adds prefix-cache/speculation values and host-wide
+charts; recovery actions and explicit detail disclosures remain available in
+Regular.
 
 GPU comparison follows the engine metrics. Each visible GPU shows activity,
 used/total VRAM, temperature, power and warnings. Inspect opens its architecture,
@@ -300,39 +300,18 @@ construction argument selects `{compact, controls, onInspect}`. `update` accepts
 optional freshness metadata `{stale, paused, slowNote, inventoryKnown}`; the
 overview also uses `items()`, `select(key)` and `selected()` for one inspector.
 
-**GPU links** separates reported connectivity, readiness and measured speed.
-**Tools** groups host work into Diagnose, Inspect, Change and Share, with
-blocking checks first. These labels retain the `#topology` and `#advanced`
-routes and their section links. Both tabs remain reachable in either mode.
+**GPU links** (`#dashboard/topology`) separates reported connectivity,
+readiness and measured speed. **Tuning** (`#recipes/tuning`) groups host work
+into Diagnose, Inspect, Change and Share, with blocking checks first. Both
+sections remain reachable in either mode.
 
 Headlines use non-italic Inter at 28–42 px; body text is 16 px and secondary
-text 14 px. Mobile keeps the mode controls and all nine tabs reachable.
+text 14 px. Mobile keeps the mode controls and all five menus reachable.
 
-A step that bernie can do has a Run button. The step runs in the background
-and its output goes under the step. A step that needs root has the command
-and a copy button, and no Run button: bernie never runs a command as root.
-The Advanced disclosure holds the raw document of the checklist and the
-commands that produce it (`bernie status --steps`, `bernie status --json`).
-
-`up` starts the dashboard before the server is healthy. The Logs tab then
-shows the run as `starting`, says in words that the server is loading the
-model, and follows the log of that run. The Setup tab shows the same
-state in words.
-
-The Benchmark tab answers one question: how fast is the server, and does it
-read the whole prompt? It opens with the peak of the last result in one
-sentence, then the suites as radio cards with their digest. The result
-follows the BroodBench report: four headline cards from the `summary` of the
-result (peak output, single-stream decode, prefill at c=1, requests ok), three
-charts by context (output tok/s, aggregate prefill, TTFT p50, one line per
-in-flight level; a result of one context puts the levels along x), and the
-context × in-flight table. A failed, incomplete, skipped or flagged cell has a
-`Why` button that opens its reasons: the skip reason, the error samples, the
-lost warm-ups and the flags. Then come the comparison of two results with a
-verdict on every group, the receipt of that comparison and the history of the
-saved results. A number that was not measured shows `–`. `Run the suite` starts the run
-and the card under the suites follows it: the phase, the rate and the time.
-The A/B section measures one server, then the other, then the first again.
+`up` starts the dashboard before the server is healthy. Recipes & Tuning
+(`#recipes/logs`) then shows the run as `starting`, says in words that the
+server is loading the model, and follows the log of that run. Dashboard shows
+the same state in words.
 
 ## UI and UX rules
 
@@ -398,9 +377,9 @@ loud in a live region (`role="status"`): `The theme follows the system.` or
 ## The budget of the page
 
 Two numbers matter. The **first paint** is what the reader waits for: it
-holds the shell and the Setup tab, and nothing else. The **whole tree** is
-what the binary carries: the code of the four closed tabs is in it too, and
-it arrives when the reader asks for it.
+holds the shell, and each tab fetches its own bundle when first opened. The
+**whole tree** is what the binary carries: the code of the closed menus arrives
+when the reader asks for it.
 
 The first paint is measured by the browser against the built binary
 (2026-10-29, the tree of `a3bd238`):
@@ -447,8 +426,5 @@ and in [../docs/design-dashboard.md §8.3](../docs/design-dashboard.md#83-perfor
 
 | Gap | Idea |
 |---|---|
-| No settings view | Show `config.yaml` values and where they come from |
-| No log-error help in the Logs tab | Show the matched rule (id, cause, fix) from the log doctor |
-| No demo mode | Serve a fixture host so people can try the UI without GPUs |
-| Mobile layout is basic | Check each tab at 390 px wide |
-| No screenshot tests | Add a headless-browser smoke test for the nine tabs |
+| Mobile layout is basic | Check each menu at 390 px wide |
+| No screenshot tests | Add a headless-browser smoke test for the five menus |

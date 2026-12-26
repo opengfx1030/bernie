@@ -151,7 +151,7 @@ function dashRunStatus(run) {
       : unresponsive ? "The server is recorded, but its health check is not answering. Open Logs to investigate."
         : ready ? (run.name || "The model") + " passed its health check. Try a prompt in Chat or connect an app."
           : active ? dashPhase(run) : run ? "The last model server stopped. Open Logs for details, or start a model."
-            : "Start a model on the Setup tab, then return here to test it.";
+            : "Start a model in Recipes & Tuning, then return here to monitor it.";
   return { tele, active, ready, unknown, label, message,
     kind: unknown || unresponsive ? "warn" : failed ? "fail" : ready ? "ok" : active ? "running" : "skip" };
 }

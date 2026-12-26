@@ -46,7 +46,7 @@ function benchHeadline(head, results) {
   const last = results && results[0];
   if (!last) {
     setHead(head, "Nothing has been measured yet.",
-      "A benchmark measures the tokens per second of a running server. Run one below and this page fills with its numbers.");
+      "Run an external harness or a built-in suite below to measure speed and quality on the active server.");
     return;
   }
   const s = last.summary || {};

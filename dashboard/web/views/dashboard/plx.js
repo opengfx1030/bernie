@@ -22,17 +22,6 @@ function dashPLXSection() {
   let data = null, check = null;
   const errs = {};
 
-  function syncTopoGlobal() {
-    if (typeof topo === "undefined" || !topo) return;
-    topo.data = data;
-    topo.check = check;
-    topo.errors = topo.errors || {};
-    if (errs["/api/topo"]) topo.errors["/api/topo"] = errs["/api/topo"];
-    else delete topo.errors["/api/topo"];
-    if (errs["/api/topo/check"]) topo.errors["/api/topo/check"] = errs["/api/topo/check"];
-    else delete topo.errors["/api/topo/check"];
-  }
-
   function paint() {
     const nodes = (data && data.nodes) || [];
     const pairs = (data && data.pairs) || [];
@@ -73,7 +62,6 @@ function dashPLXSection() {
       read("/api/topo", (v) => { data = v; }),
       read("/api/topo/check", (v) => { check = v; }),
     ]);
-    syncTopoGlobal();
     paint();
   }
 

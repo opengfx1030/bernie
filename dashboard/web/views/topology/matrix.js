@@ -79,7 +79,7 @@ function topoPairTable(data) {
   const pairs = (data && data.pairs) || [];
   if (!pairs.length) {
     return emptyState("There are no pairs to show.",
-      "Pairs need two detected GPUs. Re-check GPU detection in Setup if you expected more.", "bernie topo");
+      "Pairs need two detected GPUs. Re-check GPU detection in Host Check if you expected more.", "bernie topo");
   }
   const cols = tableHead(["Pair", "Physical path", "Hops", "Copy path", "Measured speed"]);
   const rows = pairs.map((p) => h("tr",

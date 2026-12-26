@@ -6,7 +6,7 @@ function advJobList() {
     el: card,
     update: (jobs) => {
       const list = jobs || [];
-      const error = (adv.errors || {})["/api/jobs"];
+      const error = (typeof adv !== "undefined" && adv && adv.errors) ? adv.errors["/api/jobs"] : null;
       if (!list.length) {
         put(card, cardHead("Background work", "/api/jobs"),
           emptyState(error ? "Background work could not be read." : "No background work is recorded.",

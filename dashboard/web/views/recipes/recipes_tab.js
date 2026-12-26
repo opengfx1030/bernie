@@ -4,7 +4,7 @@ async function viewRecipes(root) {
   if (typeof adv === "undefined") window.adv = { errors: {} };
   const st = {
     discovered: null, runs: [], recipes: [], recipeErrors: [],
-    selectedId: "", mode: "container", overrideText: "",
+    selectedId: "", filter: "all", mode: "container", overrideText: "",
     plan: null, planKey: "", planError: "",
     tuning: null, doctor: null, jobs: [], errors: {},
   };
@@ -37,6 +37,8 @@ async function viewRecipes(root) {
   const parseSets = (raw) => String(raw || "").split(/[\s,]+/).map((s) => s.trim()).filter((s) => s.includes("="));
   const currentPlanKey = () => [st.selectedId, st.mode, parseSets(st.overrideText).join(",")].join("|");
   const fitStatus = (r) => (r && r.fit && r.fit.status) || "unknown";
+  const isFitting = (r) => fitStatus(r) === "fits" || fitStatus(r) === "tight";
+  const engineOf = (r) => (r && r.engine) || (r && r.entrypoint === "command" ? "command" : "vllm");
   const fitPill = (s) => statePill({ fits: "ok", tight: "warn", no: "fail" }[s] || "skip",
     { fits: "Fits", tight: "Tight", no: "No fit" }[s] || "Unknown");
   const runPill = (w) => statePill(
@@ -45,11 +47,6 @@ async function viewRecipes(root) {
   const archLabel = (r) => {
     const a = (r && r.arch) || (r && r.requires && r.requires.arch);
     return Array.isArray(a) ? (a.join(", ") || "–") : (a ? String(a) : "–");
-  };
-  const serverName = (srv) => {
-    const fb = srv.engine && srv.engine !== "openai" ? srv.engine : "server-" + srv.port;
-    const raw = srv.container || (srv.model || "").split("/").pop() || fb;
-    return raw.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^[^a-z0-9]+/, "") || "attached";
   };
   const planCommand = (plan) => {
     if (plan && plan.command) return plan.command;
@@ -62,7 +59,7 @@ async function viewRecipes(root) {
     const disc = (st.discovered && Array.isArray(st.discovered.servers)) ? st.discovered.servers : [];
     const free = disc.filter((s) => s.healthy && !s.run);
     const active = st.runs.filter((r) => r.state === "running" || r.state === "starting");
-    const fitting = st.recipes.filter((r) => fitStatus(r) === "fits" || fitStatus(r) === "tight");
+    const fitting = st.recipes.filter(isFitting);
     if (st.errors["/api/runs"] && st.errors["/api/recipes"]) {
       setHead(head, "Engines and recipes could not be read.", "Check API connectivity and press Refresh engines & recipes.");
       return;
@@ -86,7 +83,7 @@ async function viewRecipes(root) {
       put(enginesBox, cardHead("Auto-detected engines", "/api/discover"),
         h("p.err", "Engine scan failed: " + err),
         emptyState("Could not scan this host for running engines.",
-          "Press Refresh engines & recipes or attach a known endpoint below.", "bernie discover"));
+          "Press Refresh engines & recipes or attach a known endpoint below.", "bernie attach --scan"));
     } else if (!free.length) {
       put(enginesBox, cardHead("Auto-detected engines", "/api/discover"),
         emptyState("No unattached healthy engines found.",
@@ -98,7 +95,7 @@ async function viewRecipes(root) {
         btn.addEventListener("click", async () => {
           btn.disabled = true;
           try {
-            const res = await api("/api/attach", { method: "POST", body: { url: srv.url, name: serverName(srv) } });
+            const res = await api("/api/attach", { method: "POST", body: { url: srv.url, name: serverSlug(srv) } });
             toast((res && res.note) || ("Attached " + srv.url + "."), true);
             await load(false);
           } catch (e) { toast("Attach failed: " + ((e && e.message) || e), false); btn.disabled = false; }
@@ -156,19 +153,42 @@ async function viewRecipes(root) {
       paintPlanControls();
       return;
     }
-    const rows = st.recipes.map((r) => {
+    const engines = [...new Set(st.recipes.map(engineOf))].sort();
+    if (st.filter !== "all" && st.filter !== "fits" && !engines.includes(st.filter)) st.filter = "all";
+    const chip = (key, label, count) => {
+      const btn = h("button.small", { type: "button", "aria-pressed": String(st.filter === key) },
+        label + " (" + count + ")");
+      btn.addEventListener("click", () => { st.filter = key; paintRecipes(); });
+      return btn;
+    };
+    const filters = h("div.recipes-filters", { role: "group", "aria-label": "Filter recipes" },
+      chip("all", "All", st.recipes.length),
+      chip("fits", "Fits", st.recipes.filter(isFitting).length),
+      engines.map((eng) => chip(eng, eng, st.recipes.filter((r) => engineOf(r) === eng).length)));
+    const shown = st.recipes.filter((r) => st.filter === "all" ? true
+      : st.filter === "fits" ? isFitting(r) : engineOf(r) === st.filter);
+    const selectRecipe = (id) => {
+      st.selectedId = id; st.plan = null; st.planKey = ""; st.planError = ""; paintRecipes();
+    };
+    const rows = shown.map((r) => {
       const selected = r.id === st.selectedId;
       const btn = h("button.small", { type: "button", "aria-pressed": String(selected) }, selected ? "Selected" : "Select");
-      btn.addEventListener("click", () => {
-        st.selectedId = r.id; st.plan = null; st.planKey = ""; st.planError = ""; paintRecipes();
-      });
-      return h("tr", { class: selected ? "recipes-selected" : "" }, h("td", fitPill(fitStatus(r))),
+      btn.addEventListener("click", () => selectRecipe(r.id));
+      const tr = h("tr", { class: selected ? "recipes-row recipes-selected" : "recipes-row" }, h("td", fitPill(fitStatus(r))),
         h("td", h("b", r.name || r.id), r.name && r.name !== r.id ? h("div.small.muted", r.id) : null),
-        h("td", r.engine || (r.entrypoint === "command" ? "command" : "vllm")), h("td", archLabel(r)), h("td", r.description || "–"), h("td", btn));
+        h("td", engineOf(r)), h("td", archLabel(r)), h("td", r.description || "–"), h("td", btn));
+      tr.addEventListener("click", (e) => {
+        if (e.target && e.target.closest("button, a, input, select")) return;
+        selectRecipe(r.id);
+      });
+      return tr;
     });
+    const body = shown.length
+      ? h("div.scroll", h("table", tableHead(["Fit", "Recipe", "Engine", "Arch", "Description", "Action"]), h("tbody", rows)))
+      : h("p.small.muted", "No recipes match the selected filter.");
     put(recipeListBox, cardHead("Recipes", "/api/recipes"),
       st.recipeErrors.length ? h("p.small.muted", st.recipeErrors.length + " recipe file(s) had load errors.") : null,
-      h("div.scroll", h("table", tableHead(["Fit", "Recipe", "Engine", "Arch", "Description", "Action"]), h("tbody", rows))));
+      filters, body);
     paintPlanControls();
   }
 
@@ -188,14 +208,21 @@ async function viewRecipes(root) {
   }
 
   function paintPlanControls() {
-    const modeSel = h("select", { "aria-label": "Launch mode" },
-      h("option", { value: "container", selected: st.mode === "container" }, "container"),
-      h("option", { value: "host", selected: st.mode === "host" }, "host"));
+    const selRecipe = st.recipes.find((r) => r.id === st.selectedId);
+    const selLine = selRecipe
+      ? h("p.small.recipes-plan-selected", h("b", "Selected: "), (selRecipe.name || selRecipe.id) + " (" + engineOf(selRecipe) + ")")
+      : null;
+    const modeSel = h("select", { id: "recipes-plan-mode" },
+      h("option", { value: "container", selected: st.mode === "container" }, "Container (recommended)"),
+      h("option", { value: "host", selected: st.mode === "host" }, "Host (local Python)"));
     const overrideInput = h("input", {
+      id: "recipes-plan-overrides",
       type: "text", value: st.overrideText,
       placeholder: "args.port=8000 args.max-model-len=32768",
-      "aria-label": "Recipe overrides as K=V pairs",
     });
+    const modeField = h("div.recipes-plan-field", h("label", { for: "recipes-plan-mode" }, "Mode"), modeSel);
+    const overrideField = h("div.recipes-plan-field.recipes-plan-field-grow",
+      h("label", { for: "recipes-plan-overrides" }, "Overrides"), overrideInput);
     const previewBtn = h("button", { type: "button", disabled: !st.selectedId }, "Preview plan");
     const ready = !!(st.plan && st.planKey === currentPlanKey());
     const startBtn = h("button", { type: "button", disabled: !ready }, "Start server");
@@ -235,7 +262,8 @@ async function viewRecipes(root) {
             : "Select a recipe above, then preview its plan.");
 
     put(planBox, cardHead("Launch plan", st.selectedId ? "/api/recipes/" + encodeURIComponent(st.selectedId) + "/plan" : ""),
-      h("div.recipes-plan-controls", modeSel, overrideInput, previewBtn, startBtn), detail);
+      selLine,
+      h("div.recipes-plan-controls", modeField, overrideField, previewBtn, startBtn), detail);
   }
 
   function paintTuning() {

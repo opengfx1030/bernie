@@ -38,21 +38,56 @@ The dashboard binds to `127.0.0.1:7860` by default; the URL is printed
 when it is up. On a host that is not only yours the address carries a
 token (`http://host:7860/?token=…`). Keep it to yourself.
 
-The Setup tab opens with one sentence about the host and one next action.
-The setup it runs leaves a record: `bernie setup report` prints every step,
-the time it took, its log and the evidence of the venv check.
-The checklist under it is the path to a serving model: every step says what
-it changes and holds the command that does it.
+The dashboard has five menus:
+
+| Menu | What it shows |
+|---|---|
+| `Dashboard` (`#dashboard`) | Running engines, live throughput, GPU health, PLX topology (`#dashboard/topology`), and Fleet (`#dashboard/fleet`). |
+| `Host Check` (`#check`) | Machine readiness (hardware, GPU access, ROCm, containers, P2P), doctor checks, and redacted host report. |
+| `Chat` (`#chat`) | Endpoint picker, one-click smoke test, and streaming prompt tester. |
+| `Benchmarks` (`#benchmark`) | External harnesses (BetterBench, LIL Bench, SpecBench, BroodBench, QualityBench), run comparisons, built-in suites, and quality evals. |
+| `Recipes & Tuning` (`#recipes`) | Auto-detected engines, multi-engine recipes (`vllm`, `hix2`, `radiance`, `llama.cpp`), inline run logs with failure findings, power caps, and TunableOp profiles. |
+
+`bernie setup report` prints the record of the last setup run: every step,
+the time it took, its log, and the evidence of the venv check. On Host Check,
+each readiness step shows its state and command:
 
 | The step says | What it means | What you do |
 |---|---|---|
-| `blocked` | Only you can fix it | Copy the command, run it as root, press `Re-check` |
-| `todo` | bernie can do it | Press `Set up this box`: it does every step bernie can do here, in one run |
-| `running` | It is working now | Watch the phase and the log under the row; `Stop` ends the run |
-| `done` | It is finished | Nothing |
+| `Needs root` | Only you can fix it | Copy the command, run it as root, press `Re-check host` |
+| `Action needed` | Host or config needs work | Run the printed command or use `bernie setup apply` |
+| `Running` | It is working now | Check status again after the step finishes |
+| `Ready` | It is finished | Nothing |
+| `Not needed` | Skipped for this setup | Nothing |
+| `Unknown` | Data was not returned | Press `Re-check host` or run `bernie status --steps` |
 
-One step of the path may need root. The run stops there, shows the exact
-command, and waits for `Re-check`.
+## 4. Discover, serve and benchmark
+
+Scan for running inference engines without recording them, or attach one:
+
+```bash
+bernie attach --scan                  # discover hix2, radiance, vllm, llama.cpp, OpenAI-compatible servers
+bernie attach http://127.0.0.1:8000   # attach a running server
+```
+
+Launch a built-in recipe (including `vllm` and native `hix2`, `radiance`, or
+`llama.cpp` command recipes such as `hix2-serve`, `radiance-serve`, and
+`llamacpp-serve`):
+
+```bash
+bernie recipe list
+bernie recipe plan hix2-serve --set MODEL_PATH=/models/my-model
+bernie serve hix2-serve --set MODEL_PATH=/models/my-model
+```
+
+Run and compare external benchmark harnesses:
+
+```bash
+bernie bench tools
+bernie bench run betterbench --quick
+bernie bench runs
+bernie bench runs compare <base-id> <cand-id>
+```
 
 ## 5. First success
 

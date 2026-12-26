@@ -56,7 +56,7 @@ function advPaintPower(card, view) {
       tableHead(["GPU", "Current limit", "Allowed range", "Saved target", "New target", "State"]),
       h("tbody", rows))));
   } else {
-    children.push(h("div.empty", "No GPU reports a controllable power limit. Check GPU detection in Setup if you expected one."));
+    children.push(h("div.empty", "No GPU reports a controllable power limit. Check GPU detection in Host Check if you expected one."));
   }
   put(card, ...children);
 }

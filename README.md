@@ -98,11 +98,15 @@ bernie doctor                        # problems, each with the fix for your dist
 bernie hw && bernie topo            # GPUs, PCIe switches, P2P
 bernie setup apply --mode container  # install what is missing (root steps are printed)
 bernie setup report                  # what the last setup did: every step, its time and its log
-bernie recipe list                   # recipes that fit this host
+bernie recipe list                   # recipes that fit this host (vllm, hix2, radiance, llama.cpp)
 bernie recipe plan 27b-awq           # exact env + command, nothing runs
 bernie serve 27b-awq                 # start it
-bernie bench --concurrency 1,8       # measure it
-bernie dash                          # watch it
+bernie attach --scan                 # discover running servers without recording
+bernie bench tools                   # list external benchmark harnesses
+bernie bench run betterbench --quick # launch a quick external benchmark run
+bernie bench runs compare <a> <b>    # compare two saved harness runs
+bernie bench --concurrency 1,8       # measure with built-in suite
+bernie dash                          # open the 5-menu web dashboard
 ```
 
 Stop and inspect runs with `bernie ps`, `bernie logs -f`, `bernie stop`.
@@ -115,15 +119,15 @@ Stop and inspect runs with `bernie ps`, `bernie logs -f`, `bernie stop`.
 | `up` | The whole path in one command, with one confirmation. |
 | `doctor` | Checks GPU access, ROCm, libraries, Python venv, containers, resources, tuning. `--rocm` checks host GPU/ROCm readiness only. `--log`/`--run` explain a failed vLLM log. |
 | `hw`, `topo` | GPU inventory; PCIe tree, link classes (PIX/PXB/PHB/SYS), P2P, bandwidth. |
-| `attach` | Detect and attach already running inference servers (`hix2`, `radiance`, `vllm`, `llama.cpp`, OpenAI-compatible). `--scan` lists them without recording. |
+| `attach` | Discover and attach running inference servers (`hix2`, `radiance`, `vllm`, `llama.cpp`, OpenAI-compatible). `attach --scan` lists them without recording. |
 | `setup plan\|apply` | Ordered install steps for this host (container default). Never runs `sudo`. |
 | `setup report\|log` | The record of the last setup run: every step, its time, its log and the evidence of the venv check. |
-| `recipe list\|show\|plan\|validate` | Recipes, fit to this host, resolved launch. |
-| `serve`, `ps`, `logs`, `stop` | Run vLLM as a container or host process, and track attached servers. |
+| `recipe list\|show\|plan\|validate` | Multi-engine recipes (`vllm`, `hix2`, `radiance`, `llama.cpp`), fit to this host, resolved launch. |
+| `serve`, `ps`, `logs`, `stop` | Run recipes as a container or host process, and track attached servers. |
 | `compose` | Write a `compose.yml` for a recipe (Docker and Podman). |
 | `tune tunableop\|power` | TunableOp rows for your rocBLAS build; GPU power cap. |
-| `bench` | Launch and manage external benchmark harnesses (`bench tools`, `bench run <tool>`, `bench runs`) plus built-in suites and evals. |
-| `dash` | Web dashboard over the same commands. |
+| `bench` | Launch and compare external benchmark harnesses (`bench tools`, `bench run <tool> [--quick]`, `bench runs`, `bench runs compare`) plus built-in suites and evals. |
+| `dash` | Web dashboard with five menus: Dashboard, Host Check, Chat, Benchmarks, and Recipes & Tuning. |
 | `mcp` | MCP server for AI agents on stdin and stdout; read-only unless you pass `--allow-write`. See [docs/mcp.md](docs/mcp.md). |
 
 Add `--json` to any command for machine-readable output.

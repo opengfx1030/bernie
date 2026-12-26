@@ -186,19 +186,21 @@ async function viewChat(root) {
       }
       if (live && serverPick.value !== live.name) serverPick.value = live.name;
       if (!live) {
-        setHead(head, "Start a model to chat", "No model server is active on this host.");
         let found = [];
         try {
           const disc = await api("/api/discover");
           found = (disc && Array.isArray(disc.servers) ? disc.servers : []).filter((f) => f.healthy && !f.run);
         } catch (e) { /* discovery is best-effort */ }
+        setHead(head, found.length ? "Attach a running server to chat" : "Start a model to chat",
+          found.length
+            ? "A healthy server is already running on this host. Click Attach below, or manage servers in Recipes & Tuning."
+            : "No model server is running yet. Start or attach one in Recipes & Tuning, then come back to test it.");
         const attachBtns = found.map((f) => {
           const b = h("button.small", { type: "button" }, "Attach " + [f.engine || "server", f.url].filter(Boolean).join(" · "));
           b.addEventListener("click", async () => {
             b.disabled = true;
             try {
-              const fb = f.engine && f.engine !== "openai" ? f.engine : "server-" + f.port;
-              const name = (f.container || (f.model || "").split("/").pop() || fb).toLowerCase().replace(/[^a-z0-9._-]+/g, "-");
+              const name = serverSlug(f);
               const res = await api("/api/attach", { method: "POST", body: { url: f.url, name: name } });
               if (res && res.note && typeof toast === "function") toast(res.note, true);
               chatState.run = name;
@@ -214,7 +216,11 @@ async function viewChat(root) {
         });
         put(modelLine,
           attachBtns.length ? h("div.chat-actions", h("span.small.muted", "Running on this host:"), ...attachBtns) : null,
-          emptyState("No model is available yet.", h("a", { href: "#recipes" }, "Start a model in Recipes & Tuning"), "bernie serve <recipe>"));
+          found.length
+            ? emptyState("No model is attached yet.",
+                h("span", "Click Attach above to connect now, or ", h("a", { href: "#recipes" }, "manage servers in Recipes & Tuning"), "."), "bernie ps")
+            : emptyState("No model is available yet.",
+                h("span", h("a", { href: "#recipes" }, "Start or attach a model in Recipes & Tuning"), " to test it here."), "bernie serve <recipe>"));
         return;
       }
       const phase = (live.phase || {}).id;

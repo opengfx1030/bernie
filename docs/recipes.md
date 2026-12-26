@@ -53,7 +53,9 @@ description: >-
 status: validated               # validated | experimental | reference
 priority: 40                    # higher wins among recipes that fit. Default 0.
 tags: [qwen, moe, mtp]
-entrypoint: api                 # cli = `vllm serve` (default). api = openai.api_server.
+entrypoint: api                 # cli = `vllm serve` (default); api = openai.api_server; command = run `command` directly
+engine: vllm                    # optional: vllm | hix2 | radiance | llama.cpp
+command: []                     # optional: executable + fixed args for entrypoint: command
 
 model:
   source: wtdcode/Qwen3.8-Flash-Next-AWQ-W4A16   # HF repo id or absolute path
@@ -162,6 +164,35 @@ why:
 `settings` array with `setting`, `value` and `why`. The existing `env` and
 `args` fields do not change. A recipe without `why` keeps the same plan JSON.
 
+### 3.5 Native multi-engine command recipes
+
+A recipe can launch a non-vLLM inference server directly using `engine`,
+`entrypoint: command`, and `command`:
+
+- `engine` accepts `vllm`, `hix2`, `radiance`, or `llama.cpp`.
+- `command` is a non-empty list of strings (executable and fixed prefix
+  arguments). `${NAME}` interpolation works inside `command` entries.
+- When `command` is set, `entrypoint` defaults to `command`. Setting
+  `entrypoint` to `cli` or `api` with `command` fails validation.
+- Setting `entrypoint: command` without `command` also fails validation.
+
+Built-in starter recipes live under `recipes/engines/`. All three declare
+`status: reference`, `requires.arch: [gfx1030, gfx1100]`, `gpus: 1`,
+`vram_gib: 16`, `ram_gib: 16`, and a required path input `MODEL_PATH`:
+
+| Recipe | Path under `recipes/` | Engine | Command |
+|---|---|---|---|
+| `hix2-serve` | `engines/hix2-serve.yaml` | `hix2` | `["hix2", "serve"]` |
+| `radiance-serve` | `engines/radiance-serve.yaml` | `radiance` | `["radiance-server"]` |
+| `llamacpp-serve` | `engines/llamacpp-serve.yaml` | `llama.cpp` | `["llama-server"]` |
+
+Example:
+
+```sh
+bernie recipe plan hix2-serve --set MODEL_PATH=/models/my-model
+bernie serve llamacpp-serve --set MODEL_PATH=/models/model.gguf
+```
+
 ## 4. Arguments
 
 bernie renders `args` in key order:
@@ -251,6 +282,7 @@ recipes/
   flashnext/                     Qwen3.8 Flash-Next family (+ _flashnext-common)
   qwen-dense/                    Qwen3.8-27B dense family
   deepseek/                      DeepSeek family
+  engines/                       native multi-engine starter recipes (hix2, radiance, llama.cpp)
 ```
 
 - A family folder holds the recipes of that family. A family that grows past

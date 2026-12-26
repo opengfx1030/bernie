@@ -71,6 +71,13 @@ function badge(status) { return h("span.badge", { class: "b-" + status }, status
 /** sh quotes one word of a command for a shell. */
 function sh(a) { return /^[\w@%+=:,./-]+$/.test(a) ? a : "'" + a.replace(/'/g, "'\\''") + "'"; }
 
+/** serverSlug derives a safe run name for a discovered server. */
+function serverSlug(srv) {
+  const fb = srv && srv.engine && srv.engine !== "openai" ? srv.engine : "server-" + (srv && srv.port || "x");
+  const raw = (srv && srv.container) || (srv && srv.model ? String(srv.model).split("/").pop() : "") || fb;
+  return raw.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^[^a-z0-9]+/, "") || "attached";
+}
+
 // The namespace of the drawings and the one helper that builds them: the
 // charts of the Dashboard tab and the charts of the Classic tab share it.
 const SVG_NS = "http://www.w3.org/2000/svg";

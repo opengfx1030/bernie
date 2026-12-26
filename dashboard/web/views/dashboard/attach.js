@@ -23,8 +23,7 @@ function dashAttachPanel(onAttach) {
         const b = h("button", { type: "button" }, label);
         b.addEventListener("click", () => {
           attachURL.value = f.url;
-          const fallback = (f.engine && f.engine !== "openai" ? f.engine : "server-" + f.port);
-          attachURL.dataset.name = (f.container || (f.model || "").split("/").pop() || fallback).toLowerCase().replace(/[^a-z0-9._-]+/g, "-");
+          attachURL.dataset.name = serverSlug(f);
           attachForm.requestSubmit();
         });
         return b;
@@ -112,9 +111,7 @@ function dashQuickFound(box, active) {
     b.addEventListener("click", async () => {
       b.disabled = true;
       try {
-        const fb = f.engine && f.engine !== "openai" ? f.engine : "server-" + f.port;
-        const name = (f.container || (f.model || "").split("/").pop() || fb).toLowerCase().replace(/[^a-z0-9._-]+/g, "-");
-        const res = await api("/api/attach", { method: "POST", body: { url: f.url, name } });
+        const res = await api("/api/attach", { method: "POST", body: { url: f.url, name: serverSlug(f) } });
         toast(res.note, true);
         if (typeof dashLoad === "function") await dashLoad();
       } catch (e) { toast("Attach failed: " + (e.message || e)); b.disabled = false; }

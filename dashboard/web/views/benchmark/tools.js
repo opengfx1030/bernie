@@ -29,7 +29,9 @@ function benchToolsPanel() {
     h("label", { for: "harness-target" }, "Target"), targetSel,
     h("label", { for: "harness-tag" }, "Tag"), tagInput,
     refreshBtn);
-  const body = h("div.card.bench-card", controls, toolsBox, runsBox, detailBox, cmpSection);
+  const intro = h("p.small.muted",
+    "Run BetterBench, LIL Bench, SpecBench, BroodBench, or QualityBench against the active server and compare runs side by side.");
+  const body = h("div.card.bench-card", intro, controls, toolsBox, runsBox, detailBox, cmpSection);
   el.append(body);
 
   let tools = [];

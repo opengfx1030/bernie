@@ -47,10 +47,10 @@ Every rule carries its check. The tags:
    `dashboard/internal/api/redact_test.go` walks every route of the router and
    finds no secret in the answer.
 7. **One question per tab.** Do not add a tab for a feature that fits
-   an existing one. Do not put two questions in one tab. The Advanced tab is
-   the one exception: it is the operator's console, the things about the host
-   that belong to no single tab (the full per-GPU table, the power write, the
-   doctor report, the jobs, the raw documents).
+   an existing one. Do not put two questions in one tab. The tuning section of
+   **Recipes & Tuning** (`#recipes/tuning`) is the one operator console: it
+   groups the cross-cutting host controls (the full per-GPU table, the power
+   write, the doctor report, preferences, jobs, and raw documents).
 8. **The visual design follows [../docs/design-dashboard.md](../docs/design-dashboard.md).**
    That page is the design contract. The colours live in `web/css/tokens.css`
    and nowhere else: a component file never writes a colour by hand.
@@ -95,10 +95,10 @@ minute. An agent can read the same page as text.
 3. **Every problem has a fix next to it.** Show the cause and the command to
    run. A copy button sits on every command. Never show a bare error code.
    → Check: a failing check on the page shows its fix command.
-4. **The next step is always visible.** The Setup tab shows one next command
-   for the current state (no GPU, no recipe fits, ready to serve, starting,
-   running). Every tab has at most one primary button; the rest are ghost
-   buttons. → Check: one `.primary` per tab.
+4. **The next step is always visible.** Host Check (`#check`) and Dashboard
+   (`#dashboard`) show one next command for the current state (no GPU, no
+   recipe fits, ready to serve, starting, running). Every tab has at most one
+   primary button; the rest are ghost buttons. → Check: one `.primary` per tab.
 5. **Numbers have units and a range.** `18.2 / 29.4 GiB`, not `18.2`. A
    missing value shows `–`, never `0` or `NaN`. → Check: no bare number
    without a unit in the DOM.
@@ -146,9 +146,10 @@ minute. An agent can read the same page as text.
 
 ## Setup and onboarding rules
 
-The Setup tab answers one question: what do I do to make this box serve?
-The path is the 8 steps of [spec §3.3](../docs/spec.md#33-the-onboarding-checklist)
-plus the 3 optional ones.
+Host Check (`#check`) answers one question: does this machine have everything
+needed to serve? The onboarding path is the 8 steps of
+[spec §3.3](../docs/spec.md#33-the-onboarding-checklist) plus the 3 optional
+ones.
 
 1. **One step is actionable at a time.** Only the first runnable step of the
    path carries the filled `Run`; a later runnable step keeps a ghost
@@ -202,8 +203,8 @@ plus the 3 optional ones.
 
 ## Data display rules
 
-The Dashboard and Benchmark tabs show numbers. The rules are about scale,
-age and meaning.
+Dashboard and Benchmarks show numbers. The rules are about scale, age and
+meaning.
 
 1. **The headline answers "is it OK?" first.** One sentence about the state,
    then one sentence that names the worst thing and what to do; cause-level
@@ -344,22 +345,22 @@ that breaks a number changes the target first (design §8.3) and never the
 number silently.
 
 Two numbers matter: the **first paint** is what a reader waits for, and the
-**whole tree** is what the binary carries. The first paint holds the shell
-and the Setup tab; the files of the other tabs come when their tab opens
-for the first time (the manifest of `web/js/boot.js`).
+**whole tree** is what the binary carries. The first paint holds the shell; the
+files of the five menus come when each menu opens for the first time (the
+manifest of `web/js/boot.js`).
 
 | Budget | Target | Now | Check |
 |---|---|---|---|
-| HTML + CSS + JS, uncompressed (the whole tree) | ≤ 428 KB | 419.9 KB | **[budget]** |
+| HTML + CSS + JS, uncompressed (the whole tree) | ≤ 428 KB | 405.5 KB | **[budget]** |
 | HTML file | ≤ 12 KB | 5.4 KB | **[budget]** |
-| CSS total | ≤ 84 KB | 79.7 KB | **[budget]** |
-| JavaScript total (all lazy modules) | ≤ 342 KB | 334.8 KB | **[budget]** |
-| JavaScript on the first paint | ≤ 64 KB | 49.7 KB | **[budget]** |
-| CSS on the first paint | ≤ 40 KB | 37.7 KB | **[budget]** |
+| CSS total | ≤ 84 KB | 78.9 KB | **[budget]** |
+| JavaScript total (all lazy modules) | ≤ 342 KB | 321.3 KB | **[budget]** |
+| JavaScript on the first paint | ≤ 64 KB | 50.0 KB | **[budget]** |
+| CSS on the first paint | ≤ 40 KB | 36.3 KB | **[budget]** |
 | Fonts | ≤ 130 KB, ≤ 4 files, woff2, `font-display:swap`, `unicode-range` | 128.4 KB, 4 files, swap, range ✓ | **[budget]** |
 | Requests on the first paint | ≤ 20 | 17 | **[budget]** |
-| Transferred text on the first paint (gzip) | ≤ 40 KB | 31.0 KB | **[budget]** |
-| Text of the whole tree (gzip) | ≤ 154 KB | 147.6 KB | **[budget]** |
+| Transferred text on the first paint (gzip) | ≤ 40 KB | 30.7 KB | **[budget]** |
+| Text of the whole tree (gzip) | ≤ 154 KB | 142.0 KB | **[budget]** |
 | Points drawn per chart | ≤ 240 | unbounded | **[review]** |
 | Pollers | 1 | 1 poller | **[review]** |
 | Live streams | 1 SSE at 1 Hz | 1 SSE | **[review]** |
@@ -367,8 +368,8 @@ for the first time (the manifest of `web/js/boot.js`).
 | CSP | strict, no `'unsafe-inline'` | strict, but inline styles are still used | **[lint]** |
 
 The JavaScript of the page is plain, hand-written and unminified: the whole
-tree holds 334.8 KB across lazy modules, of which only 49.7 KB arrive with
-the first paint (17 requests, 31.0 KB gzip). Each of the five menus loads its
+tree holds 321.3 KB across lazy modules, of which only 50.0 KB arrive with
+the first paint (17 requests, 30.7 KB gzip). Each of the five menus loads its
 own bundle on first open. The whole tree is the line that keeps the binary
 and the review honest.
 

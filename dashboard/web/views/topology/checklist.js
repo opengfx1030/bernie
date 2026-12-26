@@ -1,16 +1,17 @@
 "use strict";
 // Warnings, blockers and unchecked items remain visible; passed evidence can collapse.
-function topoChecklist(data) {
+function topoChecklist(data, err) {
   if (!data) {
+    const msg = err || (typeof topo !== "undefined" && topo && topo.errors && topo.errors["/api/topo/check"]);
     return h("div", emptyState("Readiness could not be established.",
       "Press Check readiness to try again, or inspect the host from a terminal.", "bernie topo --check"),
-      (topo.errors || {})["/api/topo/check"] ? h("p.err", topo.errors["/api/topo/check"]) : null);
+      msg ? h("p.err", msg) : null);
   }
   const items = data.checklist || [];
   if (!items.length) return emptyState("No readiness results were returned.",
     "An empty checklist is not a pass. Press Check readiness to try again.", "bernie topo --check");
   const sum = data.summary || {};
-  const single = topo.data && (topo.data.nodes || []).length < 2;
+  const single = typeof topo !== "undefined" && topo && topo.data && (topo.data.nodes || []).length < 2;
   const kind = sum.fail ? "fail" : sum.warn ? "warn" : sum.skip ? "skip" : "ok";
   const verdicts = { fail: "Direct copies are blocked. Resolve the failed checks first.",
     warn: "Review warnings before relying on direct copies; speed or stability may be affected.",

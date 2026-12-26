@@ -19,15 +19,3 @@ function topoBandwidth(data) {
     h("details.advanced", h("summary", "Measure transfer speeds again"), h("p.small", caution),
       cmdBlock("bernie topo --bandwidth")));
 }
-
-/** Refresh raw evidence alongside the verdict without closing its disclosure. */
-function topoAdvanced() {
-  const docs = [["/api/topo", "data", "bernie topo"], ["/api/topo/check", "check", "bernie topo --check"]];
-  const body = h("div.advanced-body");
-  const el = h("details.advanced", h("summary", "Raw results and terminal commands"), body);
-  return { el, update: () => put(body, docs.map(([path, key, command]) => {
-    const text = topo[key] == null ? "Unavailable: " + (topo.errors[path] || "no result returned") : JSON.stringify(topo[key], null, 2);
-    return h("div", h("h3", path), cmdBlock(command, "Copy the command"),
-      copyBtn(text, "Copy the result"), h("pre.topo-raw-json", text));
-  })) };
-}

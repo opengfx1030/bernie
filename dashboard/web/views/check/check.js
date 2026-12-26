@@ -54,7 +54,12 @@ async function viewCheck(root) {
       return "P2P checklist is unavailable or empty. An empty result is not a pass.";
     }
     const sum = checkDoc.summary || {};
-    return (sum.ok || 0) + " ok, " + (sum.warn || 0) + " warn, " + (sum.fail || 0) + " fail, " + (sum.skip || 0) + " skip.";
+    const fail = sum.fail || 0, warn = sum.warn || 0, skip = sum.skip || 0;
+    if (fail > 0) return "Blocked: " + fail + (fail === 1 ? " check failed." : " checks failed.");
+    const parts = [];
+    if (warn > 0) parts.push(warn + (warn === 1 ? " warning" : " warnings"));
+    if (skip > 0) parts.push(skip + " unverified");
+    return parts.length ? parts.join(" · ") + "." : "Direct copies ready.";
   }
 
   function readinessCommands(step) {
@@ -131,16 +136,23 @@ async function viewCheck(root) {
         hostNote + msg + " Press Re-check host or run bernie doctor.");
       return;
     }
+    const title = counts.fail > 0
+      ? counts.fail + (counts.fail === 1 ? " issue needs fixing before serving." : " issues need fixing before serving.")
+      : counts.warn > 0
+        ? "Ready with " + counts.warn + (counts.warn === 1 ? " warning to review." : " warnings to review.")
+        : counts.skip > 0
+          ? "No blockers found (" + counts.skip + (counts.skip === 1 ? " check unverified)." : " checks unverified).")
+          : "This machine is ready to serve.";
     const summaryLine = counts.ok + " ok, " + counts.warn + " warn, " + counts.fail + " fail, " + counts.skip + " skip.";
     const next = counts.fail
       ? "Resolve blocking checks first, then press Re-check host."
       : counts.warn
         ? "Review warnings below before launching a demanding workload."
         : counts.skip
-          ? "No blocker reported; skipped checks remain unverified."
+          ? "Skipped checks remain unverified."
           : "All reported doctor checks passed.";
     const partial = errKeys.length ? " Unavailable endpoints: " + errKeys.join(", ") + "." : "";
-    setHead(head, "Doctor report: " + summaryLine, hostNote + next + partial);
+    setHead(head, title, hostNote + summaryLine + " " + next + partial);
   }
 
   async function load(dropCache) {

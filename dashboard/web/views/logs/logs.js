@@ -17,7 +17,7 @@ function logSection(title, ...kids) {
 
 /** logRuns is the list of the runs of the API answer, the newest first. */
 function logRuns(data) {
-  const list = Array.isArray(data) ? data : (data && Array.isArray(data.runs) ? data.runs : []);
+  const list = runsOf(data);
   return list.slice().sort((a, b) => new Date(b.started_at || 0) - new Date(a.started_at || 0));
 }
 
@@ -99,7 +99,7 @@ async function viewLogs(root) {
     }
     headKind = "ended";
     writeHead("The run has ended.",
-      embedded ? "The log remains available." : "The log remains available. Review any problems above before restarting in Setup.");
+      embedded ? "The log remains available." : "The log remains available. Review any problems above before restarting in Recipes & Tuning.");
   }
 
   /** loadFindings reads the findings of the log doctor for the picked run. */
@@ -159,7 +159,7 @@ async function viewLogs(root) {
       put(runsBox, emptyState("No run has ever served on this host.",
         "A run is a model server on this host: it loads the model and then answers requests.",
         "bernie serve <recipe>"));
-      put(findBox, emptyState("No log to inspect yet.", "Start a model server in Setup.", "bernie serve <recipe>"));
+      put(findBox, emptyState("No log to inspect yet.", "Start a model server in Recipes & Tuning.", "bernie serve <recipe>"));
       logsRun = "";
       tail.close();
       download.disabled = true;

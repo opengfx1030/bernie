@@ -10,7 +10,7 @@ function advDoctorReport() {
         put(card, cardHead("Health checks", "/api/doctor"),
           emptyState("Host health has not been established.",
             "Re-check the host to read its health checks. An unavailable or empty report is not a pass.", "bernie doctor"),
-          adv.errors && adv.errors["/api/doctor"] ? h("p.err", adv.errors["/api/doctor"]) : null);
+          typeof adv !== "undefined" && adv && adv.errors && adv.errors["/api/doctor"] ? h("p.err", adv.errors["/api/doctor"]) : null);
         return;
       }
       const labels = { os: "Operating system", gpu: "Graphics cards", kernel: "System driver",
@@ -27,9 +27,17 @@ function advDoctorReport() {
           .map(([s, label]) => statePill(s, checks.filter((c) => c.status === s).length + " " + label))),
         h("p.small.muted", "Resolve blocking checks first, review warnings, then re-check. Not checked means unknown, not healthy."),
         [...groups.entries()].map(([cat, list]) => {
+          const blocking = list.filter((c) => c.status === "fail");
+          const warnings = list.filter((c) => c.status === "warn");
+          const other = list.filter((c) => c.status && !["fail", "warn", "ok", "skip"].includes(c.status));
+          const skipped = list.filter((c) => !c.status || c.status === "skip");
           const passed = list.filter((c) => c.status === "ok");
           return h("div.adv-doctor-group", h("h3.adv-doctor-cat", labels[cat] || cat),
-            list.filter((c) => c.status !== "ok").map(advDoctorCheck),
+            blocking.map(advDoctorCheck),
+            warnings.map(advDoctorCheck),
+            other.map(advDoctorCheck),
+            skipped.length ? h("details.advanced", h("summary", skipped.length + " not checked (status unknown)"),
+              h("div.adv-doctor-list", skipped.map(advDoctorCheck))) : null,
             passed.length ? h("details.advanced", h("summary", passed.length + " passed checks"),
               h("div.adv-doctor-list", passed.map(advDoctorCheck))) : null);
         }));
