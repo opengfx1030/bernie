@@ -83,7 +83,7 @@ func Prepare(ctx context.Context, o PrepareOptions) (*recipe.Plan, error) {
 	eng, engErr := resolveEngine(ctx, o.Engine, cfg)
 	if mode == "" {
 		mode = recipe.ModeHost
-		if r.Container != nil && engErr == nil {
+		if r.Container != nil {
 			mode = recipe.ModeContainer
 		}
 	}

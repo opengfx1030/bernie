@@ -70,7 +70,7 @@ function setupSaveDefaultNote() {
 
 async function setupSaveDefaultMode() {
   try {
-    await api("/api/prefs", { method: "PUT", body: { key: "mode", value: setupState.mode } });
+    await api("/api/prefs", { method: "PUT", body: { name: "mode", value: setupState.mode } });
     toast("Saved mode = " + setupState.mode + " as default.", true);
   } catch (e) {
     toast("Save failed: " + (e.message || e));

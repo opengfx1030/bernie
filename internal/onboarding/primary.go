@@ -91,7 +91,7 @@ func primary(doc *Document) *Primary {
 		return &Primary{
 			Kind: PrimarySetup, Label: primaryLabelSetup,
 			Sentence: setupSentence(ids),
-			Command:  "bernie up",
+			Command:  "bernie up --mode " + doc.Mode,
 			Steps:    ids,
 		}
 	}
@@ -110,7 +110,7 @@ func primary(doc *Document) *Primary {
 		return &Primary{
 			Kind: PrimaryServe, Label: primaryLabelServe,
 			Sentence: "Everything is in place. Start the server and it answers.",
-			Command:  "bernie up",
+			Command:  "bernie up --mode " + doc.Mode,
 			Steps:    []string{StepServe},
 		}
 	}
@@ -145,6 +145,8 @@ func setupSentence(ids []string) string {
 		switch id {
 		case StepPythonEnv:
 			parts = append(parts, "builds the Python environment")
+		case StepContainer:
+			parts = append(parts, "pulls the vLLM image")
 		case StepModel:
 			parts = append(parts, "downloads the model")
 		case StepServe:

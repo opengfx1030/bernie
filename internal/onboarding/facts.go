@@ -136,12 +136,19 @@ func Gather(ctx context.Context, o Options) (*Facts, error) {
 	}
 	f.Best = recipe.Best(f.Recipes)
 	f.Recipe = pick(f.Recipes, o.Sets)
+	if o.Recipe != "" {
+		f.Recipe = o.Recipe
+	}
 	if f.Recipe != "" {
 		if r, err := set.Resolve(f.Recipe); err == nil {
 			f.Model = modelRepo(r.Model.Source)
 		}
 	}
-	f.Mode = mode(f.Host, cfg, o, set, f.Recipe)
+	f.Mode = mode(cfg, o, set, f.Recipe)
+	image := ""
+	if r, err := set.Resolve(f.Recipe); err == nil {
+		image = r.Container.Image
+	}
 	run(func() {
 		f.Doctor = doctor.Run(ctx, doctor.Options{
 			Root: root, Venv: f.Venv, VenvSource: f.VenvSource, VenvCandidates: f.VenvCandidates,
@@ -152,7 +159,7 @@ func Gather(ctx context.Context, o Options) (*Facts, error) {
 	})
 	run(func() {
 		f.Setup = setup.Plan(ctx, f.Host, f.roc, setup.Options{
-			Mode: f.Mode, Venv: f.Venv, HFHome: f.HFHome, GPUArchs: archs(f.GPUs), ModelRepo: f.Model,
+			Mode: f.Mode, Venv: f.Venv, Image: image, HFHome: f.HFHome, GPUArchs: archs(f.GPUs), ModelRepo: f.Model,
 		})
 	})
 	run(func() { f.Runs = runs(ctx) })
@@ -215,8 +222,8 @@ func modelRepo(source string) string {
 }
 
 // mode returns the mode the recipe would run in: the flag, then the config,
-// then container when the recipe has an image and an engine works, else host.
-func mode(h host.Info, cfg config.Config, o Options, set recipe.Set, recipeID string) string {
+// then the recipe's published image (container, the default), else host.
+func mode(cfg config.Config, o Options, set recipe.Set, recipeID string) string {
 	if o.Mode != "" {
 		return o.Mode
 	}
@@ -227,28 +234,10 @@ func mode(h host.Info, cfg config.Config, o Options, set recipe.Set, recipeID st
 	if err != nil {
 		return recipe.ModeHost
 	}
-	if slices.Contains(recipe.Modes(r), recipe.ModeContainer) && engineUsable(h, firstNonEmpty(o.Engine, cfg.Engine)) {
+	if slices.Contains(recipe.Modes(r), recipe.ModeContainer) {
 		return recipe.ModeContainer
 	}
 	return recipe.ModeHost
-}
-
-// engineUsable reports whether a container engine is usable. want names the
-// engine the operator asked for.
-func engineUsable(h host.Info, want string) bool {
-	for _, e := range h.Engines {
-		if e.Usable && (want == "" || e.Name == want) {
-			return true
-		}
-	}
-	return false
-}
-
-func firstNonEmpty(a, b string) string {
-	if a != "" {
-		return a
-	}
-	return b
 }
 
 // archs returns the gfx targets of the GPUs.

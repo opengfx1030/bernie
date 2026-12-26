@@ -6,7 +6,6 @@ import (
 
 	"github.com/opengfx1030/bernie/internal/doctor"
 	"github.com/opengfx1030/bernie/internal/machine/gpu"
-	"github.com/opengfx1030/bernie/internal/machine/host"
 	"github.com/opengfx1030/bernie/internal/serving/recipe"
 	"github.com/opengfx1030/bernie/internal/setup"
 )
@@ -187,18 +186,6 @@ func fits(id string, prio int, inputs map[string]recipe.Input) recipe.ListEntry 
 	return recipe.ListEntry{ID: id, Priority: prio, Inputs: inputs, Fit: recipe.Fit{Status: recipe.FitYes}}
 }
 
-func TestEngineUsable(t *testing.T) {
-	h := host.Info{Engines: []host.Engine{{Name: "docker", Usable: false}, {Name: "podman", Usable: true}}}
-	for want, ok := range map[string]bool{"": true, "podman": true, "docker": false, "other": false} {
-		if got := engineUsable(h, want); got != ok {
-			t.Errorf("engineUsable(%q) = %v, want %v", want, got, ok)
-		}
-	}
-	if engineUsable(host.Info{}, "") {
-		t.Error("no engines")
-	}
-}
-
 func TestModelRepo(t *testing.T) {
 	for in, want := range map[string]string{
 		"org/model":      "org/model",
@@ -209,5 +196,52 @@ func TestModelRepo(t *testing.T) {
 		if got := modelRepo(in); got != want {
 			t.Errorf("modelRepo(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestContainerSetupPrerequisites(t *testing.T) {
+	t.Setenv("BERNIE_CONFIG_DIR", t.TempDir())
+	t.Setenv("BERNIE_STATE_DIR", t.TempDir())
+	f := readyHost()
+	f.Mode = "container"
+	f.Doctor.Checks = append(f.Doctor.Checks,
+		check("rocm.hipcc", doctor.Fail, "install SDK"), check("python.vllm", doctor.Fail, "build venv"))
+	f.Setup = []setup.Step{
+		{ID: "groups", Done: true, Root: true},
+		{ID: "container.engine", Root: true, Commands: []string{"install engine"}},
+		{ID: "image.pull", Commands: []string{"podman pull image:1"}},
+		{ID: "model.download", Done: true},
+	}
+	doc := Build(f)
+	if s := stepByID(t, doc, StepROCm); s.State != StateDone {
+		t.Fatalf("host SDK blocks container mode: %+v", s)
+	}
+	if s := stepByID(t, doc, StepPythonEnv); s.State != StateSkipped || s.CanRun || len(s.Problems) != 0 {
+		t.Fatalf("container path offers a venv build: %+v", s)
+	}
+	prepared, err := PrepareStep(f, StepContainer, Options{Mode: "container"})
+	if err != nil || prepared.Action != nil || len(prepared.RootCommands) != 1 {
+		t.Fatalf("engine install must remain an operator prerequisite: %+v, %v", prepared, err)
+	}
+	f.Setup[1].Done = true
+	prepared, err = PrepareStep(f, StepContainer, Options{Mode: "container"})
+	if err != nil || prepared.Action == nil {
+		t.Fatalf("image pull cannot run: %+v, %v", prepared, err)
+	}
+	a := prepared.Action
+	if len(a.Steps) != 1 || a.Steps[0].ID != "image.pull" || a.Apply.Mode != "container" || a.Apply.Venv != "" {
+		t.Fatalf("container install includes a host environment: %+v", a)
+	}
+	path := PathAction(f, Options{Mode: "container"})
+	if len(path.Steps) != 1 || path.Steps[0].ID != "image.pull" {
+		t.Fatalf("container path installs more than its missing image: %+v", path.Steps)
+	}
+	f.Setup[2].Done = true
+	if s := stepByID(t, Build(f), StepContainer); s.State != StateDone || s.CanRun {
+		t.Fatalf("installed image is still pending: %+v", s)
+	}
+	f.Doctor.Checks = append(f.Doctor.Checks, check("kernel.amdgpu", doctor.Fail, "load driver"))
+	if s := stepByID(t, Build(f), StepROCm); s.State != StateBlocked {
+		t.Fatalf("container mode bypassed a missing GPU driver: %+v", s)
 	}
 }

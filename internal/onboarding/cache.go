@@ -47,8 +47,15 @@ func Load(ctx context.Context, o Options) (*Document, error) {
 	return doc, nil
 }
 
+// documentSchema is the version of the cached document's shape. Bump it when
+// Document or Step gains, loses or changes a field, so a document written by
+// an older bernie is never served by a newer one.
+const documentSchema = "1"
+
 // documentKey is the cache key of the document of the given options.
-func documentKey(o Options) string { return "onboarding/document/" + optionsFingerprint(o) }
+func documentKey(o Options) string {
+	return "onboarding/document/v" + documentSchema + "/" + optionsFingerprint(o)
+}
 
 // optionsFingerprint names the options of a document: two documents with
 // other options are other facts. The root of the host tree is one of them:

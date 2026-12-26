@@ -36,17 +36,17 @@ function prefRow(it) {
     ? h("p.adv-prefs-choices", "Valid: ", it.choices.join(", ")) : null;
   const hint = it.hint ? h("p.adv-prefs-hint", it.hint) : null;
   const input = h("input.adv-prefs-input", {
-    type: "text", "aria-label": "New value for " + it.key,
+    type: "text", "aria-label": "New value for " + it.name,
     placeholder: it.value ? "" : "(empty)", value: "",
   });
   const send = h("button.small", { type: "button" }, "Save");
   const form = h("form.adv-prefs-form", input, send,
-    h("p.adv-prefs-form-hint", "Save calls bernie config set ", it.key, " <value>."));
+    h("p.adv-prefs-form-hint", "Save calls bernie config set ", it.name, " <value>."));
   form.addEventListener("submit", (e) => { e.preventDefault(); send.click(); });
-  send.addEventListener("click", () => { savePref(it.key, input.value, send, value, source, resolved); });
-  return h("div.adv-prefs-row", { "data-key": it.key },
+  send.addEventListener("click", () => { savePref(it.name, input.value, send, value, source, resolved); });
+  return h("div.adv-prefs-row", { "data-key": it.name },
     h("div.adv-prefs-head",
-      h("span.adv-prefs-key", it.key), source, h("span.adv-prefs-value-wrap", value)),
+      h("span.adv-prefs-key", it.name), source, h("span.adv-prefs-value-wrap", value)),
     resolved, choices, hint, form);
 }
 function setResolved(el, it) {
@@ -58,8 +58,8 @@ function setResolved(el, it) {
 async function savePref(key, value, btn, valueEl, srcEl, resolvedEl) {
   btn.disabled = true; btn.textContent = "Saving…";
   try {
-    const doc = await api("/api/prefs", { method: "PUT", body: { key: key, value: value } });
-    const it = (doc && doc.items || []).find((x) => x.key === key);
+    const doc = await api("/api/prefs", { method: "PUT", body: { name: key, value: value } });
+    const it = (doc && doc.items || []).find((x) => x.name === key);
     if (it) {
       valueEl.textContent = it.value || "–";
       srcEl.textContent = it.source || "default";

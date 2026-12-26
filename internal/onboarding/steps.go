@@ -67,6 +67,15 @@ func accessStep(f *Facts) Step {
 // rocmStep: the ROCm runtime and the kernel are ready.
 func rocmStep(f *Facts) Step {
 	s := Step{ID: StepROCm, Title: "ROCm runtime and kernel", Command: "bernie doctor --category rocm", Action: "Install the ROCm tools"}
+	if f.Mode == "container" {
+		s.Title, s.Action = "Host GPU driver", "Check the host driver"
+		s.Problems = problemsOf(f.Doctor, "kernel.")
+		s.State, s.Summary = StateDone, "The GPU driver is ready; the image supplies the ROCm libraries."
+		if hasFail(f.Doctor, "kernel.") {
+			s.State, s.Summary = StateBlocked, "The host GPU driver is not ready."
+		}
+		return s
+	}
 	s.Problems = problemsOf(f.Doctor, stepChecks[StepROCm]...)
 	if hasFail(f.Doctor, stepChecks[StepROCm]...) || len(rootCommands(f.Setup, "rocm.runtime")) > 0 {
 		s.State = StateBlocked
@@ -80,10 +89,31 @@ func rocmStep(f *Facts) Step {
 	return s
 }
 
+func containerStep(f *Facts) Step {
+	s := Step{ID: StepContainer, Title: "Docker / Podman and vLLM image", Action: "Pull the vLLM image"}
+	s.Problems = problemsOf(f.Doctor, "container.engine", "container.daemon", "container.compose")
+	if commands := rootCommands(f.Setup, "container.engine"); len(commands) > 0 {
+		s.State, s.Summary = StateBlocked, "Install or enable Docker or Podman, then re-check."
+		s.RootCommands, s.Detail = commands, setupWhy(f.Setup, "container.engine")
+		if s.Detail != "" {
+			s.Detail += " "
+		}
+		s.Detail += "No container engine is required: `bernie up --mode host` builds the venv instead."
+		return s
+	}
+	image := setupStep(f.Setup, "image.pull")
+	if image != nil && !image.Done {
+		s.State, s.CanRun, s.Summary = StateTodo, true, "The vLLM image needs to be downloaded. No host venv is built."
+		s.Command, s.Detail = applyCommand([]setup.Step{*image}), image.Why
+		return s
+	}
+	s.State, s.Summary = StateDone, "The container engine and vLLM image are ready."
+	return s
+}
+
 // pythonStep: the venv holds torch and vLLM for this GPU.
 func pythonStep(f *Facts) Step {
 	s := Step{ID: StepPythonEnv, Title: "Python environment (torch and vLLM)", Action: "Build the Python environment"}
-	s.Problems = problemsOf(f.Doctor, stepChecks[StepPythonEnv]...)
 	pending := pendingSetup(f.Setup, pythonSetupSteps)
 	if len(setupSteps(f.Setup, pythonSetupSteps)) == 0 {
 		s.State = StateSkipped
@@ -91,6 +121,7 @@ func pythonStep(f *Facts) Step {
 		s.Command = "bernie doctor --category python"
 		return s
 	}
+	s.Problems = problemsOf(f.Doctor, stepChecks[StepPythonEnv]...)
 	if len(pending) == 0 {
 		s.State = StateDone
 		s.Summary = "The venv holds torch and vLLM for this GPU."
@@ -167,6 +198,9 @@ func serveStep(f *Facts) Step {
 	s := Step{ID: StepServe, Title: "Serve the model", Command: "bernie up", Action: "Start the server"}
 	if f.Recipe != "" {
 		s.Command = "bernie up " + f.Recipe
+	}
+	if f.Mode != "" {
+		s.Command += " --mode " + f.Mode
 	}
 	if run := f.live(); run != nil {
 		s.State = StateRunning

@@ -33,6 +33,7 @@ const (
 	StepAccess    = "access"
 	StepROCm      = "rocm"
 	StepPythonEnv = "python-env"
+	StepContainer = "container"
 	StepModel     = "model"
 	StepRecipe    = "recipe"
 	StepServe     = "serve"
@@ -45,6 +46,7 @@ const (
 // Document is the onboarding document: the ordered steps and the step the
 // operator should do now.
 type Document struct {
+	Mode  string `json:"mode"`
 	Next  string `json:"next"`
 	Steps []Step `json:"steps"`
 	// NextAction is the next step in words: the sentence that says what to
@@ -155,11 +157,19 @@ type Problem struct {
 // Build derives the onboarding document from the facts. The steps come in
 // the order of the path; the last three are extras that never block.
 func Build(f *Facts) *Document {
-	doc := &Document{Steps: []Step{}}
+	doc := &Document{Mode: f.Mode, Steps: []Step{}}
+	if doc.Mode == "" {
+		doc.Mode = "host"
+	}
 	doc.Steps = append(doc.Steps,
 		hardwareStep(f),
 		accessStep(f),
 		rocmStep(f),
+	)
+	if f.Mode == "container" {
+		doc.Steps = append(doc.Steps, containerStep(f))
+	}
+	doc.Steps = append(doc.Steps,
 		pythonStep(f),
 		modelStep(f),
 		recipeStep(f),

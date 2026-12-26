@@ -41,11 +41,11 @@ bernie does these tasks:
 - **Data over code.** Model and hardware knowledge lives in recipes (YAML).
   Go code holds only generic mechanics.
 - **No `/tmp`.** All files go under the XDG paths in [§12](#12-files-and-paths).
-- **Docker optional.** Every feature works with Docker or Podman and
-  without any container engine. Every recipe runs in host mode. Container
-  mode is an option a recipe adds with `container.image`. A host without an
-  engine is a normal host: container checks are `skip`, never `fail`, and
-  `up` selects host mode.
+- **Container default, engine optional.** bernie runs the recipe's published
+  image in Docker or Podman by default. A host without an engine still works:
+  `--mode host` runs the same recipe from a Python venv, and the container
+  step names the engine install commands. Container checks on a host without
+  an engine are `skip`, never `fail`.
 - **Never break other platforms.** A recipe declares its GPU architectures.
   bernie refuses to launch a recipe on GPUs that do not match.
 - **Many devices.** Support covers AMD RDNA GPUs from the Radeon PRO V620 and
@@ -105,7 +105,7 @@ needs a reason in its description.
 | Term | Meaning |
 |---|---|
 | host | The Linux machine with the GPUs. |
-| mode | How vLLM runs: `host` (a Python venv on the host) or `container` (Docker or Podman). |
+| mode | How vLLM runs: `container` (the default; Docker or Podman) or `host` (a Python venv on the host). |
 | engine | The container program: `docker` or `podman`. |
 | device access | How a container gets the GPU: `classic` (the device nodes of the host) or `cdi` (the AMD Container Toolkit). |
 | recipe | A YAML file that describes one vLLM configuration. |
@@ -171,7 +171,7 @@ other file, script or compose file is required.
      `priority`, then id. A recipe with a required input and no value is
      skipped. A named recipe with a missing input stops `up`.
   3. It selects the mode (flag, config, else `container` when the recipe has
-     an image and an engine is usable, else `host`).
+     an image, else `host`).
   4. It plans the setup steps. A pending root step stops `up` and prints the
      commands.
   5. It asks for confirmation once, unless `--yes` is given.
@@ -331,6 +331,12 @@ the host (the doctor report, the setup plan, the recipes and the runs), and
 every front end reads that one document, so the page and the command cannot
 disagree.
 
+The document reports its effective `mode` (`host` or `container`). Container
+mode inserts a `container` step after `rocm`: engine installation/enabling is
+an operator prerequisite, then bernie can pull the selected recipe's image.
+The `python-env` step is skipped. The GPU driver and device permissions still
+apply, but the host HIP SDK and Python packages are not prerequisites.
+
 A step has this record:
 
 ```json
@@ -342,9 +348,9 @@ A step has this record:
  "estimate": {"seconds": 0, "size_bytes": 0}}
 ```
 
-- `id` is stable: `hardware`, `access`, `rocm`, `python-env`, `model`,
-  `recipe`, `serve`, `verify`, then the extras `bench`, `tuning` and
-  `power`. The steps come in that order. The extras never hold the path.
+- `id` is stable: `hardware`, `access`, `rocm`, then `container` in container
+  mode, `python-env`, `model`, `recipe`, `serve`, `verify`, and the extras
+  `bench`, `tuning` and `power`. The steps come in that order. The extras never hold the path.
 - `state` is `done` (the postcondition holds), `todo` (something is missing
   and bernie can do it), `running` (a job is doing it now), `blocked` (only
   the operator can do it) or `skipped` (the step does not apply to this
@@ -2416,7 +2422,7 @@ The sparklines of the last minute keep every sample.
 | GET | `/api/bench/csv?id=ID` | `bench show ID --csv` as a `text/csv` download named `ID.csv`. 404 for an unknown result. |
 | GET | `/api/eval` | `bench eval list` JSON: the saved eval results, without their cases. |
 | GET | `/api/eval/{id}` | `bench eval show ID` JSON. With `format=csv`, `bench eval show ID --csv` as a `text/csv` download named `ID.csv`. 404 for an unknown result. |
-| GET | `/api/onboarding` | the onboarding checklist of this host ([§3.3](#33-the-onboarding-checklist)). The document comes from the cache when it is younger than 15 s; an older one is served with `stale` and refreshed in the background. |
+| GET | `/api/onboarding` | the onboarding checklist of this host ([§3.3](#33-the-onboarding-checklist)). Optional `mode=host\|container`, `recipe=ID`, and repeated `set=K=V` select the same inputs as setup actions; invalid modes answer 400. Mode and recipe have separate cache entries. The document comes from the cache when younger than 15 s; an older one is served with `stale` and refreshed in the background. |
 | GET | `/api/setup/runs` | the records of the setup runs of this host, newest first, and the newest one in full ([§6.4](#64-the-run-record)). The answer is `{"runs": [Run], "run": Run}`. |
 | GET | `/api/setup/runs/{id}/log/{step}` | the log of one step of a run: `{"run": "", "step": "", "lines": [""], "truncated": false}`. The tail of the log, at most 400 lines. |
 | POST | `/api/setup/verify` | start the check of the venv again in the background → the job document. The job runs the `venv.verify` step through the same function the CLI and the MCP server use ([§6.4](#64-the-run-record)), so the record of the run is the one of the other front ends. The body is `{"mode": "", "venv": ""}`. One job runs at a time: a call that finds the slot taken answers 409. |
@@ -2428,8 +2434,8 @@ The sparklines of the last minute keep every sample.
 | GET | `/api/jobs/{id}/events` | Server-sent events of a job: one `line` event per output line, then a `done` or `failed` event with the job document. The stream replays the buffered lines from the beginning; every line event carries the number of the line as its id, and `Last-Event-ID` (or `last_event_id`) asks for the lines after it. |
 | POST | `/api/refresh` | drop every cached answer of the host (`hw`, `topo`, `doctor`, `onboarding`, `power`, `runs`). The next reader of one of those endpoints re-probes the host. The Re-check buttons of the Setup, Topology and Advanced tabs call it before they reload, so a cable that changed or a check that just resolved shows up without a page reload (ia.md R27). |
 | GET | `/api/models` | the `bernie models` document: the ids `/v1/models` answers when a run is serving, the repos the Hugging Face cache on this host holds with their snapshot commit and the hub cache root. A failure to read the live server is in `live_error` and does not stop the cached part of the report (ia.md R31). |
-| GET | `/api/prefs` | the `bernie config show` document: the ordered list of keys with their value, the source (`config`, `$BERNIE_VENV`, `$VIRTUAL_ENV`, `$HF_HOME`, `default`, `conventional`, `ambiguous`, `none`), the resolved value when one applies, the choices and the hint. Secrets (the fleet token) are stripped before the document leaves the file (ia.md R28). |
-| PUT | `/api/prefs` | write one `{key, value}` pair: the write goes through the same `Config.SetKey` the CLI uses, so the same validation runs. An unknown key answers 400. The new document is returned. The `X-Bernie: 1` guard of the auth middleware applies. |
+| GET | `/api/prefs` | the `bernie config show` document: ordered `items` identify each setting by `name`, with its `value`, `source` (`config`, `$BERNIE_VENV`, `$VIRTUAL_ENV`, `$HF_HOME`, `default`, `conventional`, `ambiguous`, `none`), `resolved` value when one applies, `choices` and `hint`. The `keys` array lists settable names. Secrets (the fleet token) are stripped before the document leaves the file (ia.md R28). |
+| PUT | `/api/prefs` | write one `{name, value}` pair: the write goes through the same `Config.SetKey` the CLI uses, so the same validation runs. A missing or unknown name answers 400. The new document is returned. The `X-Bernie: 1` guard of the auth middleware applies. |
 | GET | `/api/report` | the redacted share report of this host: a markdown document an operator can paste into an issue, a chat or a ticket. The same document is the answer of `bernie doctor --report` and of the MCP tool `report`. No hostname, no username, no token, no path with the name of the user (ia.md R24). |
 | GET | `/api/fleet` | the fleet of this box: `{"path", "hosts": [{"name", "url", "me", "reachable", "error", "state", "recipe", "gen_tok_s", "gpus", "vram_total_gb"}]}`. This box comes first, then every configured peer. The token of a peer stays in the config file and is never in the answer. The read of a peer is SSRF-safe: only the configured hosts are reached, only the fixed paths of the allowlist, with a three second timeout, a 256 KiB body cap and no redirect followed. A peer that does not answer keeps its row and says why: the gap stays a gap. The answer is held for five seconds (ia.md R23). |
 | POST | `/api/fleet` | add one peer to the configured fleet: `{"name", "url", "token"}`. The token is stored in the config file (0600 when a token is set) and is never echoed in the response. A bad URL answers 400; a name that already exists answers 409. The `X-Bernie: 1` guard of the auth middleware applies. |

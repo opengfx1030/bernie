@@ -19,7 +19,7 @@ func (h *handler) getPrefs(w http.ResponseWriter, r *http.Request) {
 }
 
 type prefWrite struct {
-	Key   string `json:"key"`
+	Key   string `json:"name"`
 	Value string `json:"value"`
 }
 
@@ -31,11 +31,11 @@ func (h *handler) putPrefs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if in.Key == "" {
-		httpjson.Error(w, http.StatusBadRequest, "missing key")
+		httpjson.Error(w, http.StatusBadRequest, "missing setting name")
 		return
 	}
 	if !knownKey(in.Key) {
-		httpjson.Error(w, http.StatusBadRequest, "unknown key "+in.Key)
+		httpjson.Error(w, http.StatusBadRequest, "unknown setting "+in.Key)
 		return
 	}
 	rep, err := app.SetPref(r.Context(), in.Key, in.Value)

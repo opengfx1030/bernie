@@ -119,7 +119,9 @@ func Plan(ctx context.Context, h host.Info, r rocm.Report, o Options) []Step {
 	}
 	o.GPUArchs = uniq(o.GPUArchs)
 	pl := planner{ctx: ctx, h: h, r: r, o: o, site: sitePackages(o.Venv), targets: devices.CodeTargets(o.GPUArchs)}
-	pl.venvOK, pl.venvFailed = pl.venvState()
+	if o.Mode != "container" {
+		pl.venvOK, pl.venvFailed = pl.venvState()
+	}
 	all := []Step{
 		pl.groups(), pl.rocmRuntime(), pl.containerEngine(),
 		pl.venvCreate(), pl.venvTorch(), pl.causalConv1D(), pl.flashAttn(), pl.vllmBuild(), pl.venvVerify(),

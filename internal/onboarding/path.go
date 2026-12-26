@@ -76,7 +76,11 @@ func (a *Action) runPath(ctx context.Context, log io.Writer) error {
 		for i, s := range a.Steps {
 			ids[i] = s.ID
 		}
-		fmt.Fprintf(log, "== %s: %s\n", StepPythonEnv, "Build the Python environment")
+		if a.Mode == "container" {
+			fmt.Fprintf(log, "== %s: %s\n", StepContainer, "Prepare the container image")
+		} else {
+			fmt.Fprintf(log, "== %s: %s\n", StepPythonEnv, "Build the Python environment")
+		}
 		if _, err := setup.ApplyRun(ctx, a.Steps, ids, log, a.Apply); err != nil {
 			return err
 		}

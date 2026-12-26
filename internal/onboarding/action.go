@@ -77,10 +77,13 @@ type Action struct {
 // raw output mirrored (`Mirror: true`); the CLI passes Verbose so the
 // markers ride on top of the printer instead of getting suppressed.
 func applyOptions(mode, recipe, venv string, verbose bool) setup.ApplyOptions {
+	if mode != "container" {
+		venv = setup.ResolveRunVenv(venv)
+	}
 	return setup.ApplyOptions{
 		Mode:    mode,
 		Recipe:  recipe,
-		Venv:    setup.ResolveRunVenv(venv),
+		Venv:    venv,
 		Store:   setup.DefaultRunStore(),
 		Mirror:  true,
 		Verbose: verbose,
@@ -133,8 +136,14 @@ func PrepareStep(f *Facts, step string, o Options) (*PreparedStep, error) {
 // step needs root or has nothing left to do.
 func ActionFor(f *Facts, step string, o Options) (*Action, error) {
 	a := &Action{Step: step, Venv: o.Venv, Sets: o.Sets, Engine: o.Engine, Name: o.Name,
-		Apply: applyOptions(o.Mode, o.Recipe, o.Venv, o.Verbose)}
+		Apply: applyOptions(f.Mode, f.Recipe, o.Venv, o.Verbose)}
 	switch step {
+	case StepContainer:
+		pending := pendingSetup(f.Setup, []string{"image.pull"})
+		if len(pending) == 0 {
+			return nil, ErrNoAction
+		}
+		a.Kind, a.Steps = ActionSetup, pending
 	case StepPythonEnv:
 		pending := pendingSetup(f.Setup, pythonSetupSteps)
 		if len(pending) == 0 {

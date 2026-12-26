@@ -19,7 +19,7 @@ type PrefsReport struct {
 
 // Pref is one row of the preferences panel.
 type Pref struct {
-	Key      string   `json:"key"`
+	Key      string   `json:"name"`
 	Value    string   `json:"value"`
 	Source   string   `json:"source"`
 	Resolved string   `json:"resolved,omitempty"`

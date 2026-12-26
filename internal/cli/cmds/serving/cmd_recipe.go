@@ -118,7 +118,7 @@ func init() {
 // prepareFlags are the flags shared by recipe plan, serve and compose.
 func prepareFlags(fs *flag.FlagSet, o *runner.PrepareOptions, sets *cli.MultiFlag) {
 	fs.Var(sets, "set", "override: INPUT=VALUE or section.key=VALUE (YAML value), repeatable")
-	fs.StringVar(&o.Mode, "mode", "", "host or container (default: config, else container when the recipe has an image and an engine is usable)")
+	fs.StringVar(&o.Mode, "mode", "", "host or container (default: config, else container when the recipe has an image)")
 	fs.StringVar(&o.Name, "name", "", "run name (default: recipe id)")
 	fs.StringVar(&o.Engine, "engine", "", "docker or podman (default: config, else the first usable)")
 	fs.StringVar(&o.DeviceAccess, "device-access", "", "classic, cdi or auto (default: config, else the recipe, else auto)")

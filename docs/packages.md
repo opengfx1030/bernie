@@ -343,7 +343,7 @@ its JSON body, the MCP server checks its input schema. `app` never prints.
 ## onboarding
 
 ```go
-type Document struct { Next string; Steps []Step; FactsAgeS int; Stale bool }  // the checklist
+type Document struct { Mode, Next string; Steps []Step; FactsAgeS int; Stale bool }  // the checklist
 type Step struct { ID, Title, State, Summary, Detail, Command string; CanRun bool;
     RootCommands []string; Progress *Progress; Problems []Problem }
 type Problem struct { ID, Title, Status, Detail, Fix, Doc string }  // a doctor check

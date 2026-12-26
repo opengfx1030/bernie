@@ -23,7 +23,7 @@ func init() {
 		fs := c.Flags(cmd)
 		var sets cli.MultiFlag
 		fs.Var(&sets, "set", "override: INPUT=VALUE or section.key=VALUE, repeatable")
-		mode := fs.String("mode", "", "host or container (default: config; else container when the recipe and an engine allow it)")
+		mode := fs.String("mode", "", "host or container (default: config; else container when the recipe has an image)")
 		engine := fs.String("engine", "", "docker or podman")
 		name := fs.String("name", "", "run name (default: recipe id)")
 		yes := fs.Bool("yes", false, "do not ask for confirmation")

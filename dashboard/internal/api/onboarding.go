@@ -22,7 +22,13 @@ const jobPoll = 300 * time.Millisecond
 // from the cache when it is fresh enough; a document past its time to live
 // is served as it is and refreshed in the background (spec §3.3).
 func (h *handler) getOnboarding(w http.ResponseWriter, r *http.Request) {
-	doc, err := app.OnboardingCached(r.Context(), app.OnboardingOptions{})
+	q := r.URL.Query()
+	mode := q.Get("mode")
+	if mode != "" && mode != "host" && mode != "container" {
+		httpjson.Error(w, http.StatusBadRequest, "mode must be host or container")
+		return
+	}
+	doc, err := app.OnboardingCached(r.Context(), app.OnboardingOptions{Mode: mode, Recipe: q.Get("recipe"), Sets: q["set"]})
 	if err != nil {
 		httpjson.Error(w, http.StatusInternalServerError, err.Error())
 		return

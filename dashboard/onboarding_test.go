@@ -73,3 +73,39 @@ func TestAnUnknownStepIsRefused(t *testing.T) {
 		t.Fatalf("unknown step: %d %s", w.Code, w.Body.String())
 	}
 }
+
+func TestOnboardingInstallationModeIsolation(t *testing.T) {
+	for _, key := range []string{"BERNIE_CONFIG_DIR", "BERNIE_STATE_DIR", "BERNIE_ROOT"} {
+		t.Setenv(key, t.TempDir())
+	}
+	h := newServer(Options{Listen: "127.0.0.1:7860"}).handler()
+	for _, mode := range []string{"host", "container", "host"} {
+		w := do(t, h, "GET", "/api/onboarding?mode="+mode, map[string]string{"Host": "127.0.0.1:7860"})
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s checklist: %d %s", mode, w.Code, w.Body.String())
+		}
+		var doc struct{ Steps []struct{ ID, State string } }
+		if err := json.Unmarshal(w.Body.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		var python, container string
+		for _, step := range doc.Steps {
+			if step.ID == "python-env" {
+				python = step.State
+			}
+			if step.ID == "container" {
+				container = step.State
+			}
+		}
+		if mode == "container" && (python != "skipped" || container == "") {
+			t.Fatalf("container checklist reused the host path: %+v", doc)
+		}
+		if mode == "host" && (python == "skipped" || container != "") {
+			t.Fatalf("host checklist reused the container path: %+v", doc)
+		}
+	}
+	w := do(t, h, "GET", "/api/onboarding?mode=invalid", map[string]string{"Host": "127.0.0.1:7860"})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("invalid mode: %d", w.Code)
+	}
+}
