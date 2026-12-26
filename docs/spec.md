@@ -188,8 +188,8 @@ other file, script or compose file is required.
   7. It starts the dashboard on `--listen` (default `127.0.0.1:7860`), unless
      `--no-dash` is given, and prints the URL to open (with `?token=` in token
      mode). With `--json` no dashboard is started. The dashboard is reachable
-     while the server loads the model: the
-     Logs tab shows the run as `starting`, its phase sentence and its log.
+     while the server loads the model: the inline logs section in
+     Recipes & Tuning (`#recipes/logs`) shows the run as `starting`, its phase sentence and its log.
   8. It waits until the run is `running` ([§8.3](#83-run-record)): `/health`
      answers and the server answered a one-token completion (`--wait`,
      default 30 minutes). It prints the progress. A run that is still
@@ -306,7 +306,7 @@ other file, script or compose file is required.
 | `bernie bench eval list` / `eval show <ID> [--csv]` / `eval tracks` | no | Saved eval results; the suites and the tracks. `--csv` prints the cases of a result as CSV ([§10.5](#105-quality-evaluation)). |
 | `bernie bench eval propose --goal TEXT [--url U] [--kind K] [--model M]` | no | Ask the local model to suggest an eval run for a goal; print the checked run and its command. Starts nothing ([§10.5](#105-quality-evaluation)). |
 | `bernie config show` / `config set <KEY> <VALUE>` | yes (config file) | User defaults. |
-| `bernie fleet add <NAME> <URL> [--token T]` / `fleet rm <NAME>` / `fleet ls` | yes (config file) | List of other bernie hosts the Fleet tab watches. The token is stored in the config file with `0600`; it is never sent to the browser ([§11](#11-dashboard)). |
+| `bernie fleet add <NAME> <URL> [--token T]` / `fleet rm <NAME>` / `fleet ls` | yes (config file) | List of other bernie hosts shown in the Fleet section of Dashboard (`#dashboard/fleet`). The token is stored in the config file with `0600`; it is never sent to the browser ([§11](#11-dashboard)). |
 | `bernie dash [--listen ADDR] [--token T] [--demo] [--host]` | no | Start the dashboard in the foreground. `--demo` serves a captured host and a fake run from a sandbox under the user cache, with the banner "Demo: nothing here is real"; it needs no GPU and changes nothing on the host. `--host` binds every interface ([§3.2](#32-rules)). |
 | `bernie dash start [--listen ADDR] [--token T] [--rotate-token] [--no-systemd] [--show-token] [--host] [--json]` | yes (a background process) | Start the dashboard as a service that outlives the shell ([§11.1](#111-the-dashboard-service)). |
 | `bernie dash stop [--json]` | yes | Stop the dashboard service. |
@@ -486,13 +486,11 @@ sends it back in the `Last-Event-ID` header (or in `last_event_id`) and gets
 the lines after it. A job that failed or finished stays readable: its
 document lives on disk.
 
-The Setup tab reads the record of the setup runs: `GET /api/setup/runs`
-returns the records of this host, newest first, and the newest one in full;
-`GET /api/setup/runs/{id}/log/{step}` returns the log of one step of a run
-(the tail, at most 400 lines). The button of the Setup tab is a setup run:
-it writes the record of [\u00a76.4](#64-the-run-record), and the page shows
-the step that runs now, the time every step took, and the log of the step
-under its row. A reload re-attaches: the record is on disk.
+The Host Check view (`#check`) reads machine readiness from `GET /api/onboarding`,
+while `GET /api/setup/runs` returns the records of setup runs on this host,
+newest first, and the newest one in full; `GET /api/setup/runs/{id}/log/{step}`
+returns the log of one step of a run (the tail, at most 400 lines). A setup run
+writes the record of [§6.4](#64-the-run-record) to disk so a reload re-attaches.
 
 ## 4. Host inspection (`hw`, `topo`)
 
@@ -983,7 +981,7 @@ produced: the verification JSON of the check of the venv, with the versions,
 the torch and the HIP version, the count of the RDNA ops, the `all_reduce`,
 the result of `ldd`, the path of the rocBLAS and the ordered `components`
 list of [§6.2](#62-the-host-venv) — the same JSON the CLI prints, the MCP
-server returns and the Setup tab of the dashboard renders.
+server returns and the Host Check view (`#check`) of the dashboard reads.
 
 Every step keeps its own log, `<state>/setup/<run-id>/<step>.log`: the
 command line first, then the output with a timestamp on every line. The
@@ -1019,12 +1017,10 @@ The commands:
   and keeps printing it with `-f`.
 - `bernie status --steps` carries the time of every step of the newest run.
 
-The button of the Setup tab is a setup run: it writes the same record, and
-the page reads it ([§11](#11-dashboard)). The venv detail of the tab holds
-a second button, `Verify again`: it starts the check of the venv in the
-background (`POST /api/setup/verify`) and the page reads the new record
-when the job ends. The MCP server reads the record with the
-`setup_report` tool ([§13.4](#134-tools)).
+Setup runs write the same record, and the dashboard reads it
+([§11](#11-dashboard)). `POST /api/setup/verify` starts the check of the venv
+in the background and writes a new record when the job ends. The MCP server
+reads the record with the `setup_report` tool ([§13.4](#134-tools)).
 
 ## 7. Recipes
 
@@ -2399,29 +2395,27 @@ words, `Auto` (the default: the page follows the system and follows it
 live), `Dark` and `Light`; the choice is kept in `localStorage`
 (`bernie.theme`) and the palette is put on `<html>` as `data-theme="dark"`
 or `data-theme="light"` before the first paint, so the page never shows the
-other palette for a moment. The Topology tab is the tab of the PCIe tree, of
-the link classes and of the P2P readiness checklist: it reads `/api/topo` and
-`/api/topo/check`, its route is `#topology`, and the old route
-`#dashboard/topology` is gone (the topology is a tab of its own now, not a
-section of the Dashboard tab). The Chat tab sends one prompt to the run that
-serves and streams the answer back; it keeps no history. Fleet is planned:
-its tab carries one honest sentence and no control. The Advanced tab is the
-operator's console: the things about the host that belong to no single tab.
-It holds the exact per-GPU table, the power caps with the only write of the
-page, the doctor report in full (every category, every check), the jobs of
-the host, the run record with the measures of the server and the raw
-documents of every endpoint it reads. It reads `/api/hw`, `/api/runs`,
-`/api/doctor`, `/api/power`, `/api/jobs` and the shared telemetry stream of
-`/api/telemetry`, it adds no endpoint, and the old route `#classic` still
-lands on it. The old first-dashboard layout is gone from it: the tiles and
-the cards are on the Dashboard tab, the PCIe tree and the P2P checklist are
-on the Topology tab, and the known problems are on the Logs tab. The
-Dashboard tab keeps its clear operational view and ends with a `Show details`
-disclosure: the same per-GPU table, the window of the history, the power
-read-out of every card and the raw documents of `/api/telemetry`,
-`/api/hw`, `/api/runs` and `/api/gpus/history`. The history of the cards
-(`/api/gpus/history`) is read by the Dashboard tab. A number this host does
-not measure is shown as a dash with the words "n/a on this host".
+other palette for a moment. The dashboard groups its UI into five menus:
+`Dashboard` (`#dashboard`, including PCIe/PLX topology at `#dashboard/topology`
+and Fleet at `#dashboard/fleet`), `Host Check` (`#check`), `Chat` (`#chat`),
+`Benchmarks` (`#benchmark`, including quality evaluations at
+`#benchmark/quality`), and `Recipes & Tuning` (`#recipes`, including inline run
+logs at `#recipes/logs` and tuning at `#recipes/tuning`). Old hashes (`#home`,
+`#overview`, `#gpus`, `#runs`, `#topology`, `#fleet`, `#setup`, `#bench`,
+`#quality`, `#engines`, `#logs`, `#advanced`, `#classic`) alias onto these five
+menus. PLX topology reads `/api/topo` and `/api/topo/check`. Chat sends one
+prompt to the selected server and streams the answer back without history.
+Recipes & Tuning holds discovered engines, recipe planning, inline logs with
+failure findings, power caps, TunableOp profiles, tools, preferences,
+background jobs, and raw host documents; it reads `/api/discover`, `/api/runs`,
+`/api/recipes`, `/api/tuning`, `/api/doctor`, `/api/power`, `/api/jobs`, and
+the shared telemetry stream of `/api/telemetry`. The Dashboard tab keeps its
+clear operational view and ends with a `Show details` disclosure: the same
+per-GPU table, the window of the history, the power read-out of every card and
+the raw documents of `/api/telemetry`, `/api/hw`, `/api/runs` and
+`/api/gpus/history`. The history of the cards (`/api/gpus/history`) is read by
+the Dashboard tab. A number this host does not measure is shown as a dash with
+the words "n/a on this host".
 When more than one server serves, the head of the Dashboard tab has a
 server picker. The engine numbers, the sparklines, Connect an app and Chat
 follow the picked server; the browser keeps the choice, and a server that
@@ -2443,7 +2437,7 @@ The sparklines of the last minute keep every sample.
 | GET | `/api/glossary` | the words bernie uses that a reader who has never run vLLM may not know: `{"words": [{"term": "HIP", "meaning": "The number a program uses to name a GPU."}]}`. The page lists the words that stand on the tab it is on. |
 | GET | `/api/recipes` | `recipe list --all` JSON |
 | GET | `/api/recipes/{id}/plan` | `recipe plan` JSON (query `set=K=V`, repeatable; `mode`; `name`). A container plan with an image also carries `compose`: the generated `compose.yml` (ia.md §5 R42). |
-| GET | `/api/runs` | `ps` JSON. An exited run has `findings` ([§8.3](#83-run-record)); the Logs tab shows them next to its log. A live run has `phase` ([§5.4](#54-log-phase)); the Logs tab shows the sentence under its state badge. |
+| GET | `/api/runs` | `ps` JSON. An exited run has `findings` ([§8.3](#83-run-record)); the inline logs section in Recipes & Tuning (`#recipes/logs`) shows them next to its log. A live run has `phase` ([§5.4](#54-log-phase)); Dashboard and inline logs show the sentence under its state badge. |
 | POST | `/api/runs` | `{"recipe": "", "set": ["K=V"], "mode": "", "name": ""}` → run record. A name that is already running answers 409 Conflict. |
 | DELETE | `/api/runs/{name}` | stop (an attached run is only forgotten) |
 | GET | `/api/discover` | the inference servers of this host ([§8.5](#85-servers-found-on-this-host)). Read-only. |
@@ -2481,12 +2475,12 @@ The sparklines of the last minute keep every sample.
 | GET | `/api/setup/runs/{id}/log/{step}` | the log of one step of a run: `{"run": "", "step": "", "lines": [""], "truncated": false}`. The tail of the log, at most 400 lines. |
 | POST | `/api/setup/verify` | start the check of the venv again in the background → the job document. The job runs the `venv.verify` step through the same function the CLI and the MCP server use ([§6.4](#64-the-run-record)), so the record of the run is the one of the other front ends. The body is `{"mode": "", "venv": ""}`. One job runs at a time: a call that finds the slot taken answers 409. |
 | POST | `/api/onboarding/{step}/run` | start the action of a step in the background → the job document. A step that needs root answers `{"step": "", "root_required": true, "commands": []}` and runs nothing. |
-| POST | `/api/onboarding/path/run` | start the whole path that bernie can do itself in the background → the job document. The body is the same as the step run. It is the one action of the Setup tab. A step that needs root answers `{"step": "path", "root_required": true, "commands": []}` and runs nothing. |
+| POST | `/api/onboarding/path/run` | start the whole path that bernie can do itself in the background → the job document. The body is the same as the step run. A step that needs root answers `{"step": "path", "root_required": true, "commands": []}` and runs nothing. |
 | POST | `/api/jobs/{id}/stop` | stop the job with this id → `{"id": "", "stopped": true}`. `stopped` is false when the job runs in another process and cannot be stopped from here. |
 | GET | `/api/jobs` | the jobs of this host, newest first: `[{id, step, state, started_at, finished_at, phase, progress}]`. The list holds at most 50 jobs; `limit` takes 1 to 200. |
 | GET | `/api/jobs/{id}` | the job document: `{"id", "step", "state", "phase", "progress", "error", "findings", "lines", "started_at", "finished_at"}`. `progress` holds the numbers of the work when the step counts them ([§3.3](#33-the-onboarding-checklist)). |
 | GET | `/api/jobs/{id}/events` | Server-sent events of a job: one `line` event per output line, then a `done` or `failed` event with the job document. The stream replays the buffered lines from the beginning; every line event carries the number of the line as its id, and `Last-Event-ID` (or `last_event_id`) asks for the lines after it. |
-| POST | `/api/refresh` | drop every cached answer of the host (`hw`, `topo`, `doctor`, `onboarding`, `power`, `runs`). The next reader of one of those endpoints re-probes the host. The Re-check buttons of the Setup, Topology and Advanced tabs call it before they reload, so a cable that changed or a check that just resolved shows up without a page reload (ia.md R27). |
+| POST | `/api/refresh` | drop every cached answer of the host (`hw`, `topo`, `doctor`, `onboarding`, `power`, `runs`). The next reader of one of those endpoints re-probes the host. The refresh buttons in Host Check, Dashboard PLX links, and Recipes & Tuning call it before they reload, so a cable that changed or a check that just resolved shows up without a page reload (ia.md R27). |
 | GET | `/api/models` | the `bernie models` document: the ids `/v1/models` answers when a run is serving, the repos the Hugging Face cache on this host holds with their snapshot commit and the hub cache root. A failure to read the live server is in `live_error` and does not stop the cached part of the report (ia.md R31). |
 | GET | `/api/prefs` | the `bernie config show` document: ordered `items` identify each setting by `name`, with its `value`, `source` (`config`, `$BERNIE_VENV`, `$VIRTUAL_ENV`, `$HF_HOME`, `default`, `conventional`, `ambiguous`, `none`), `resolved` value when one applies, `choices` and `hint`. The `keys` array lists settable names. Secrets (the fleet token) are stripped before the document leaves the file (ia.md R28). |
 | PUT | `/api/prefs` | write one `{name, value}` pair: the write goes through the same `Config.SetKey` the CLI uses, so the same validation runs. A missing or unknown name answers 400. The new document is returned. The `X-Bernie: 1` guard of the auth middleware applies. |
@@ -2500,8 +2494,8 @@ Two endpoints of the table have no consumer on the page: `POST /api/bench`
 (the synchronous form; the Benchmark tab starts a run in the background with
 `POST /api/bench/run`) and `GET /api/jobs` (the page reads the job of a step
 from the job document of that step). The `level` and `q` parameters of `GET
-/api/runs/{name}/log` are answered by the API, but the Logs tab filters the
-lines in the browser.
+/api/runs/{name}/log` are answered by the API, but the inline logs view in
+Recipes & Tuning (`#recipes/logs`) filters the lines in the browser.
 
 A benchmark job is a benchmark that runs in the background. The job has an
 id, a state (`running`, `done` or `failed`), a phase, the counters of the
@@ -2617,20 +2611,15 @@ person reads and the document an agent gets are the same one. Every
 command the page shows has a copy button, and the button copies the
 command exactly as it is shown.
 
-The Setup tab is the first tab of the page. It renders the onboarding
-document of [§3.3](#33-the-onboarding-checklist) and holds no state of its
-own: what the server reports is what the page shows, and a re-check asks
-the server again. A step that bernie can do is started with `POST
-/api/onboarding/{step}/run`; its output arrives on the event stream of the
-job (`GET /api/jobs/{id}/events`) and the page shows it under the step. A
-A step that needs root shows its commands and a copy button, and the page
-never runs them. The venv detail of the tab (the components of the
-`venv.verify` step) holds a `Verify again` button: it starts the check of
-the venv in the background (`POST /api/setup/verify`), it is disabled while
-the check runs, and the page paints the components of the new record when
-the job ends. The Advanced disclosure of the Setup tab holds the raw
-document of `GET /api/onboarding` and the commands that produce it
-(`bernie status --steps`, `bernie status --json`).
+The Host Check view (`#check`) renders machine readiness from the onboarding
+document of [§3.3](#33-the-onboarding-checklist), doctor checks, P2P readiness,
+and the redacted host report. It holds no state of its own: what the server
+reports is what the page shows, and `Re-check host` asks the server again. Steps
+that need root show their commands with a copy button; the page never runs
+them. Optional host-mode Python/vLLM setup commands stay collapsed in a
+disclosure. The onboarding API endpoints (`POST /api/onboarding/{step}/run`,
+`GET /api/jobs/{id}/events`, `POST /api/setup/verify`) remain available for
+CLI/API automation and write records under `<state>/setup/`.
 
 ## 12. Files and paths
 
