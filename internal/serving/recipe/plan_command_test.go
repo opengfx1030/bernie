@@ -105,3 +105,65 @@ model: {source: /m}
 		t.Errorf("cmd-explicit list entry = %+v", e)
 	}
 }
+
+func TestCommandEnginesStrataAndTensorFold(t *testing.T) {
+	s := set(t, map[string]string{
+		"strata-ok": `schema: 1
+name: Strata
+status: reference
+engine: strata
+command: ["strata"]
+requires: {arch: [gfx1030, gfx1100], gpus: 1}
+model: {source: /m/st}
+args: {model: /m/st, host: 127.0.0.1, port: 18220}
+`,
+		"tf-ok": `schema: 1
+name: TensorFold
+status: reference
+engine: tensorfold
+command: ["tensorfold", "serve"]
+requires: {arch: [gfx1030, gfx1100], gpus: 1}
+model: {source: /m/tf}
+args: {model: /m/tf, host: 127.0.0.1, port: 8080}
+`,
+		"bad-engine": `schema: 1
+name: Bad
+status: reference
+engine: unknown
+command: ["unknown"]
+requires: {arch: [gfx1030], gpus: 1}
+model: {source: /m}
+`,
+	})
+	for _, tc := range []struct {
+		id, engine string
+		cmd        []string
+		port       int
+	}{
+		{"strata-ok", "strata", []string{"strata"}, 18220},
+		{"tf-ok", "tensorfold", []string{"tensorfold", "serve"}, 8080},
+	} {
+		r, err := s.Resolve(tc.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if errs := Validate(r); len(errs) > 0 {
+			t.Fatalf("%s validate: %v", tc.id, errs)
+		}
+		p, err := BuildPlan(r, PlanOptions{})
+		if err != nil {
+			t.Fatalf("%s plan: %v", tc.id, err)
+		}
+		if p.Engine != tc.engine || p.Entrypoint != "command" || !reflect.DeepEqual(p.Command, tc.cmd) || p.Port != tc.port {
+			t.Errorf("%s plan = engine:%q ep:%q cmd:%q port:%d", tc.id, p.Engine, p.Entrypoint, p.Command, p.Port)
+		}
+	}
+	bad, err := s.Resolve("bad-engine")
+	if err != nil {
+		t.Fatal(err)
+	}
+	errs := strings.Join(Validate(bad), "; ")
+	if !strings.Contains(errs, "strata, tensorfold or llama.cpp") {
+		t.Errorf("bad-engine errs = %q", errs)
+	}
+}

@@ -27,7 +27,20 @@ func TestParseServe(t *testing.T) {
 		{"/usr/local/bin/hix2 serve --model /m/qwen4 --port 18094", true, 18094, "/m/qwen4", "hix2"},
 		{"/opt/radiance/bin/radiance --model /m/rad --port 8002", true, 8002, "/m/rad", "radiance"},
 		{"radiance bench --model /m/rad", false, 0, "", ""},
+		{"/opt/strata/bin/strata --model /m/st", true, 18220, "/m/st", "strata"},
+		{"/opt/strata/bin/strata-server -m /m/st -p 18221", true, 18221, "/m/st", "strata"},
+		{"python serve/server.py --engine strata --config cfg.yaml --host 127.0.0.1 --port 18220", true, 18220, "", "strata"},
+		{"python3 /opt/strata/serve/server.py --engine=strata --served-model-name st", true, 18220, "st", "strata"},
+		{"python3 /opt/strata/strata.py --port 18225 --alias s1", true, 18225, "s1", "strata"},
+		{"strata bench --model /m/st", false, 0, "", ""},
+		{"strata version", false, 0, "", ""},
+		{"python3 serve/server.py --engine vllm --port 8000", false, 0, "", ""},
+		{"tensorfold serve /m/tf --port 8080", true, 8080, "/m/tf", "tensorfold"},
+		{"/opt/tf/bin/tensorfold-native serve /m/tf --name tf-alias --port 8090", true, 8090, "tf-alias", "tensorfold"},
+		{"python -m tensorfold serve org/tf-model", true, 8080, "org/tf-model", "tensorfold"},
+		{"tensorfold serve --model /m/tf -p 8091", true, 8091, "/m/tf", "tensorfold"},
 		{"/usr/bin/llama-server -m /m/model.gguf --alias local -p 8081", true, 8081, "local", "llama.cpp"},
+		{"/usr/bin/llama_server -m /m/model.gguf --port 8082", true, 8082, "/m/model.gguf", "llama.cpp"},
 		{"vllm bench serve --port 8001", false, 0, "", ""},
 		{"/usr/bin/python3 server.py --port 8000", false, 0, "", ""},
 	}
@@ -80,6 +93,9 @@ func TestDiscoverFindsProcessesAndContainers(t *testing.T) {
 		return "vllm-a\tvllm/vllm-openai:latest\t\"--model org/c --port 8000\"\t0.0.0.0:18555->8000/tcp\n" +
 			"web\tnginx\t\"nginx -g daemon off;\"\t0.0.0.0:80->80/tcp\n" +
 			"rad-a\topengfx1030/radiance:latest\t\"--model org/r --port 8000\"\t0.0.0.0:18557->8000/tcp\n" +
+			"strata-a\topengfx1030/strata:latest\t\"python serve/server.py --engine strata --config c.yaml\"\t0.0.0.0:18558->18220/tcp\n" +
+			"strata-env\topengfx1030/strata:latest\t\"/entrypoint.sh\"\t0.0.0.0:18559->9999/tcp\n" +
+			"tf-a\topengfx1030/tensorfold:latest\t\"tensorfold serve /m/tf --port 8090\"\t0.0.0.0:18560->8090/tcp\n" +
 			"vllm-host\trocm/vllm\t\"vllm serve org/h --port 18556\"\t\n", nil
 	}
 	found, err := Discover(context.Background(), root)
@@ -107,6 +123,15 @@ func TestDiscoverFindsProcessesAndContainers(t *testing.T) {
 	}
 	if f := got[18557]; f.Container != "rad-a" || f.Model != "org/r" || f.Engine != "radiance" {
 		t.Errorf("the radiance container: %+v", f)
+	}
+	if f := got[18558]; f.Container != "strata-a" || f.Engine != "strata" || f.Source != "docker" {
+		t.Errorf("the strata container: %+v", f)
+	}
+	if f := got[18559]; f.Container != "strata-env" || f.Engine != "strata" || f.Source != "docker" {
+		t.Errorf("the strata env-port fallback container: %+v", f)
+	}
+	if f := got[18560]; f.Container != "tf-a" || f.Model != "/m/tf" || f.Engine != "tensorfold" || f.Source != "docker" {
+		t.Errorf("the tensorfold container: %+v", f)
 	}
 
 	// A server that bernie already records names its run.

@@ -329,3 +329,33 @@ func TestPlanByArch(t *testing.T) {
 func declares(r *recipe.Recipe, gfx string) bool {
 	return gpu.ArchMatch(r.Requires.Arch, gfx)
 }
+
+func TestEngineStarterRecipes(t *testing.T) {
+	s := recipe.Load()
+	gpus, tp := host(t)
+	cases := []struct {
+		id     string
+		engine string
+		cmd    string
+		port   int
+	}{
+		{"strata-serve", "strata", "strata", 18220},
+		{"tensorfold-serve", "tensorfold", "tensorfold serve", 8080},
+	}
+	for _, tc := range cases {
+		r, err := s.Resolve(tc.id)
+		if err != nil {
+			t.Fatalf("resolve %s: %v", tc.id, err)
+		}
+		if errs := recipe.Validate(r); len(errs) > 0 {
+			t.Fatalf("validate %s: %v", tc.id, errs)
+		}
+		p, err := recipe.BuildPlan(r, recipe.PlanOptions{Sets: requiredSets(r), GPUs: gpus, Topo: tp})
+		if err != nil {
+			t.Fatalf("plan %s: %v", tc.id, err)
+		}
+		if p.Engine != tc.engine || p.Entrypoint != "command" || strings.Join(p.Command, " ") != tc.cmd || p.Port != tc.port {
+			t.Errorf("%s plan = engine:%q ep:%q cmd:%q port:%d", tc.id, p.Engine, p.Entrypoint, p.Command, p.Port)
+		}
+	}
+}

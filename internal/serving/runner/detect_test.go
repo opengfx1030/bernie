@@ -120,3 +120,46 @@ func TestConnectDetectedAttaches(t *testing.T) {
 		t.Errorf("second call = %+v", again)
 	}
 }
+
+// TestFingerprintStrataAndTensorFold checks strata:/tensorfold: priority over
+// vllm:, TensorFold /health detection and the Accept header sent on /metrics.
+func TestFingerprintStrataAndTensorFold(t *testing.T) {
+	if got := fingerprintEngine(nil, []byte("strata:tokens_total 1\nvllm:num_requests_running 0\n"), nil); got != "strata" {
+		t.Errorf("strata metrics = %q, want strata", got)
+	}
+	if got := fingerprintEngine(nil, []byte("tensorfold:decode_tps 12\nvllm:num_requests_running 0\n"), nil); got != "tensorfold" {
+		t.Errorf("tensorfold metrics = %q, want tensorfold", got)
+	}
+	if got := fingerprintEngine([]byte(`{"live":true,"backend":"rocm"}`), nil, nil); got != "tensorfold" {
+		t.Errorf("tensorfold health = %q, want tensorfold", got)
+	}
+
+	var gotAccept string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			w.Write([]byte(`{"status":"ok"}`))
+		case "/v1/models":
+			w.Write([]byte(`{"data":[{"id":"org/strata-m"}]}`))
+		case "/metrics":
+			gotAccept = r.Header.Get("Accept")
+			if strings.Contains(gotAccept, "text/plain") {
+				w.Write([]byte("strata:requests_active 1\nvllm:num_requests_running 1\n"))
+			} else {
+				w.Write([]byte(`{"requests_active":1}`))
+			}
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	f, ok := probeUnknownPort(context.Background(), testServerPort(t, srv))
+	if !ok {
+		t.Fatal("strata server was not detected")
+	}
+	if !strings.Contains(gotAccept, "text/plain") {
+		t.Errorf("/metrics Accept = %q, want text/plain", gotAccept)
+	}
+	if f.Engine != "strata" || !f.Metrics {
+		t.Errorf("strata Found = %+v", f)
+	}
+}

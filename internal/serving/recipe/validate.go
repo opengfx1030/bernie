@@ -41,9 +41,9 @@ func Validate(r *Recipe) []string {
 		add("status: want one of %s, got %q", strings.Join(Statuses, ", "), r.Status)
 	}
 	switch r.Engine {
-	case "", "vllm", "hix2", "radiance", "llama.cpp":
+	case "", "vllm", "hix2", "radiance", "strata", "tensorfold", "llama.cpp":
 	default:
-		add("engine: want vllm, hix2, radiance or llama.cpp, got %q", r.Engine)
+		add("engine: want vllm, hix2, radiance, strata, tensorfold or llama.cpp, got %q", r.Engine)
 	}
 	if len(r.Command) > 0 {
 		if r.Entrypoint != "" && r.Entrypoint != "command" {

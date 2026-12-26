@@ -18,9 +18,9 @@ import (
 	"github.com/opengfx1030/bernie/internal/support/hostroot"
 )
 
-// probePorts are the loopback ports bernie always tries: vLLM/radiance's
-// default, the fork launcher's port, hix2/llama.cpp's port and alternates.
-var probePorts = []int{8000, 8001, 8080, 18081, 18094}
+// probePorts are the loopback ports bernie always tries: vLLM/radiance,
+// llama.cpp/hix2/tensorfold, strata and fork launcher defaults.
+var probePorts = []int{8000, 8001, 8080, 8081, 8090, 8191, 18081, 18094, 18220}
 
 // detectLimit bounds the ports taken from the LISTEN table of the host.
 const detectLimit = 32
@@ -186,6 +186,9 @@ func getFast(ctx context.Context, target string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if strings.HasSuffix(target, "/metrics") {
+		req.Header.Set("Accept", "text/plain; version=0.0.4, */*;q=0.1")
+	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return nil, err
@@ -198,8 +201,8 @@ func getFast(ctx context.Context, target string) ([]byte, error) {
 }
 
 // fingerprintEngine identifies the inference engine from /metrics, /health
-// and optional /version bodies. hix2 and radiance are checked before vllm
-// because both emit vllm:* compatibility metrics.
+// and optional /version bodies. hix2, radiance, strata and tensorfold are
+// checked before vllm because they can emit vllm:* compatibility metrics.
 func fingerprintEngine(healthBody, metricsBody, versionBody []byte) string {
 	if len(metricsBody) > 0 {
 		text := string(metricsBody)
@@ -208,6 +211,10 @@ func fingerprintEngine(healthBody, metricsBody, versionBody []byte) string {
 			return "hix2"
 		case strings.Contains(text, "radiance:"):
 			return "radiance"
+		case strings.Contains(text, "strata:"):
+			return "strata"
+		case strings.Contains(text, "tensorfold:"):
+			return "tensorfold"
 		case strings.Contains(text, "llamacpp:"):
 			return "llama.cpp"
 		case strings.Contains(text, "vllm:"):
@@ -226,6 +233,11 @@ func fingerprintEngine(healthBody, metricsBody, versionBody []byte) string {
 			if _, ok1 := h["in_flight"]; ok1 {
 				if _, ok2 := h["queue_cap"]; ok2 {
 					return "radiance"
+				}
+			}
+			if _, ok1 := h["live"]; ok1 {
+				if _, ok2 := h["backend"]; ok2 {
+					return "tensorfold"
 				}
 			}
 		}
@@ -284,8 +296,8 @@ func ConnectDetected(ctx context.Context, name string) (*Record, string, error) 
 	if len(candidates) == 0 {
 		return nil, "", nil
 	}
-	// Prefer known engines (hix2, radiance, vllm, llama.cpp), then probePorts
-	// order, then port ascending.
+	// Prefer known engines (hix2, radiance, strata, tensorfold, vllm, llama.cpp),
+	// then probePorts order, then port ascending.
 	portRank := map[int]int{}
 	for i, p := range probePorts {
 		portRank[p] = i + 1

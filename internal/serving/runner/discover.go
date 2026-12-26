@@ -23,7 +23,7 @@ type Found struct {
 	URL       string `json:"url"`
 	Port      int    `json:"port"`
 	Model     string `json:"model,omitempty"`
-	Engine    string `json:"engine,omitempty"` // hix2, radiance, vllm, llama.cpp, openai
+	Engine    string `json:"engine,omitempty"` // hix2, radiance, strata, tensorfold, vllm, llama.cpp, openai
 	Source    string `json:"source"`           // process, docker, podman or port
 	PID       int    `json:"pid,omitempty"`
 	Container string `json:"container,omitempty"`
@@ -40,8 +40,8 @@ type foundArgs struct {
 	engine string
 }
 
-// parseServe reads a server command line for vLLM, radiance, hix2 or
-// llama-server. ok is false for any other command.
+// parseServe reads a server command line for vLLM, radiance, hix2, strata,
+// tensorfold or llama-server. ok is false for any other command.
 func parseServe(argv []string) (foundArgs, bool) {
 	a := foundArgs{}
 	ok := false
@@ -68,7 +68,19 @@ func parseServe(argv []string) (foundArgs, bool) {
 				return a, false
 			}
 			ok, a.engine, a.port, start = true, "radiance", 8000, i+1
-		case base == "llama-server":
+		case base == "strata" || base == "strata-server" || base == "strata.py":
+			if i+1 < len(argv) && isNonServeSubcmd(argv[i+1]) {
+				return a, false
+			}
+			ok, a.engine, a.port, start = true, "strata", 18220, i+1
+		case base == "server.py" && hasEngineFlag(argv[i+1:], "strata"):
+			ok, a.engine, a.port, start = true, "strata", 18220, i+1
+		case (base == "tensorfold" || base == "tensorfold-native" || arg == "tensorfold" || strings.HasPrefix(arg, "tensorfold.") || (i > 0 && argv[i-1] == "-m" && strings.Contains(base, "tensorfold"))) && i+1 < len(argv) && argv[i+1] == "serve":
+			ok, a.engine, a.port, start = true, "tensorfold", 8080, i+2
+			if i+2 < len(argv) && !strings.HasPrefix(argv[i+2], "-") {
+				a.model = argv[i+2]
+			}
+		case base == "llama-server" || base == "llama_server":
 			ok, a.engine, a.port, start = true, "llama.cpp", 8080, i+1
 		}
 		if ok {
@@ -93,6 +105,10 @@ func parseServe(argv []string) (foundArgs, bool) {
 			a.model = val
 		case "--served-model-name", "--alias", "-a":
 			served = val
+		case "--name":
+			if a.engine == "tensorfold" {
+				served = val
+			}
 		}
 	}
 	if served != "" {
@@ -101,9 +117,21 @@ func parseServe(argv []string) (foundArgs, bool) {
 	return a, true
 }
 
+func hasEngineFlag(args []string, want string) bool {
+	for i, arg := range args {
+		if arg == "--engine="+want {
+			return true
+		}
+		if arg == "--engine" && i+1 < len(args) && args[i+1] == want {
+			return true
+		}
+	}
+	return false
+}
+
 func isEngineBin(base string) bool {
 	switch base {
-	case "vllm", "hix2", "radiance", "rad-server", "llama-server":
+	case "vllm", "hix2", "radiance", "rad-server", "strata", "strata-server", "tensorfold", "tensorfold-native", "llama-server", "llama_server":
 		return true
 	}
 	return false
@@ -161,7 +189,11 @@ func containerPrefix(blob string) ([]string, bool) {
 		return []string{"hix2"}, true
 	case strings.Contains(blob, "radiance"):
 		return []string{"radiance"}, true
-	case strings.Contains(blob, "llama-server") || strings.Contains(blob, "llama.cpp"):
+	case strings.Contains(blob, "strata"):
+		return []string{"strata"}, true
+	case strings.Contains(blob, "tensorfold"):
+		return []string{"tensorfold", "serve"}, true
+	case strings.Contains(blob, "llama-server") || strings.Contains(blob, "llama_server") || strings.Contains(blob, "llama.cpp"):
 		return []string{"llama-server"}, true
 	case strings.Contains(blob, "vllm"):
 		return []string{"vllm", "serve"}, true
@@ -198,10 +230,18 @@ func scanContainers(ctx context.Context) []Found {
 				continue
 			}
 			port := a.port
-			for _, m := range publishRE.FindAllStringSubmatch(f[3], -1) {
+			matches := publishRE.FindAllStringSubmatch(f[3], -1)
+			matched := false
+			for _, m := range matches {
 				if m[2] == strconv.Itoa(a.port) {
 					port, _ = strconv.Atoi(m[1])
+					matched = true
 					break
+				}
+			}
+			if !matched && len(matches) > 0 {
+				if p, err := strconv.Atoi(matches[0][1]); err == nil && p > 0 && p < 65536 {
+					port = p
 				}
 			}
 			out = append(out, Found{Port: port, Model: a.model, Engine: a.engine, Source: engine, Container: f[0]})
