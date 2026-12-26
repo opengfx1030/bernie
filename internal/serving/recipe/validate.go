@@ -40,10 +40,28 @@ func Validate(r *Recipe) []string {
 	if r.Status != "" && !contains(Statuses, r.Status) {
 		add("status: want one of %s, got %q", strings.Join(Statuses, ", "), r.Status)
 	}
-	switch r.Entrypoint {
-	case "", "cli", "api":
+	switch r.Engine {
+	case "", "vllm", "hix2", "radiance", "llama.cpp":
 	default:
-		add("entrypoint: want cli or api, got %q", r.Entrypoint)
+		add("engine: want vllm, hix2, radiance or llama.cpp, got %q", r.Engine)
+	}
+	if len(r.Command) > 0 {
+		if r.Entrypoint != "" && r.Entrypoint != "command" {
+			add("entrypoint: want command when command is set, got %q", r.Entrypoint)
+		}
+		for i, part := range r.Command {
+			if strings.TrimSpace(part) == "" {
+				add("command[%d]: must not be empty", i)
+			}
+		}
+	} else {
+		switch r.Entrypoint {
+		case "", "cli", "api":
+		case "command":
+			add("entrypoint: command requires command to be set")
+		default:
+			add("entrypoint: want cli or api, got %q", r.Entrypoint)
+		}
 	}
 	if !r.Fragment {
 		if r.Name == "" {
@@ -99,8 +117,10 @@ func Validate(r *Recipe) []string {
 		if !argPattern.MatchString(k) {
 			add("args.%s: write flags without '--', lowercase with '-'", k)
 		}
-		if use, ok := reservedArgs[k]; ok {
-			add("args.%s: use %s instead", k, use)
+		if len(r.Command) == 0 {
+			if use, ok := reservedArgs[k]; ok {
+				add("args.%s: use %s instead", k, use)
+			}
 		}
 	}
 	// Interpolation: every ${NAME} must be a declared input.
@@ -132,6 +152,9 @@ func refs(r *Recipe) []varRef {
 	scan("model.source", r.Model.Source)
 	scan("model.served_name", r.Model.ServedName)
 	scan("model.revision", r.Model.Revision)
+	for i, c := range r.Command {
+		scan(fmt.Sprintf("command[%d]", i), c)
+	}
 	for _, k := range sortedKeys(r.Env) {
 		if s, ok := r.Env[k].(string); ok {
 			scan("env."+k, s)

@@ -51,14 +51,16 @@ type Mount struct {
 
 // Plan is one resolved launch (spec terms: recipe + overrides + host).
 type Plan struct {
-	Recipe     string `json:"recipe"`
-	Name       string `json:"name"`
-	Mode       string `json:"mode"`
-	Entrypoint string `json:"entrypoint"` // cli | api
-	Model      string `json:"model"`
-	ServedName string `json:"served_name,omitempty"`
-	Host       string `json:"host"` // --host; "" = vLLM default
-	Port       int    `json:"port"`
+	Recipe     string   `json:"recipe"`
+	Name       string   `json:"name"`
+	Mode       string   `json:"mode"`
+	Entrypoint string   `json:"entrypoint"` // cli | api | command
+	Engine     string   `json:"engine,omitempty"`
+	Command    []string `json:"command,omitempty"`
+	Model      string   `json:"model"`
+	ServedName string   `json:"served_name,omitempty"`
+	Host       string   `json:"host"` // --host; "" = vLLM default
+	Port       int      `json:"port"`
 	// Env is the vLLM environment. Unset lists variables to remove from the
 	// inherited environment (env: KEY: null).
 	Env   map[string]string `json:"env"`
@@ -70,8 +72,7 @@ type Plan struct {
 	GPUs            []int     `json:"gpus"`
 	HIPDevices      string    `json:"hip_devices"`
 	GPUSelectReason string    `json:"gpu_select_reason"`
-	// Restriction says that the environment limits the GPUs bernie uses
-	// (spec §7.7). It is empty when nothing is restricted.
+	// Restriction limits the GPUs bernie uses (spec §7.7).
 	Restriction string `json:"restriction,omitempty"`
 	Image       string `json:"image,omitempty"`
 	ShmSize     string `json:"shm_size,omitempty"`
@@ -101,10 +102,7 @@ type Plan struct {
 	// host (spec §7.10). An override is never adjusted. Absent when the
 	// plan changed nothing.
 	Adjustments []Adjustment `json:"adjustments,omitempty"`
-	// Compose is the generated docker-compose.yml of the plan. It is set
-	// when the plan is a container plan with an image; host plans leave it
-	// empty. The dashboard renders it in the "Show the exact launch
-	// command" disclosure (ia.md §5 R42).
+	// Compose is the generated docker-compose.yml (container plans with an image).
 	Compose string `json:"compose,omitempty"`
 	Exec    *Exec  `json:"exec,omitempty"`
 }
@@ -161,6 +159,7 @@ func BuildPlan(r *Recipe, o PlanOptions) (*Plan, error) {
 		Name:        o.Name,
 		Mode:        mode,
 		Entrypoint:  r.Entrypoint,
+		Engine:      r.Engine,
 		Model:       interp(r.Model.Source),
 		ServedName:  interp(r.Model.ServedName),
 		Env:         map[string]string{},
@@ -168,6 +167,12 @@ func BuildPlan(r *Recipe, o PlanOptions) (*Plan, error) {
 		PathInputs:  []string{},
 		Warnings:    []string{},
 		Restriction: o.Restriction,
+	}
+	if len(r.Command) > 0 {
+		p.Command = make([]string, len(r.Command))
+		for i, c := range r.Command {
+			p.Command[i] = interp(c)
+		}
 	}
 	if adj != nil {
 		p.Adjustments = append(p.Adjustments, *adj)
@@ -183,6 +188,9 @@ func BuildPlan(r *Recipe, o PlanOptions) (*Plan, error) {
 	}
 	if p.Entrypoint == "" {
 		p.Entrypoint = "cli"
+		if len(p.Command) > 0 {
+			p.Entrypoint = "command"
+		}
 	}
 	local := filepath.IsAbs(p.Model)
 	planEnv(r, p, interp, local)
@@ -289,17 +297,22 @@ func planArgs(r *Recipe, p *Plan, interp func(string) string) error {
 	for k, v := range r.Args {
 		args[k] = interpAny(v, interp)
 	}
-	if p.ServedName != "" {
-		args["served-model-name"] = p.ServedName
-	}
-	if revision := interp(r.Model.Revision); revision != "" {
-		args["revision"] = revision
+	if len(p.Command) == 0 {
+		if p.ServedName != "" {
+			args["served-model-name"] = p.ServedName
+		}
+		if revision := interp(r.Model.Revision); revision != "" {
+			args["revision"] = revision
+		}
 	}
 	flags, err := RenderArgs(args)
 	if err != nil {
 		return err
 	}
-	p.Args = append([]string{p.Model}, flags...)
+	p.Args = flags
+	if len(p.Command) == 0 {
+		p.Args = append([]string{p.Model}, flags...)
+	}
 	p.Host = scalarString(args["host"])
 	p.Port = DefaultPort
 	if v, ok := args["port"]; ok && v != nil {

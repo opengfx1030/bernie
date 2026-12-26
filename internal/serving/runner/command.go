@@ -21,6 +21,7 @@ import (
 	"github.com/opengfx1030/bernie/internal/serving/recipe"
 	"github.com/opengfx1030/bernie/internal/serving/tuning"
 	"github.com/opengfx1030/bernie/internal/support/config"
+	"github.com/opengfx1030/bernie/internal/support/execx"
 	"github.com/opengfx1030/bernie/internal/support/hostroot"
 	"github.com/opengfx1030/bernie/internal/support/paths"
 )
@@ -81,6 +82,14 @@ func serveArgs(p *recipe.Plan) []string {
 // add to the inherited environment) of a host-mode plan (spec §8.1). The
 // variables in p.Unset must be removed from the inherited environment.
 func HostCommand(p *recipe.Plan, venv string) (argv []string, env []string, err error) {
+	if len(p.Command) > 0 {
+		bin, err := resolveBinary(p.Command[0])
+		if err != nil {
+			return nil, nil, err
+		}
+		argv = append(append([]string{bin}, p.Command[1:]...), p.Args...)
+		return argv, sortedEnv(p.Env), nil
+	}
 	if venv == "" {
 		return nil, nil, fmt.Errorf("no venv: use --venv, $BERNIE_VENV, `bernie config set venv DIR` or activate one")
 	}
@@ -89,6 +98,23 @@ func HostCommand(p *recipe.Plan, venv string) (argv []string, env []string, err 
 		return nil, nil, fmt.Errorf("venv %s has no bin/python", venv)
 	}
 	return hostArgv(p, py), hostEnv(p, venv), nil
+}
+
+func resolveBinary(name string) (string, error) {
+	if filepath.IsAbs(name) {
+		st, err := os.Stat(name)
+		if err != nil {
+			return "", fmt.Errorf("binary %q not found: %w", name, err)
+		}
+		if st.IsDir() || st.Mode()&0o111 == 0 {
+			return "", fmt.Errorf("binary %q is not executable", name)
+		}
+		return name, nil
+	}
+	if bin := execx.Which(name); bin != "" {
+		return bin, nil
+	}
+	return "", fmt.Errorf("binary %q not found on PATH", name)
 }
 
 func hostArgv(p *recipe.Plan, py string) []string {
@@ -171,6 +197,11 @@ func ContainerCommand(p *recipe.Plan, eng host.Engine, rowsDir, hfCache string) 
 			// flags bernie recipes remove (they compare with "TRUE"/"1").
 			a = append(a, "-e", k+"=")
 		}
+	}
+	if len(p.Command) > 0 {
+		a = append(a, "--entrypoint", p.Command[0], p.Image)
+		a = append(a, p.Command[1:]...)
+		return append(a, p.Args...)
 	}
 	if p.Entrypoint == "api" {
 		a = append(a, "--entrypoint", "python3", p.Image, "-m", moduleAPI)
@@ -329,7 +360,10 @@ func Compose(p *recipe.Plan, rowsDir, hfCache string) ([]byte, error) {
 		Command:       escAll(serveArgs(p)),
 		Restart:       "no",
 	}
-	if p.Entrypoint == "api" {
+	if len(p.Command) > 0 {
+		svc.Entrypoint = escAll(p.Command)
+		svc.Command = escAll(p.Args)
+	} else if p.Entrypoint == "api" {
 		svc.Entrypoint = []string{"python3", "-m", moduleAPI}
 	}
 	var b bytes.Buffer

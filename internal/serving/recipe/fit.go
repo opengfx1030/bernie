@@ -120,6 +120,7 @@ type ListEntry struct {
 	Priority    int              `json:"priority"`
 	Model       string           `json:"model"`
 	Entrypoint  string           `json:"entrypoint"`
+	Engine      string           `json:"engine,omitempty"`
 	GPUs        int              `json:"gpus"`
 	Arch        []string         `json:"arch"`
 	Tags        []string         `json:"tags"`
@@ -157,12 +158,16 @@ func List(s Set, h Host, all bool) Listing {
 		}
 		e := ListEntry{
 			ID: r.ID, Name: r.Name, Description: r.Description, Status: r.Status, Priority: r.Priority,
-			Model: r.Model.Source, Entrypoint: r.Entrypoint, GPUs: r.Requires.GPUs,
+			Model: r.Model.Source, Entrypoint: r.Entrypoint, Engine: r.Engine, GPUs: r.Requires.GPUs,
 			Arch: r.Requires.Arch, Tags: r.Tags, Source: r.Source, Inputs: r.Inputs,
 			Modes: fit.Modes, Fit: fit,
 		}
 		if e.Entrypoint == "" {
-			e.Entrypoint = "cli"
+			if len(r.Command) > 0 {
+				e.Entrypoint = "command"
+			} else {
+				e.Entrypoint = "cli"
+			}
 		}
 		if e.Inputs == nil {
 			e.Inputs = map[string]Input{}

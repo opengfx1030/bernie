@@ -49,8 +49,8 @@ type Record struct {
 	// attached with `bernie attach` (R29). bernie never stops a foreign
 	// server; Stop only forgets the record.
 	Foreign bool `json:"foreign,omitempty"`
-	// ServerEngine is the detected inference engine of an attached server:
-	// hix2, radiance, vllm, llama.cpp or openai.
+	// ServerEngine is the inference engine: hix2, radiance, vllm, llama.cpp
+	// or openai (detected on attach or copied from plan.Engine on start).
 	ServerEngine string `json:"server_engine,omitempty"`
 	// Scheme is the scheme of an attached server: http (the default) or
 	// https.
@@ -132,7 +132,7 @@ func Start(ctx context.Context, p *recipe.Plan, o StartOptions) (*Record, error)
 		return nil, err
 	}
 	rec := &Record{Name: p.Name, Recipe: p.Recipe, Mode: p.Mode, Host: p.Host, Port: p.Port, Plan: p,
-		StartedAt: time.Now().UTC().Truncate(time.Second)}
+		ServerEngine: p.Engine, StartedAt: time.Now().UTC().Truncate(time.Second)}
 	if p.Mode == recipe.ModeContainer {
 		return startContainer(ctx, p, o, rec)
 	}
@@ -181,9 +181,11 @@ func startHost(ctx context.Context, p *recipe.Plan, o StartOptions, rec *Record,
 	if err != nil {
 		return nil, err
 	}
-	for _, c := range cacheEnv {
-		if _, err := paths.Ensure(filepath.Join(CacheDir(p.Name), c[1])); err != nil {
-			return nil, err
+	if len(p.Command) == 0 {
+		for _, c := range cacheEnv {
+			if _, err := paths.Ensure(filepath.Join(CacheDir(p.Name), c[1])); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if f := p.Env["PYTORCH_TUNABLEOP_FILENAME"]; f == tuning.PerUserFile() {

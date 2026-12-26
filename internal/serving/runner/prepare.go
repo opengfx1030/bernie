@@ -106,7 +106,7 @@ func Prepare(ctx context.Context, o PrepareOptions) (*recipe.Plan, error) {
 
 	if mode == recipe.ModeHost {
 		hostEnvDefaults(p, cfg)
-		if venv == "" {
+		if len(p.Command) == 0 && venv == "" {
 			p.Warnings = append(p.Warnings, "no venv: use --venv, $BERNIE_VENV, `bernie config set venv DIR` or activate one")
 		}
 		if v := p.Env["VLLM_TUNED_CONFIG_FOLDER"]; v != "" && !isDir(v) {
@@ -125,13 +125,13 @@ func Prepare(ctx context.Context, o PrepareOptions) (*recipe.Plan, error) {
 			resolveDeviceAccess(ctx, p, eng, all)
 		}
 	}
-	if !o.NoTunableOp {
+	if !o.NoTunableOp && len(p.Command) == 0 && (p.Engine == "" || p.Engine == "vllm") {
 		if err := applyTunableOp(p, gpu.Archs(gpus, p.GPUs), venv, o.Profile, o.Tuning); err != nil {
 			return nil, err
 		}
 	}
 
-	if mode == recipe.ModeHost && venv == "" {
+	if mode == recipe.ModeHost && len(p.Command) == 0 && venv == "" {
 		p.Exec = &recipe.Exec{Argv: hostArgv(p, "$VENV/bin/python"), Env: hostEnv(p, ""), Unset: p.Unset, Dir: RunDir(p.Name)}
 	} else if ex, err := Command(p, StartOptions{Venv: venv, Engine: o.Engine}); err == nil {
 		p.Exec = ex
@@ -139,6 +139,8 @@ func Prepare(ctx context.Context, o PrepareOptions) (*recipe.Plan, error) {
 		p.Warnings = append(p.Warnings, err.Error())
 		if mode == recipe.ModeContainer {
 			p.Exec = &recipe.Exec{Argv: ContainerCommand(p, host.Engine{Name: "docker"}, rowsMount(p), cfg.ResolveHFHome())}
+		} else if len(p.Command) > 0 {
+			p.Exec = &recipe.Exec{Argv: append(append([]string{}, p.Command...), p.Args...), Env: sortedEnv(p.Env), Unset: p.Unset, Dir: RunDir(p.Name)}
 		} else {
 			p.Exec = &recipe.Exec{Argv: hostArgv(p, filepath.Join(venv, "bin", "python")), Env: hostEnv(p, venv), Unset: p.Unset, Dir: RunDir(p.Name)}
 		}

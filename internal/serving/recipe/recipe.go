@@ -70,6 +70,8 @@ type Spec struct {
 	Status      string           `json:"status,omitempty"`
 	Priority    int              `json:"priority,omitempty"`
 	Entrypoint  string           `json:"entrypoint,omitempty"`
+	Engine      string           `json:"engine,omitempty"`
+	Command     []string         `json:"command,omitempty"`
 	Tags        []string         `json:"tags,omitempty"`
 	Model       Model            `json:"model"`
 	Requires    Requires         `json:"requires"`

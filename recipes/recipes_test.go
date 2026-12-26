@@ -134,8 +134,8 @@ func TestBuiltinsLoadResolveValidatePlan(t *testing.T) {
 				t.Errorf("plan %s: selected %v, want %d GPUs", id, p.GPUs, r.Requires.GPUs)
 			}
 			for _, i := range p.GPUs {
-				if gpus[i].GFX != "gfx1030" {
-					t.Errorf("plan %s: selected GPU %d is %s", id, i, gpus[i].GFX)
+				if !gpu.ArchMatch(r.Requires.Arch, gpus[i].GFX) {
+					t.Errorf("plan %s: selected GPU %d is %s, want %v", id, i, gpus[i].GFX, r.Requires.Arch)
 				}
 			}
 			if r.Requires.GPUs == 1 {
