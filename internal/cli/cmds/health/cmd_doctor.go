@@ -67,7 +67,7 @@ func runDoctor(c *cli.Context, cmd *cli.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := c.Emit(r, func(w io.Writer) { printDoctor(w, r) }); err != nil {
+	if err := c.Emit(r, func(w io.Writer) { printDoctor(w, r, len(cats) == 0 || slices.Contains(cats, "python")) }); err != nil {
 		return err
 	}
 	if r.Failed() {
@@ -78,8 +78,8 @@ func runDoctor(c *cli.Context, cmd *cli.Command, args []string) error {
 
 var statusMark = map[doctor.Status]string{doctor.OK: "ok  ", doctor.Warn: "WARN", doctor.Fail: "FAIL", doctor.Skip: "skip"}
 
-func printDoctor(w io.Writer, r doctor.Report) {
-	if r.Venv != nil {
+func printDoctor(w io.Writer, r doctor.Report, showPython bool) {
+	if r.Venv != nil && showPython {
 		if r.Venv.Path != "" {
 			fmt.Fprintf(w, "venv %s (from %s)\n", r.Venv.Path, r.Venv.Source)
 		} else {
@@ -90,8 +90,10 @@ func printDoctor(w io.Writer, r doctor.Report) {
 			fmt.Fprintln(w, "  choose one: bernie config set venv DIR")
 		}
 	}
-	if run, err := app.SetupLatestRun(); err == nil {
-		printPythonEnv(w, run)
+	if showPython {
+		if run, err := app.SetupLatestRun(); err == nil {
+			printPythonEnv(w, run)
+		}
 	}
 	cat := ""
 	for _, ch := range r.Checks {

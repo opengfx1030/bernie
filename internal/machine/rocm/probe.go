@@ -309,15 +309,29 @@ func probeVenv(ctx context.Context, venv string) VenvReport {
 func venvProbeKey(venv string) string { return "venv/probe/" + venv }
 
 // venvFingerprint names the state of a venv: the times of the files that
-// change when the venv is rebuilt, and the GPU restriction of the
-// environment (the probe counts the GPUs that torch sees).
+// change when the venv is rebuilt, the GPU restriction of the environment,
+// and the current KFD GPU count and targets (the probe caches device_count).
 func venvFingerprint(venv string) string {
 	paths := append([]string{filepath.Join(venv, "pyvenv.cfg")}, pyenv.SitePackages(venv)...)
 	var out []string
 	for _, p := range paths {
 		out = append(out, stamp(p))
 	}
-	return strings.Join(out, ",") + "|" + restriction()
+	return strings.Join(out, ",") + "|" + restriction() + "|" + kfdGPUStamp("/")
+}
+
+// kfdGPUStamp summarizes the live KFD GPU set so removing or adding cards
+// invalidates cached torch.cuda.device_count() probe results.
+func kfdGPUStamp(root string) string {
+	gpus, err := gpu.List(root)
+	if err != nil {
+		return "err"
+	}
+	parts := make([]string, 0, len(gpus))
+	for _, g := range gpus {
+		parts = append(parts, strconv.Itoa(g.KFDNode)+":"+g.GFX+":"+g.DeviceID)
+	}
+	return strconv.Itoa(len(gpus)) + "[" + strings.Join(parts, ",") + "]"
 }
 
 // restriction names the GPU restriction of the environment: the first

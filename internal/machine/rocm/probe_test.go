@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/opengfx1030/bernie/internal/support/fixture"
@@ -127,5 +128,29 @@ func TestParseVenvOutput(t *testing.T) {
 	}
 	if parseVenvOutput("Traceback ...\n", &rep) {
 		t.Error("garbage parsed")
+	}
+}
+
+func TestKFDGPUStampChangesWithGPUCount(t *testing.T) {
+	root := t.TempDir()
+	node1 := filepath.Join(root, "sys/class/kfd/kfd/topology/nodes/1")
+	node2 := filepath.Join(root, "sys/class/kfd/kfd/topology/nodes/2")
+	if err := os.MkdirAll(node1, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	props := "simd_count 72\ngfx_target_version 100300\ndrm_render_minor 128\nlocation_id 1280\n"
+	if err := os.WriteFile(filepath.Join(node1, "properties"), []byte(props), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	one := kfdGPUStamp(root)
+	if err := os.MkdirAll(node2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(node2, "properties"), []byte(props), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	two := kfdGPUStamp(root)
+	if one == two || !strings.HasPrefix(one, "1[") || !strings.HasPrefix(two, "2[") {
+		t.Fatalf("kfdGPUStamp did not change with GPU count: one=%q two=%q", one, two)
 	}
 }

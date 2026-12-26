@@ -91,11 +91,16 @@ func TestPrintDoctorVenvSource(t *testing.T) {
 	var buf bytes.Buffer
 	printDoctor(&buf, doctor.Report{Venv: &doctor.VenvInfo{
 		Path: "/v", Source: "config", Candidates: []string{"/one", "/two"},
-	}})
+	}}, true)
 	for _, want := range []string{"venv /v (from config)", "candidates: /one, /two", "bernie config set venv DIR"} {
 		if !strings.Contains(buf.String(), want) {
 			t.Errorf("doctor output lacks %q:\n%s", want, buf.String())
 		}
+	}
+	var rocmBuf bytes.Buffer
+	printDoctor(&rocmBuf, doctor.Report{Venv: &doctor.VenvInfo{Path: "/v", Source: "config"}}, false)
+	if strings.Contains(rocmBuf.String(), "venv /v") {
+		t.Errorf("doctor output with showPython=false should omit venv header:\n%s", rocmBuf.String())
 	}
 }
 
