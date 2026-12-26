@@ -3,6 +3,8 @@ package api
 import (
 	"encoding/csv"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -73,5 +75,32 @@ func TestBenchCSVEndpoint(t *testing.T) {
 	}
 	if w := get(t, h, "/api/bench/csv?id=nope"); w.Code != 404 {
 		t.Errorf("an unknown result: %d", w.Code)
+	}
+}
+
+func TestImportEndpoints(t *testing.T) {
+	h := smokeHandler(t)
+	postJSON := func(path, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		r.Host = "127.0.0.1:7860"
+		r.Header.Set("X-Bernie", "1")
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	w := postJSON("/api/bench/import", `{"options":{"input_len":512,"output_len":64},"cells":[{"concurrency":1,"num_prompts":2,"completed":2,"output_tok_s":30}]}`)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("bench import: %d %s", w.Code, w.Body.String())
+	}
+	if w := postJSON("/api/bench/import", `{"cells":[]}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("empty bench import: %d", w.Code)
+	}
+	w = postJSON("/api/eval/import", `{"options":{"models":["m"],"suite":"smoke"},"cases":[{"model":"m","case_id":"c1","track":"recall","status":"pass"}]}`)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("eval import: %d %s", w.Code, w.Body.String())
+	}
+	if w := postJSON("/api/eval/import", `{}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("empty eval import: %d", w.Code)
 	}
 }

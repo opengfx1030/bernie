@@ -26,6 +26,11 @@ const (
 	MetricHix2SpecAccepted          = "hix2_spec_accepted_total"
 	MetricHix2SpecAcceptRate        = "hix2_spec_accept_rate"
 	MetricHix2SpecTokensPerStep     = "hix2_spec_tokens_per_step"
+	MetricHix2MegakernelSteps       = "hix2_megakernel_steps_total"
+	MetricHix2RaggedSteps           = "hix2_ragged_steps_total"
+	MetricHix2VisionCalls           = "hix2_vision_calls_total"
+	MetricHix2VCNDecodes            = "hix2_vcn_decodes_total"
+	MetricHix2HTTPErrors            = "hix2_http_errors_total"
 
 	// radiance gauges and counters (core/server/metrics.cpp).
 	MetricRadiancePrefillTPS          = "radiance:prefill_tokens_per_second"
@@ -43,6 +48,12 @@ const (
 	MetricRadiancePrefixEvictions     = "radiance:prefix_cache_evictions_total"
 	MetricRadianceKVCacheMaxTokens    = "radiance:kv_cache_max_tokens"
 	MetricRadianceEngineSteps         = "radiance:engine_steps_total"
+	MetricRadiancePrefillSteps        = "radiance:engine_steps_prefill_total"
+	MetricRadianceMixedSteps          = "radiance:engine_steps_mixed_total"
+	MetricRadianceDecodeSteps         = "radiance:engine_steps_decode_total"
+	MetricRadianceDraftDepthAdaptive  = "radiance:draft_depth_adaptive"
+	MetricRadianceOldestWait          = "radiance:sched_oldest_wait_seconds"
+	MetricRadianceHTTPQueueDepth      = "radiance:http_queue_depth"
 
 	// llama.cpp gauges and counters (tools/server/server-task.cpp).
 	MetricLlamaRequestsProcessing  = "llamacpp:requests_processing"
@@ -149,6 +160,14 @@ func enrichRadiance(s *Stats, m map[string]float64) {
 	}
 	s.LinearPrefixHitRate = sumPtr(m, MetricRadianceLinearPrefixHitRate)
 	s.PrefixEvictions = sumPtr(m, MetricRadiancePrefixEvictions)
+	s.EngineSteps = sumPtr(m, MetricRadianceEngineSteps)
+	s.PrefillSteps = sumPtr(m, MetricRadiancePrefillSteps)
+	s.MixedSteps = sumPtr(m, MetricRadianceMixedSteps)
+	s.DecodeSteps = sumPtr(m, MetricRadianceDecodeSteps)
+	s.KVCacheMaxTokens = sumPtr(m, MetricRadianceKVCacheMaxTokens)
+	s.DraftDepthAdaptive = sumPtr(m, MetricRadianceDraftDepthAdaptive)
+	s.OldestWaitS = sumPtr(m, MetricRadianceOldestWait)
+	s.ActiveConnections = sumPtr(m, MetricRadianceHTTPQueueDepth)
 }
 
 func enrichHix2(s *Stats, m map[string]float64) {
@@ -221,6 +240,13 @@ func enrichHix2(s *Stats, m map[string]float64) {
 	s.RadixHits = sumPtr(m, MetricHix2RadixHits)
 	s.PrefixEvictions = sumPtr(m, MetricHix2RadixBlocksEvicted)
 	s.TPWorldSize = sumPtr(m, MetricHix2TPWorldSize)
+	s.ActiveConnections = sumPtr(m, MetricHix2ConnectionsActive)
+	s.DecodeSteps = sumPtr(m, MetricHix2DecodeSteps)
+	s.MegakernelSteps = sumPtr(m, MetricHix2MegakernelSteps)
+	s.RaggedSteps = sumPtr(m, MetricHix2RaggedSteps)
+	s.VisionCalls = sumPtr(m, MetricHix2VisionCalls)
+	s.VCNDecodes = sumPtr(m, MetricHix2VCNDecodes)
+	s.HTTPErrors = sumPtr(m, MetricHix2HTTPErrors)
 }
 
 func enrichLlama(s *Stats, m map[string]float64) {

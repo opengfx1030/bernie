@@ -71,6 +71,19 @@ type Stats struct {
 	KVBlocksTotal       *float64 `json:"kv_blocks_total,omitempty"`
 	RadixHits           *float64 `json:"radix_hits_total,omitempty"`
 	TPWorldSize         *float64 `json:"tp_world_size,omitempty"`
+	ActiveConnections   *float64 `json:"active_connections,omitempty"`
+	EngineSteps         *float64 `json:"engine_steps_total,omitempty"`
+	PrefillSteps        *float64 `json:"prefill_steps_total,omitempty"`
+	MixedSteps          *float64 `json:"mixed_steps_total,omitempty"`
+	DecodeSteps         *float64 `json:"decode_steps_total,omitempty"`
+	MegakernelSteps     *float64 `json:"megakernel_steps_total,omitempty"`
+	RaggedSteps         *float64 `json:"ragged_steps_total,omitempty"`
+	KVCacheMaxTokens    *float64 `json:"kv_cache_max_tokens,omitempty"`
+	DraftDepthAdaptive  *float64 `json:"draft_depth_adaptive,omitempty"`
+	OldestWaitS         *float64 `json:"oldest_wait_s,omitempty"`
+	VisionCalls         *float64 `json:"vision_calls_total,omitempty"`
+	VCNDecodes          *float64 `json:"vcn_decodes_total,omitempty"`
+	HTTPErrors          *float64 `json:"http_errors_total,omitempty"`
 }
 
 // Latency is one distribution of the server: the median, the 95th

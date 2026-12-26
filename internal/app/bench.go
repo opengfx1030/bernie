@@ -144,3 +144,6 @@ func BenchList() ([]bench.Result, error) {
 	}
 	return rs, err
 }
+
+// BenchImport validates and saves an external JSON benchmark result.
+func BenchImport(data []byte) (*bench.Result, string, error) { return bench.Import(data) }

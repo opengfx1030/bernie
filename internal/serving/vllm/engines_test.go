@@ -55,6 +55,19 @@ hix2_spec_accepted_total 15
 hix2_spec_accept_rate 0.75
 # TYPE hix2_spec_tokens_per_step gauge
 hix2_spec_tokens_per_step 2.5
+# TYPE hix2_connections_active gauge
+hix2_connections_active 4
+# TYPE hix2_megakernel_steps_total counter
+hix2_megakernel_steps_total 300
+# TYPE hix2_ragged_steps_total counter
+hix2_ragged_steps_total 12
+# TYPE hix2_vision_calls_total counter
+hix2_vision_calls_total 7
+# TYPE hix2_vcn_decodes_total counter
+hix2_vcn_decodes_total 5
+# TYPE hix2_http_errors_total counter
+hix2_http_errors_total{code="422"} 2
+hix2_http_errors_total{code="500"} 1
 `
 	m, err := ParseMetrics([]byte(raw))
 	if err != nil {
@@ -85,6 +98,15 @@ hix2_spec_tokens_per_step 2.5
 	if s.FinishedByReason["stop"] != 10 || s.FinishedByReason["abort"] != 2 {
 		t.Errorf("finished=%v", s.FinishedByReason)
 	}
+	if s.ActiveConnections == nil || *s.ActiveConnections != 4 || s.DecodeSteps == nil || *s.DecodeSteps != 512 {
+		t.Errorf("conn=%v dec=%v", s.ActiveConnections, s.DecodeSteps)
+	}
+	if s.MegakernelSteps == nil || *s.MegakernelSteps != 300 || s.RaggedSteps == nil || *s.RaggedSteps != 12 {
+		t.Errorf("mega=%v ragged=%v", s.MegakernelSteps, s.RaggedSteps)
+	}
+	if s.VisionCalls == nil || *s.VisionCalls != 7 || s.VCNDecodes == nil || *s.VCNDecodes != 5 || s.HTTPErrors == nil || *s.HTTPErrors != 3 {
+		t.Errorf("vision=%v vcn=%v err=%v", s.VisionCalls, s.VCNDecodes, s.HTTPErrors)
+	}
 }
 
 func TestSummarizeRadiance(t *testing.T) {
@@ -107,6 +129,14 @@ radiance:draft_accepted_total{model_name="m",engine="0"} 30
 radiance:draft_acceptance_ratio{model_name="m",engine="0"} 0.75
 radiance:linear_prefix_cache_hit_rate{model_name="m",engine="0"} 0.6
 radiance:prefix_cache_evictions_total{model_name="m",engine="0"} 4
+radiance:engine_steps_total{model_name="m",engine="0"} 90
+radiance:engine_steps_prefill_total{model_name="m",engine="0"} 10
+radiance:engine_steps_mixed_total{model_name="m",engine="0"} 20
+radiance:engine_steps_decode_total{model_name="m",engine="0"} 60
+radiance:kv_cache_max_tokens{model_name="m",engine="0"} 65536
+radiance:draft_depth_adaptive{model_name="m",engine="0"} 3.5
+radiance:sched_oldest_wait_seconds{model_name="m",engine="0"} 0.42
+radiance:http_queue_depth{model_name="m",engine="0"} 3
 `
 	m, err := ParseMetrics([]byte(raw))
 	if err != nil {
@@ -130,6 +160,12 @@ radiance:prefix_cache_evictions_total{model_name="m",engine="0"} 4
 	}
 	if s.LinearPrefixHitRate == nil || *s.LinearPrefixHitRate != 0.6 || s.PrefixEvictions == nil || *s.PrefixEvictions != 4 {
 		t.Errorf("linear=%v evict=%v", s.LinearPrefixHitRate, s.PrefixEvictions)
+	}
+	if s.EngineSteps == nil || *s.EngineSteps != 90 || s.PrefillSteps == nil || *s.PrefillSteps != 10 || s.MixedSteps == nil || *s.MixedSteps != 20 || s.DecodeSteps == nil || *s.DecodeSteps != 60 {
+		t.Errorf("steps=%v/%v/%v/%v", s.EngineSteps, s.PrefillSteps, s.MixedSteps, s.DecodeSteps)
+	}
+	if s.KVCacheMaxTokens == nil || *s.KVCacheMaxTokens != 65536 || s.DraftDepthAdaptive == nil || *s.DraftDepthAdaptive != 3.5 || s.OldestWaitS == nil || *s.OldestWaitS != 0.42 || s.ActiveConnections == nil || *s.ActiveConnections != 3 {
+		t.Errorf("rad extras kv=%v depth=%v wait=%v q=%v", s.KVCacheMaxTokens, s.DraftDepthAdaptive, s.OldestWaitS, s.ActiveConnections)
 	}
 }
 

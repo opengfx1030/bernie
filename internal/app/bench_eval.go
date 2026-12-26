@@ -53,3 +53,6 @@ func BenchEvalPropose(ctx context.Context, o eval.Options, goal string) *eval.Pr
 	}
 	return eval.Propose(ctx, o, goal)
 }
+
+// EvalImport validates and saves an external JSON eval result.
+func EvalImport(data []byte) (*eval.Result, string, error) { return eval.Import(data) }
