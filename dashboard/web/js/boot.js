@@ -20,8 +20,8 @@ const VIEWS = {
 
 // The old routes and where they land now.
 const OLD_ROUTES = {
-  home: ["setup", ""],
-  overview: ["setup", ""],
+  home: ["dashboard", ""],
+  overview: ["dashboard", ""],
   recipes: ["setup", "recipes"],
   gpus: ["dashboard", "gpus"],
   runs: ["dashboard", "runs"],
@@ -39,6 +39,7 @@ const OLD_ROUTES = {
 const TAB_SCRIPTS = {
   setup: [],       // the Setup tab is the first paint: index.html carries it
   dashboard: [
+    "views/dashboard/needed.js",
     "components/charts.js",
     "components/gputable.js",
     "views/dashboard/dashboard.js",
@@ -160,7 +161,7 @@ function parseHash() {
   const [name, section = ""] = raw.split("/");
   if (OLD_ROUTES[name]) return { tab: OLD_ROUTES[name][0], section: OLD_ROUTES[name][1], old: name };
   if (VIEWS[name]) return { tab: name, section, old: "" };
-  return { tab: "setup", section: "", old: "" };
+  return { tab: "dashboard", section: "", old: "" };
 }
 
 /** route shows the tab of the address bar and paints it. */

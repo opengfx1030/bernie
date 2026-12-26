@@ -1,9 +1,9 @@
 # Dashboard rules — the long reference
 
-The rules live in [../../dashboard/AGENTS.md](../../dashboard/AGENTS.md). This
-file holds the reasoning behind them: the sources, the detail of every rule
-and the ranked changes that carry them out. Nothing here is a rule of its
-own; when the two disagree, `dashboard/AGENTS.md` wins.
+The current product [UI/UX contract](../../dashboard/README.md#uiux-contract)
+and [agent rules](../../dashboard/AGENTS.md) govern changes. This file records
+historical research, defect observations and rationale; its measured state
+is not a current implementation audit. It adds no independent requirement.
 
 Three research passes fed these rules:
 

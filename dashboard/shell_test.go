@@ -7,9 +7,9 @@ import (
 	"testing"
 )
 
-// tabOrder is the order of the rail: Setup, Dashboard, Chat, Benchmark,
-// Quality, Topology, Fleet, Logs and Advanced.
-var tabOrder = []string{"setup", "dashboard", "chat", "benchmark", "quality", "topology", "fleet", "logs", "advanced"}
+// tabOrder is the order of the rail: Dashboard (the landing tab), Chat,
+// Benchmark, Quality, Topology, Fleet, Logs, Advanced and Setup.
+var tabOrder = []string{"dashboard", "chat", "benchmark", "quality", "topology", "fleet", "logs", "advanced", "setup"}
 
 // tabFiles are the files the manifest of js/boot.js names for the tabs that
 // are not the first paint.

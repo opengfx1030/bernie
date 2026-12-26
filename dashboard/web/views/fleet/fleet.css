@@ -15,14 +15,14 @@
 
 .fleet-row:first-child { border-top: 0; }
 
-.fleet-name { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.fleet-name b { font-size: 15px; }
+.fleet-name { min-width: 0; display: flex; flex-direction: column; gap: 4px; overflow-wrap: anywhere; }
+.fleet-name b { font-size: 16px; }
 .fleet-me { color: var(--muted); font-size: var(--small); }
 
 .fleet-state { min-width: 0; display: flex; flex-direction: column; gap: 4px; align-items: flex-start; }
-.fleet-why { color: var(--fail); margin: 0; }
+.fleet-why { color: var(--fail); margin: 0; overflow-wrap: anywhere; }
 
-.fleet-serving { min-width: 0; color: var(--text-2); }
+.fleet-serving { min-width: 0; color: var(--text-2); overflow-wrap: anywhere; }
 .fleet-serving .muted { color: var(--muted); }
 
 .fleet-speed { display: flex; align-items: baseline; gap: 4px; }
@@ -32,7 +32,7 @@
 .fleet-gpu { display: inline-block; margin-right: var(--space-4); }
 .fleet-gpu .muted { color: var(--muted); }
 
-.fleet-open { display: flex; gap: var(--space-3); align-items: center; }
+.fleet-open { display: flex; gap: var(--space-3); align-items: center; flex-wrap: wrap; }
 
 /* ---------- the form that adds a host ---------- */
 

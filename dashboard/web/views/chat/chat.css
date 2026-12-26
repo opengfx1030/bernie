@@ -2,15 +2,27 @@
    the answer. Every colour comes from the tokens of css/tokens.css; this file
    never writes one. */
 
+.chat-box, .chat-answer, .chat-note, .chat-links { max-width: 45rem; }
+
 /* ---- the prompt --------------------------------------------------------- */
-.chat-box { display: grid; gap: var(--space-3); max-width: 60rem; }
-.chat-actions { display: flex; gap: var(--space-2); }
+.chat-box { display: grid; gap: var(--space-2); }
+.chat-box > label { font-weight: 600; }
+.chat-model { margin: 0 0 var(--space-2); color: var(--text-2); overflow-wrap: anywhere; }
+.chat-model:empty { display: none; }
+.chat-prompt { min-height: 8rem; resize: vertical; }
+.chat-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-2); }
 
 /* ---- the answer --------------------------------------------------------- */
-.chat-answer { display: grid; gap: var(--space-2); margin-top: var(--space-5); max-width: 60rem; }
-.chat-reply { white-space: pre-wrap; overflow-wrap: anywhere; }
+.chat-answer { display: grid; gap: var(--space-2); margin-top: var(--space-2); }
+.chat-answer > .section-label { margin: var(--space-4) 0 0; }
+.chat-metrics { margin: 0; color: var(--text-2); font-size: var(--small); }
+.chat-reply { white-space: pre-wrap; overflow-wrap: anywhere; padding: var(--space-4); line-height: 1.6;
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-card); }
+.chat-reply:empty { display: none; }
 .chat-reasoning { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text-2);
   border-left: 2px solid var(--border-strong); padding-left: var(--space-3); }
-.chat-metrics { margin: 0; color: var(--text-2); font-size: var(--small); }
-.chat-model { margin: 0; color: var(--text-2); font-size: var(--small); font-family: var(--font-mono); }
-.chat-note { margin: var(--space-5) 0 0; max-width: 60rem; color: var(--muted); font-size: var(--small); }
+
+/* ---- the notes ---------------------------------------------------------- */
+.chat-note { margin: var(--space-6) 0 0; color: var(--muted); font-size: var(--small); }
+.chat-links { display: flex; flex-wrap: wrap; gap: 0 var(--space-6); }
+.chat-links a { padding-block: 10px; }

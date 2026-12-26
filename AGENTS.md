@@ -4,10 +4,12 @@ Rules for AI coding agents (and humans) who change this repository. Read
 [docs/spec.md](docs/spec.md) and [docs/architecture.md](docs/architecture.md)
 before you write code.
 
-Working on the dashboard (`dashboard/`)? Also read
-[dashboard/README.md](dashboard/README.md) (UI and UX rules) and
-[dashboard/AGENTS.md](dashboard/AGENTS.md). Planned work and rejected ideas
-are in [docs/roadmap.md](docs/roadmap.md).
+Working on the dashboard (`dashboard/`)? You MUST read and preserve the
+[UI/UX contract](dashboard/README.md#uiux-contract), its
+[acceptance checks](dashboard/README.md#acceptance-checks), and
+[dashboard/AGENTS.md](dashboard/AGENTS.md). Update the contract with any
+intentional UI behavior change; older wireframes do not override it.
+Planned work and rejected ideas are in [docs/roadmap.md](docs/roadmap.md).
 
 ## 1. What this repo is
 

@@ -4,30 +4,26 @@
    a token.
 
    The palette and the type follow the reference web UI (vllm-rdna-dash by
-   CrispyGinger, Apache-2.0). Every pair below was measured with the
-   WCAG 2.1 relative luminance formula: 4.5:1 for text, 3:1 for the edge of a
-   control and for the large text. The pairs that failed were moved by the
-   smallest step that passes; the original and the adjusted value are written
-   down in docs/design/tokens.md.
+   CrispyGinger, Apache-2.0). Every pair was measured with the WCAG 2.1
+   relative luminance formula: 4.5:1 for text, 3:1 for the edge of a control
+   and for the large text. The pairs that failed were moved by the smallest
+   step that passes; the original and the adjusted value are in
+   docs/design/tokens.md.
 
-   The dark palette is the base of the stylesheet. The light one is the
-   override: the theme control sets data-theme on <html> before the first
-   paint (js/theme.js). The fonts are self-hosted (no CDN): the
-   Latin subsets of Montserrat, Inter and JetBrains Mono, all under the SIL
-   Open Font License. See web/fonts/. */
-
-/* The range of every face is the Latin subset plus the marks the page uses
-   (the arrows, the geometric shapes and the check marks of the rail and of
-   the step timeline). The files carry no other glyph: a character outside the
-   range falls back to the font of the system, as it did before the range was
-   declared. */
+   The dark palette is the base; the light one is the override that the theme
+   control sets as data-theme on <html> before the first paint (js/theme.js).
+   The fonts are self-hosted (no CDN): Latin subsets of Montserrat, Inter and
+   JetBrains Mono, SIL Open Font License (web/fonts/); the range of a face is
+   the subset plus the marks of the rail and the timeline. The type reads at
+   16 px (content) and 14 px (every control, label, status word and command):
+   nothing to read is smaller. */
 
 @font-face {
   font-family: "Montserrat";
   font-style: normal;
   font-weight: 100 900;
   font-display: swap;
-  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2190-21FF, U+2200-22FF, U+25A0-25FF, U+2600-27BF, U+FEFF, U+FFFD;
+  unicode-range: U+0-FF,U+131,U+152-153,U+2BB-2BC,U+2C6,U+2DA,U+2DC,U+304,U+308,U+329,U+2000-206F,U+20AC,U+2122,U+2190-22FF,U+25A0-25FF,U+2600-27BF,U+FEFF,U+FFFD;
   src: url("../fonts/montserrat-latin.woff2") format("woff2");
 }
 
@@ -36,7 +32,7 @@
   font-style: italic;
   font-weight: 100 900;
   font-display: swap;
-  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2190-21FF, U+2200-22FF, U+25A0-25FF, U+2600-27BF, U+FEFF, U+FFFD;
+  unicode-range: U+0-FF,U+131,U+152-153,U+2BB-2BC,U+2C6,U+2DA,U+2DC,U+304,U+308,U+329,U+2000-206F,U+20AC,U+2122,U+2190-22FF,U+25A0-25FF,U+2600-27BF,U+FEFF,U+FFFD;
   src: url("../fonts/montserrat-italic-latin.woff2") format("woff2");
 }
 
@@ -45,7 +41,7 @@
   font-style: normal;
   font-weight: 100 900;
   font-display: swap;
-  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2190-21FF, U+2200-22FF, U+25A0-25FF, U+2600-27BF, U+FEFF, U+FFFD;
+  unicode-range: U+0-FF,U+131,U+152-153,U+2BB-2BC,U+2C6,U+2DA,U+2DC,U+304,U+308,U+329,U+2000-206F,U+20AC,U+2122,U+2190-22FF,U+25A0-25FF,U+2600-27BF,U+FEFF,U+FFFD;
   src: url("../fonts/inter-latin.woff2") format("woff2");
 }
 
@@ -54,7 +50,7 @@
   font-style: normal;
   font-weight: 100 800;
   font-display: swap;
-  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2190-21FF, U+2200-22FF, U+25A0-25FF, U+2600-27BF, U+FEFF, U+FFFD;
+  unicode-range: U+0-FF,U+131,U+152-153,U+2BB-2BC,U+2C6,U+2DA,U+2DC,U+304,U+308,U+329,U+2000-206F,U+20AC,U+2122,U+2190-22FF,U+25A0-25FF,U+2600-27BF,U+FEFF,U+FFFD;
   src: url("../fonts/jetbrains-mono-latin.woff2") format("woff2");
 }
 
@@ -79,7 +75,6 @@
   /* the identity and the status scale */
   --accent: #ff3b30;
   --on-accent: #0b0b0b;
-  --on-key: #0b0b0b;
   --key: #ffd21f;
   --ok: #0ca30c;
   --warn: #fab219;
@@ -88,7 +83,7 @@
   --skip: #8b8a84;
   --info: #3987e5;
 
-  /* the charts: the categorical colours and one sequential ramp */
+  /* the charts: the categorical colours */
   --series-1: #3987e5;
   --series-2: #d95926;
   --series-3: #199e70;
@@ -118,25 +113,18 @@
   --display: clamp(28px, 4vw, 42px);
   --hero-number: 64px;
   --lede: 18px;
-  --eyebrow: 12px;
-  --section-label: 13px;
   --body: 16px;
   --small: 14px;
-  --mono: 13px;
+  --eyebrow: 14px;
+  --mono: 14px;
   --tile-number: 30px;
-
-  /* the hard offset shadow of the display type and of the primary button */
-  --shadow-ink: #000000;
-  --punch: 3px 3px 0 var(--accent), 6px 6px 0 var(--shadow-ink);
-  --punch-sm: 2px 2px 0 var(--accent), 4px 4px 0 var(--shadow-ink);
 
   /* the one filled button of a tab: the key colour with the ink of the
      reference in the dark palette */
   --primary-bg: #ffd21f;
   --primary-fg: #0b0b0b;
-  --punch-btn: 4px 4px 0 var(--accent);
 
-  /* the spacing */
+  /* the spacing: steps of 4 px, the 8 px grid at every second step */
   --space-1: 4px;
   --space-2: 8px;
   --space-3: 12px;
@@ -144,18 +132,16 @@
   --space-5: 20px;
   --space-6: 24px;
   --space-7: 32px;
-  --space-8: 34px;
+  --space-8: 40px;
   --space-9: 48px;
-  --space-10: 56px;
   --space-11: 80px;
+  --tap: 44px;
 
   /* the radii */
   --radius-xs: 6px;
   --radius-sm: 8px;
   --radius-md: 9px;
-  --radius-lg: 10px;
   --radius-card: 16px;
-  --radius-panel: 18px;
   --radius-pill: 999px;
 
   /* the elevation: the toast and the tooltip only */
@@ -164,9 +150,7 @@
 
   /* the motion */
   --motion-hover: 120ms;
-  --motion-meter: 200ms;
   --motion-progress: 400ms;
-  --motion-enter: 220ms;
   --motion-spin: 800ms;
 }
 
@@ -185,7 +169,6 @@
   --muted: #696863;
   --accent: #ca2118;
   --on-accent: #ffffff;
-  --on-key: #0b0b0b;
   --key: #846300;
   --ok: #097909;
   --warn: #88610e;
@@ -210,12 +193,8 @@
   --log-muted: #8b949e;
   --log-error: #ff6b6b;
   --log-warn: #e3a83a;
-  --shadow-ink: #0b0b0b;
-  --punch: 4px 4px 0 var(--shadow-ink);
-  --punch-sm: 3px 3px 0 var(--shadow-ink);
   --primary-bg: #ca2118;
   --primary-fg: #ffffff;
-  --punch-btn: 4px 4px 0 var(--shadow-ink);
   --shadow-1: 0 1px 2px rgba(16, 22, 28, .08);
   --shadow-2: 0 6px 20px rgba(16, 22, 28, .12);
 }
@@ -247,7 +226,7 @@ pre {
   background: var(--surface-2);
   border: 1px solid var(--border);
   border-radius: var(--radius-xs);
-  padding: var(--space-2) 10px;
+  padding: var(--space-2) var(--space-3);
   margin: var(--space-2) 0;
   white-space: pre-wrap;
   word-break: break-word;
@@ -262,7 +241,6 @@ pre {
 :focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
-  border-radius: var(--radius-xs);
 }
 
 /* prefers-reduced-motion removes every transition and every animation. */

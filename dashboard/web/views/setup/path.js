@@ -1,4 +1,3 @@
-// Setup run and environment-check evidence. Loaded when needed.
 "use strict";
 
 const setupPathLoaded = setupEnsureModule("views/setup/steps.js");
@@ -82,8 +81,8 @@ function setupPaintRunRows() {
   }
 }
 
-/** Verification is its own check; passing it cannot erase an installation failure. */
 function setupPythonEnv() {
+  if (setupState.mode === "container") return null;
   const install = setupState.run;
   const check = setupState.verifyRun;
   const saved = setupProgress.verify;
@@ -133,7 +132,6 @@ async function setupVerifyAgain() {
   followSetupJob({ id: "verify" }, job, { onRefresh: () => loadSetupDocument() });
 }
 
-/** Update stable nodes so elapsed ticks do not close disclosures or steal focus. */
 function setupPaintPath() {
   const box = setupState.pathBox;
   if (!box) return;

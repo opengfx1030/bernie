@@ -15,7 +15,6 @@ dashboard/web/views/setup/steps.js	the setup ticker is the 1 Hz refresh of the e
 # line count and the note are separated by tabs.
 dashboard/web/components/charts.js	411	dashboard charts owner: sparklines and single-series history with keyboard readouts and data tables
 internal/cli/cli.go	478	open: every command of every subpackage grew since the cap; split next round
-dashboard/web/css/layout.css	427	shell owner: the rail, responsive controls and small widths; the 1024 line cap holds
 internal/onboarding/steps.go	448	onboarding owner: host and container steps, commands and fixes; the 1024 line cap holds
 dashboard/web/js/data.js	423	the shared data path: requests, streams, pause state and frame dispatch; the 1024 line cap holds
 internal/onboarding/jobs.go	459	onboarding owner: the jobs, their state machine and the progress of the work; the 1024 line cap holds

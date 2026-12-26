@@ -18,16 +18,15 @@
 <link rel="icon" href="data:,">
 </head>
 <body class="shell">
-  <a class="skip" href="#main">Skip to the content</a>
+  <a class="skip-link" href="#main">Skip to the content</a>
   <aside class="rail">
     <div class="brand">
-      <span class="brand-line"><span class="brand-mark" aria-hidden="true"></span><a class="logo" href="#setup">bernie</a></span>
+      <span class="brand-line"><span class="brand-mark" aria-hidden="true"></span><a class="logo" href="#dashboard">bernie</a></span>
       <span id="hostname" class="host muted"></span>
       <span id="gpunote" class="host muted"></span>
     </div>
     <nav id="tabs" class="tabs" role="tablist" aria-label="The tabs of the dashboard">
-      <a id="tab-setup" role="tab" href="#setup" data-tab="setup" aria-controls="panel-setup" aria-selected="true" tabindex="0"><span class="ico" aria-hidden="true">◆</span>Setup<span class="tab-count" data-count="setup" hidden></span></a>
-      <a id="tab-dashboard" role="tab" href="#dashboard" data-tab="dashboard" aria-controls="panel-dashboard" aria-selected="false" tabindex="-1"><span class="ico" aria-hidden="true">▲</span>Dashboard<span class="tab-count" data-count="dashboard" hidden></span></a>
+      <a id="tab-dashboard" role="tab" href="#dashboard" data-tab="dashboard" aria-controls="panel-dashboard" aria-selected="true" tabindex="0"><span class="ico" aria-hidden="true">▲</span>Dashboard<span class="tab-count" data-count="dashboard" hidden></span></a>
       <a id="tab-chat" role="tab" href="#chat" data-tab="chat" aria-controls="panel-chat" aria-selected="false" tabindex="-1"><span class="ico" aria-hidden="true">✉</span>Chat</a>
       <a id="tab-benchmark" role="tab" href="#benchmark" data-tab="benchmark" aria-controls="panel-benchmark" aria-selected="false" tabindex="-1"><span class="ico" aria-hidden="true">■</span>Benchmark</a>
       <a id="tab-quality" role="tab" href="#quality" data-tab="quality" aria-controls="panel-quality" aria-selected="false" tabindex="-1"><span class="ico" aria-hidden="true">✓</span>Quality</a>
@@ -35,11 +34,13 @@
       <a id="tab-fleet" role="tab" href="#fleet" data-tab="fleet" aria-controls="panel-fleet" aria-selected="false" tabindex="-1"><span class="ico" aria-hidden="true">▦</span>Fleet</a>
       <a id="tab-logs" role="tab" href="#logs" data-tab="logs" aria-controls="panel-logs" aria-selected="false" tabindex="-1"><span class="ico" aria-hidden="true">≡</span>Logs</a>
       <a id="tab-advanced" role="tab" href="#advanced" data-tab="advanced" aria-controls="panel-advanced" aria-selected="false" tabindex="-1"><span class="ico" aria-hidden="true">★</span>Tools</a>
+      <a id="tab-setup" role="tab" href="#setup" data-tab="setup" aria-controls="panel-setup" aria-selected="false" tabindex="-1"><span class="ico" aria-hidden="true">◆</span>Setup<span class="tab-count" data-count="setup" hidden></span></a>
     </nav>
     <div class="rail-foot">
       <span id="runpill" class="pill skip" role="status" title="No run is serving on this host." aria-label="idle — No run is serving on this host."><span class="pill-icon">–</span><span class="pill-word">idle</span></span>
       <span id="pillage" class="pill-age muted">no data yet</span>
-      <div class="rail-buttons">
+      <button id="railMoreBtn" class="rail-more-btn" type="button" aria-expanded="false" aria-controls="railMore">Settings</button>
+      <div id="railMore" class="rail-buttons">
         <div class="segmented-control" role="group" aria-label="The theme of the page">
           <button type="button" data-theme-choice="auto" aria-pressed="true">Auto</button>
           <button type="button" data-theme-choice="dark" aria-pressed="false">Dark</button>
@@ -53,8 +54,8 @@
           </div>
           <span class="small muted" id="modeHint">Guided actions and essential status.</span>
         </div>
-        <button id="liveToggle" class="ghost small" type="button" aria-pressed="false" aria-describedby="livePauseNote">Pause live values</button>
-        <button id="helpBtn" class="ghost small" type="button" aria-label="The keyboard shortcuts">?</button>
+        <button id="liveToggle" class="small" type="button" aria-pressed="false" aria-describedby="livePauseNote">Pause live values</button>
+        <button id="helpBtn" class="small" type="button" aria-label="The keyboard shortcuts">?</button>
       </div>
       <span id="themeLive" class="sr-only" role="status" aria-live="polite"></span>
     </div>

@@ -1,27 +1,30 @@
 "use strict";
-// The panel that attaches a vLLM server bernie did not start: one found on
-// this host, or one at an address of another host (spec §8.4, §8.5).
+// The panel that attaches an inference server bernie did not start: one found
+// on this host (hix2, radiance, vLLM, llama.cpp, OpenAI-compatible) or one on
+// another host (spec §8.4, §8.5).
 
 /** dashAttachPanel is the "Use a server that is already running" panel. */
 function dashAttachPanel() {
-  const attachURL = h("input", { inputmode: "url", placeholder: "http://chardis:8000", "aria-label": "Address of the running vLLM server" });
+  const attachURL = h("input", { inputmode: "url", placeholder: "http://chardis:8000", "aria-label": "Address of the running inference server" });
   const attachBtn = h("button", { type: "submit" }, "Attach");
   const attachForm = h("form.dash-attach-form", attachURL, attachBtn);
   const found = h("div.dash-found");
   const attach = h("details.dash-attach", h("summary", "Use a server that is already running"), found, attachForm);
-  // Opening the panel scans this host for vLLM servers bernie does not know yet.
+  // Opening the panel scans this host for inference servers bernie does not know yet.
   attach.addEventListener("toggle", async () => {
     if (!attach.open) return;
-    put(found, h("p.small.muted", "Looking for vLLM servers on this host…"));
+    put(found, h("p.small.muted", "Looking for inference servers on this host…"));
     let doc = null;
     try { doc = await api("/api/discover"); } catch (e) { put(found, h("p.small.muted", "The scan failed: " + (e.message || e))); return; }
     const free = (doc.servers || []).filter((f) => f.healthy && !f.run);
-    put(found, h("p.small.muted", free.length ? "Found on this host:" : "No other vLLM server answers on this host. Enter the address of one on another host."),
+    put(found, h("p.small.muted", free.length ? "Found on this host:" : "No other inference server answers on this host. Enter the address of one on another host."),
       ...free.map((f) => {
-        const b = h("button", { type: "button" }, "Attach " + f.url + (f.model ? " · " + f.model : ""));
+        const label = ["Attach " + f.url, f.engine || "", f.model || "", f.metrics ? "" : "no /metrics"].filter(Boolean).join(" · ");
+        const b = h("button", { type: "button" }, label);
         b.addEventListener("click", () => {
           attachURL.value = f.url;
-          attachURL.dataset.name = (f.container || (f.model || "").split("/").pop() || "vllm-" + f.port).toLowerCase().replace(/[^a-z0-9._-]+/g, "-");
+          const fallback = (f.engine && f.engine !== "openai" ? f.engine : "server-" + f.port);
+          attachURL.dataset.name = (f.container || (f.model || "").split("/").pop() || fallback).toLowerCase().replace(/[^a-z0-9._-]+/g, "-");
           attachForm.requestSubmit();
         });
         return b;

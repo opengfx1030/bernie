@@ -19,7 +19,7 @@ function setupRecipeCard(recipe) {
       h("span.recipe-need", recipe.gpus ? recipe.gpus + " GPUs" : "any number of GPUs"),
       h("span.recipe-arch", (recipe.arch || []).join(", ") || "any architecture")),
     h("p.recipe-fit", { class: "recipe-fit fit-" + setupFitStatus(recipe) }, setupFitLine(recipe)),
-    recommended ? h("p.small.muted", "recommended: " + setupRecommendationWhy(recipe)) : null);
+    recommended ? h("p.small.muted", "Recommended: " + setupRecommendationWhy(recipe)) : null);
 }
 /** Keep the chosen radio and its card in sync, including the recommendation. */
 function setupPaintRecipeList(box, recipes) {
@@ -29,12 +29,9 @@ function setupPaintRecipeList(box, recipes) {
 
 async function setupSelectRecipe(id) {
   setupState.recipeID = id;
-  const recipe = (setupState.recipes && setupState.recipes.recipes || []).find((r) => r.id === id);
-  const modes = (recipe && recipe.modes) || ["host"];
-  setupState.mode = modes.includes(setupState.mode) ? setupState.mode : modes[0];
   setupState.sets = [];
   setupPaintRecipeSelection();
-  await loadSetupPlan();
+  await Promise.all([loadSetupPlan(), loadSetupDocument()]);
 }
 function setupPaintRecipeSelection() {
   const cards = setupState.recipeBox ? setupState.recipeBox.querySelectorAll(".recipe-card") : [];

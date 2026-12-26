@@ -1,224 +1,62 @@
-/* ---------- the Topology tab ----------
-   The rules of this tab live here: the sheet comes with the files of the
-   tab and the first paint does not carry them. */
+/* The rules of the Topology tab: the sheet comes with the files of the tab. */
 
 /* the matrix: one cell per pair of cards */
-.topo-matrix {
-  border-collapse: collapse;
-  width: auto;
-}
-
-.topo-matrix th,
-.topo-matrix td {
-  text-align: center;
-  padding: 5px 8px;
-  font-size: var(--small);
-  border: 1px solid var(--border);
-  white-space: nowrap;
-}
-
+.topo-matrix { border-collapse: collapse; width: auto; }
+.topo-matrix th, .topo-matrix td { text-align: center; padding: 8px 12px; font-size: var(--small); border: 1px solid var(--border); white-space: nowrap; }
 .topo-matrix tbody th, .topo-matrix thead th:first-child { position: sticky; left: 0; z-index: 1; background: var(--surface); }
+.topo-matrix-name, .topo-matrix-head { font: var(--small) var(--font-mono); color: var(--text-2); }
+.topo-cell { font-family: var(--font-mono); }
+.topo-cell-code { font-weight: 700; letter-spacing: .04em; }
+.topo-cell-mark { display: block; font-size: var(--small); line-height: 1.1; }
+.topo-cell-gbps { display: block; font-size: var(--small); color: var(--text-2); }
+.topo-cell-unknown { color: var(--text-2); }
+.topo-matrix td.self { background: var(--surface-2); color: var(--text-2); }
 
-.topo-matrix-name,
-.topo-matrix-head {
-  font-family: var(--font-mono);
-  font-size: 14px;
-  color: var(--muted);
-}
-
-.topo-cell {
-  position: relative;
-  font-family: var(--font-mono);
-}
-
-.topo-cell-code {
-  font-weight: 700;
-  letter-spacing: .04em;
-}
-
-.topo-cell-mark {
-  display: block;
-  font-size: 11px;
-  line-height: 1.1;
-}
-
-.topo-cell-gbps {
-  display: block;
-  font-size: 10.5px;
-  color: var(--muted);
-}
-
-.topo-cell-unknown {
-  color: var(--muted);
-}
-
-.topo-matrix td.self {
-  background: var(--surface-2);
-  color: var(--muted);
-}
-
-/* the four link classes: the colour helps, the word carries the meaning */
-.topo-c-PIX { background: color-mix(in srgb, var(--series-2) 28%, transparent); }
+/* the four link classes: one hue, the closer the path the stronger the tint; the word carries the meaning */
+.topo-c-PIX { background: color-mix(in srgb, var(--series-1) 44%, transparent); }
 .topo-c-PXB { background: color-mix(in srgb, var(--series-1) 28%, transparent); }
-.topo-c-PHB { background: color-mix(in srgb, var(--series-3) 28%, transparent); }
-.topo-c-SYS { background: color-mix(in srgb, var(--series-4) 28%, transparent); }
+.topo-c-PHB { background: color-mix(in srgb, var(--series-1) 16%, transparent); }
+.topo-c-SYS { background: color-mix(in srgb, var(--series-1) 6%, transparent); }
+body:not([data-advanced="on"]) .topo-matrix td[class*="topo-c-"] { background: none; }
+body:not([data-advanced="on"]) .topo-matrix td.topo-host { background: color-mix(in srgb, var(--warn) 18%, transparent); }
 
 /* the legend of the classes */
-.topo-legend {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-  margin-top: var(--space-3);
-  font-size: var(--small);
-}
+.topo-legend { display: grid; gap: 8px; margin-top: 12px; font-size: var(--small); }
+.topo-legend-row { display: grid; grid-template-columns: 4em minmax(0, 1fr); gap: 4px 12px; align-items: baseline; }
+.topo-legend-code, .topo-pair-class { font: 700 var(--small)/1.4 var(--font-mono); padding: 1px 8px; border-radius: var(--radius-xs); border: 1px solid var(--border); text-align: center; }
+.topo-pair-class { display: inline-block; margin-right: 8px; }
+.topo-legend-word { display: flex; gap: 4px 8px; flex-wrap: wrap; color: var(--text-2); }
+.topo-legend-word b { color: var(--text); }
 
-.topo-legend-row {
-  display: flex;
-  align-items: baseline;
-  gap: var(--space-2);
-  flex-wrap: wrap;
-}
-
-.topo-legend-code {
-  font-family: var(--font-mono);
-  font-weight: 700;
-  font-size: 12px;
-  padding: 1px 7px;
-  border-radius: var(--radius-xs);
-  border: 1px solid var(--border);
-}
-
-.topo-legend-word {
-  display: flex;
-  gap: var(--space-2);
-  flex-wrap: wrap;
-  color: var(--muted);
-}
-
-.topo-legend-word b {
-  color: var(--text);
-}
-
-/* the bandwidth matrix: the heat of the number. The colour only helps:
-   the GB/s is written in the cell. */
+/* the bandwidth matrix: the heat of the number; the GB/s is written in the cell */
 .topo-bw-matrix td.topo-bw-1 { background: color-mix(in srgb, var(--series-1) 12%, transparent); }
 .topo-bw-matrix td.topo-bw-2 { background: color-mix(in srgb, var(--series-1) 26%, transparent); }
 .topo-bw-matrix td.topo-bw-3 { background: color-mix(in srgb, var(--series-1) 42%, transparent); }
 .topo-bw-matrix td.topo-bw-4 { background: color-mix(in srgb, var(--series-1) 60%, transparent); }
+.topo-bw-matrix .topo-cell-gbps { font-size: var(--body); color: var(--text); }
+.topo-bw-matrix .topo-cell-code { font-size: var(--small); color: var(--text-2); }
 
-.topo-bw-matrix .topo-cell-gbps {
-  display: block;
-  font-size: 16px;
-  color: var(--text);
-}
-
-.topo-bw-matrix .topo-cell-code {
-  font-size: 10.5px;
-  color: var(--muted);
-}
-
-/* the PCIe tree */
-.topo-sub {
-  font: 700 13px/1.3 var(--font-body);
-  color: var(--muted);
-  margin: var(--space-4) 0 var(--space-2);
-}
-
-.topo-block {
-  margin-bottom: var(--space-4);
-}
-
-.topo-switch {
-  font-family: var(--font-mono);
-  font-size: 13px;
-  margin: 0 0 var(--space-2);
-}
-
-.topo-mono {
-  font-family: var(--font-mono);
-  font-size: 12px;
-}
+/* the pair table and the PCIe tree */
+.topo-pairs td { white-space: nowrap; }
+.topo-block { margin-bottom: 16px; }
+.topo-switch { font: var(--small) var(--font-mono); margin: 0 0 8px; }
+.topo-mono { font: var(--small) var(--font-mono); }
 
 /* the readiness checklist */
-.topo-verdict {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  margin-bottom: var(--space-3);
-  font-weight: 600;
-}
-
-.topo-check-row {
-  border-top: 1px solid var(--border);
-  padding: var(--space-3) 0;
-}
-
-.topo-check-row:first-of-type {
-  border-top: 0;
-}
-
-.topo-check-head {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  flex-wrap: wrap;
-}
-
-.topo-check-title {
-  font-size: var(--body);
-}
-
-.topo-check-detail {
-  color: var(--text-2);
-  margin-top: var(--space-1);
-}
-
-.topo-check-fix {
-  margin-top: var(--space-2);
-}
-
-.topo-check-doc {
-  display: inline-block;
-  margin-top: var(--space-1);
-  font-size: var(--small);
-}
-
-.topo-note {
-  color: var(--text-2);
-}
-
-.topo-note-small {
-  color: var(--muted);
-  font-size: var(--small);
-}
+.topo-verdict { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; font-weight: 600; }
+.topo-verdict-text { flex: 1 1 240px; min-width: 0; }
+.topo-check-row { border-top: 1px solid var(--border); padding: 12px 0; overflow-wrap: anywhere; }
+.topo-check-row:first-of-type { border-top: 0; }
+.topo-check-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.topo-check-title { font-size: var(--body); }
+.topo-check-detail { color: var(--text-2); margin-top: 4px; }
+.topo-check-fix { margin-top: 8px; }
+.topo-check-doc { display: inline-block; padding: 8px 0; font-size: var(--small); }
 
 /* the raw documents */
-.topo-raw-json {
-  max-height: 300px;
-  overflow: auto;
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  padding: var(--space-2);
-  font-family: var(--font-mono);
-  font-size: 12px;
-  white-space: pre-wrap;
-  word-break: break-word;
+.topo-raw-json { max-height: 300px; overflow: auto; background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 8px; font: var(--mono) var(--font-mono); white-space: pre-wrap; word-break: break-word; }
+
+@media (max-width: 719px) {
+  .topo-legend-row { grid-template-columns: minmax(0, 1fr); }
+  .topo-legend-code { justify-self: start; }
 }
-
-/* The shared shape of the matrix lived in views.css so the table cells
-   share their padding with the other tables; it now lives here so the
-   first paint does not carry it. */
-.matrix td, .matrix th {
-  text-align: center;
-  padding: 4px 6px;
-  font-size: var(--small);
-  border: 1px solid var(--border);
-}
-
-.matrix td.self { background: var(--surface-2); color: var(--muted); }
-.matrix .gb { display: block; font-size: 10.5px; color: var(--muted); }
-
-/* The "switch" heading above a matrix lived in views.css too. */
-.switch { margin-bottom: 10px; }
-.switch h3 { font-family: var(--font-mono); font-size: 13px; }

@@ -35,7 +35,7 @@ async function viewAdvanced(root) {
     ["Share", [["report", "Support report"], ["documents", "Raw data"]]],
   ];
   put(root, head,
-    h("nav.card", { "aria-label": "Operator console sections" },
+    h("nav.card.adv-nav", { "aria-label": "Operator console sections" },
       h("p.small.muted", "Start with health checks. Inspecting data does not change the host; controls and copied commands can."),
       groups.map(([title, links]) => h("div.row", h("b", title + ":"),
         links.map(([id, label]) => h("a", { href: "#advanced/" + id }, label))))),

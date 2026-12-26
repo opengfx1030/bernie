@@ -35,6 +35,8 @@ async function viewTopology(root) {
     topoSection("Physical wiring", "tree",
       h("details.advanced", h("summary", "PCIe tree and hardware addresses"), tree)),
     raw.el);
+  setHead(head, "Reading GPU connections…", "The GPUs, their PCIe paths and the readiness tests are being read.");
+  for (const card of [list, classes, bw, tree]) put(card, loading());
   topo.live = { head, scope, classes, tree, list, bw, raw };
   await topoLoad();
 }
@@ -59,10 +61,10 @@ async function topoLoad() {
 /** Drop cached host facts before reading them again. */
 async function topoCheck() {
   const btn = topo.live.head && topo.live.head.querySelector("button.primary");
-  if (btn) btn.disabled = true;
+  if (btn) { btn.disabled = true; btn.textContent = "Checking…"; }
   try { await refreshHost(); } catch { /* the cache drop is best-effort */ }
   await topoLoad();
-  if (btn) btn.disabled = false;
+  if (btn) { btn.disabled = false; btn.textContent = "Check readiness"; }
 }
 
 /** Keep the visible verdict and its raw evidence from the same read. */
@@ -113,13 +115,13 @@ function topoSetHead(nodes, pairs, direct) {
   const pairWord = direct + " of " + expected + " GPU pairs report a direct connection. ";
   if (fails) {
     setHead(head, "Direct GPU copies are blocked.",
-      fails + " readiness checks failed. Start with their next steps below, then re-check. " + pairWord);
+      "Failed readiness checks: " + fails + ". Start with the next steps below, then re-check. " + pairWord);
   } else if (!topo.check || !(topo.check.checklist || []).length) {
     setHead(head, "The GPU layout is known; readiness is not.",
       pairWord + "The checklist is unavailable or empty. Press Check readiness; a visible connection alone does not establish working copies.");
   } else if (warns || skipped) {
-    setHead(head, "GPU connections need review.", pairWord + "No blocking check was reported, but " +
-      warns + " warnings and " + skipped + " unchecked items remain. Review them below; speed is measured separately.");
+    setHead(head, "GPU connections need review.", pairWord + "No blocking check was reported. Warnings: " +
+      warns + ", unchecked: " + skipped + ". Review them below; speed is measured separately.");
   } else if (pairs.length < expected) {
     setHead(head, "Some GPU connections are unknown.", pairWord + "Re-check readiness before relying on the missing paths.");
   } else {

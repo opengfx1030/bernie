@@ -13,7 +13,6 @@ async function paintSetupFacts(doc) {
     facts.length ? h("details.advanced.setup-host-details", h("summary", "Host details and prerequisites"), h("dl.facts", facts.map(setupFact))) : null);
 }
 
-/** Prefer onboarding's facts; probe hardware only when they are absent. */
 async function setupFactList(doc) {
   if (Array.isArray(doc.facts) && doc.facts.length) return doc.facts;
   const hw = await setupLoadHW();
@@ -93,6 +92,27 @@ function setupPlanSentence() {
   if (!selected) return "Choose a recipe below to select the model and its serving settings.";
   return "Selected recipe: " + (selected.name || selected.id) + ". "
     + (setupState.mode === "container" ? "Run in a container on this host." : "Run directly on this host.");
+}
+
+function setupModeBusy() {
+  const doc = setupState.doc;
+  return Object.values(setupProgress).some((s) => s.running)
+    || !!(doc && (doc.path && doc.path.state === "running" || doc.steps.some((s) => s.job_state === "running")));
+}
+function paintSetupMode() {
+  const box = setupState.modeBox;
+  if (!box) return;
+  const busy = setupModeBusy();
+  put(box, sectionLabel("Installation method"),
+    h("div.segmented-control", { role: "group", "aria-label": "Installation method" },
+      [["container", "Docker / Podman"], ["host", "Python venv"]].map(([mode, label]) => h("button", {
+        type: "button", class: setupState.mode === mode ? "active" : "", disabled: busy || setupState.modeLoading,
+        "aria-pressed": String(setupState.mode === mode), onclick: () => setupSwitchMode(mode),
+      }, label))),
+    h("p.small.muted", setupState.mode === "container"
+      ? "Pull the vLLM image with Docker or Podman; no host Python environment is built. The GPU driver and device access are still required."
+      : "Build a local Python environment with ROCm PyTorch and vLLM. Docker and Podman are not required."),
+    busy ? h("p.small.muted", "Installation method is locked while setup is running.") : null);
 }
 
 async function setupLoadHW() {

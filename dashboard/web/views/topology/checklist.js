@@ -23,7 +23,7 @@ function topoChecklist(data) {
     const status = it.status || "skip";
     const word = { fail: single ? "Check failed" : "Blocking", warn: "Warning", ok: "Passed", skip: "Not checked" }[status] || "Unknown";
     return h("div.topo-check-row",
-      h("div.topo-check-head", statePill(status, word), h("b.topo-check-title", titles[it.id] || it.title || "Check result")),
+      h("div.topo-check-head", statePill(status === "skip" ? "skipped" : status, word), h("b.topo-check-title", titles[it.id] || it.title || "Check result")),
       h("span.small.muted.advanced-only", (it.title || "") + " · " + (it.id || "")),
       it.detail ? h("div.topo-check-detail", it.detail) : null,
       it.fix ? h("div.topo-check-fix", h("b.small", "Next step"),
@@ -32,7 +32,7 @@ function topoChecklist(data) {
       it.doc ? h("a.topo-check-doc", { href: it.doc, target: "_blank", rel: "noopener noreferrer" }, "Read the instructions") : null);
   };
   const passed = items.filter((it) => it.status === "ok");
-  const box = h("div", h("div.topo-verdict", statePill(single ? "skip" : kind, single ? "Not applicable" : kind === "ok" ? "Ready" : kind === "skip" ? "Unverified" : "Needs attention"),
+  const box = h("div", h("div.topo-verdict", statePill(single || kind === "skip" ? "skipped" : kind, single ? "Not applicable" : kind === "ok" ? "Ready" : kind === "skip" ? "Unverified" : "Needs attention"),
     h("span.topo-verdict-text", single ? "Peer-copy readiness is not applicable with fewer than two detected GPUs. Hardware findings remain below." : verdicts[kind])),
     h("p.small.muted", "Some fixes change kernel or firmware settings and may need a reboot. Read the instructions first; this page only displays the steps."),
     items.filter((it) => it.status !== "ok").map(row),

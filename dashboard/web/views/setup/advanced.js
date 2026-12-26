@@ -25,7 +25,7 @@ async function loadSetupAdvanced(body) {
       entries.push({ path: path, error: String(e.message || e) });
     }
   };
-  await read("/api/onboarding");
+  await read("/api/onboarding?" + new URLSearchParams({ mode: setupState.mode, recipe: setupState.recipeID }));
   await read("/api/recipes");
   await read("/api/doctor");
   await read("/api/setup/runs");
@@ -36,14 +36,14 @@ async function loadSetupAdvanced(body) {
     await read("/api/recipes/" + encodeURIComponent(setupState.recipeID) + "/plan?" + query.toString());
   }
   put(body,
-    h("p.setup-advanced-note", "Data snapshots captured when this disclosure opened. The API and terminal expose the same records."),
+    h("p.small.muted", "Data snapshots captured when this disclosure opened. The API and terminal expose the same records."),
     setupDownloadLimit(),
     entries.map(setupAdvancedDocument),
     h("h3", "The same thing in a terminal"),
     cmdBlock("bernie status --steps", "Copy the command"),
     cmdBlock("bernie status --json", "Copy the command"),
     cmdBlock("bernie recipe list", "Copy the command"),
-    cmdBlock("bernie recipe plan " + (setupState.recipeID || "ID"), "Copy the command"),
+    cmdBlock("bernie recipe plan " + (setupState.recipeID || "ID") + " --mode " + setupState.mode, "Copy the command"),
     cmdBlock("bernie doctor", "Copy the command"));
 }
 

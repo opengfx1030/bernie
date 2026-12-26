@@ -34,7 +34,8 @@ function dashSimpleHero() {
   const endpointCopy = copyBtn("", "Copy the model API base URL");
   const endpointNone = h("span.dash-muted");
   const metricsNote = h("p.small.muted");
-  left.append(h("div.dash-simple-top", h("span.dash-pick-row", h("span.eyebrow", "vLLM engine"), pick), statusBadge), word,
+  const eyebrow = h("span.eyebrow", "Inference engine");
+  left.append(h("div.dash-simple-top", h("span.dash-pick-row", eyebrow, pick), statusBadge), word,
     h("div.dash-engine-identity", layout, technical), lede,
     h("div.dash-simple-actions", start, chat, connect, logs, stop), attach, scope,
     h("div.dash-simple-endpoint", endpointLabel, endpointCode, endpointCopy, endpointNone), metricsNote);
@@ -52,6 +53,11 @@ function dashSimpleHero() {
       shown = run;
       const status = dashRunStatus(run);
       const tele = status.tele;
+      const eng = (tele && (tele.engine || (tele.stats && tele.stats.engine))) || (run && run.server_engine) || "";
+      const engLabel = eng === "hix2" ? "hix2" : eng === "radiance" ? "radiance"
+        : eng === "vllm" ? "vLLM" : eng === "llama.cpp" ? "llama.cpp"
+          : "Inference engine";
+      if (eyebrow.textContent !== engLabel) eyebrow.textContent = engLabel;
       layout.textContent = run ? "Server · " + run.name : "No server on this host";
       technical.textContent = run ? (run.foreign ? "Attached server" + (runRemote(run) ? " on " + run.host : "") : run.mode === "container"
         ? (run.engine || "Container") + " deployment" : run.mode === "host" ? "Host process" : "Deployment not recorded") : "";
@@ -210,23 +216,34 @@ function dashSimpleTiles() {
           sub = agg.prompt == null ? "Not reported by the server" : "tokens of input processed per second";
         } else if (key === "running") {
           value = agg.running == null ? "–" : num(agg.running, 0);
+          const extra = agg.decodeStepRecentMS != null
+            ? " · step " + num(agg.decodeStepRecentMS, 1) + " ms" + (agg.decodeStepBestMS != null ? " (best " + num(agg.decodeStepBestMS, 1) + ")" : "")
+            : "";
           sub = agg.running == null ? "Not reported by the server"
-            : agg.waiting == null ? "Queue size not reported" : num(agg.waiting, 0) + " waiting in the queue";
+            : (agg.waiting == null ? "Queue size not reported" : num(agg.waiting, 0) + " waiting in the queue") + extra;
         } else if (key === "ttft") {
           value = agg.ttft == null ? "–" : num(agg.ttft, 3);
           sub = agg.ttft == null ? (agg.statsKnown ? "Send a prompt to measure this" : "Waiting for live metrics")
             : "Typical wait" + (agg.ttftP95 == null ? "" : " · 95% within " + num(agg.ttftP95, 3) + " s");
         } else if (key === "kv") {
           value = agg.kv == null ? "–" : num(agg.kv * 100, 0);
-          sub = agg.kv == null ? "Not reported by the server" : "of GPU cache in use";
+          const blk = agg.kvBlocksTotal > 0 && agg.kvBlocksFree != null
+            ? num(agg.kvBlocksTotal - agg.kvBlocksFree, 0) + "/" + num(agg.kvBlocksTotal, 0) + " blocks in use"
+            : "of GPU cache in use";
+          sub = agg.kv == null ? "Not reported by the server" : blk;
           max = 100;
         } else if (key === "prefix") {
           value = agg.prefix == null ? "–" : num(agg.prefix, 1);
+          const extra = [];
+          if (agg.radixHits != null && agg.radixHits > 0) extra.push(num(agg.radixHits, 0) + " radix hits");
+          if (agg.linearPrefixHitRate != null && agg.linearPrefixHitRate > 0) extra.push("linear " + num(agg.linearPrefixHitRate * 100, 0) + "%");
+          if (agg.prefixEvictions != null && agg.prefixEvictions > 0) extra.push(num(agg.prefixEvictions, 0) + " evicted");
           sub = agg.prefix == null
             ? (agg.prefixKnown === false
               ? "this server has no prefix cache"
               : agg.statsKnown ? "No prompt processed yet" : "Waiting for live metrics")
-            : num(agg.prefixCached, 0) + " of " + num(agg.prefixQueried, 0) + " prompt tokens came from cache";
+            : num(agg.prefixCached, 0) + " of " + num(agg.prefixQueried, 0) + " prompt tokens came from cache"
+              + (extra.length ? " · " + extra.join(" · ") : "");
           max = 100;
         } else if (key === "spec") {
           value = agg.spec == null ? "–" : num(agg.spec, 0);
@@ -234,7 +251,7 @@ function dashSimpleTiles() {
             ? (agg.specOn === false
               ? "speculation is off"
               : agg.statsKnown ? "No draft tokens yet" : "Waiting for live metrics")
-            : "MTP drafts kept";
+            : "drafts kept" + (agg.specMeanLen ? " · " + num(agg.specMeanLen, 2) + " tok/step" : "");
           max = 100;
         }
       }
@@ -295,6 +312,7 @@ function dashSimpleMachine(section) {
 
 // The overview leads to an action; detailed charts stay secondary.
 function dashBuildSimple(root) {
+  const needed = dashSetupNeeded();
   const hero = dashSimpleHero();
   const tiles = dashSimpleTiles();
   const engine = dashSection("Engine metrics", "engine");
@@ -305,8 +323,9 @@ function dashBuildSimple(root) {
   gpus.id = "dashboard-gpus";
   const bottom = h("div.dash-simple-bottom");
   const details = dashDetails();
-  put(root, hero.el, engine, gpus, bottom, minutes, details.el);
+  put(root, needed.el, hero.el, engine, gpus, bottom, minutes, details.el);
   const api = {
+    needed: needed,
     hero: hero,
     tiles: tiles,
     charts: dashSimpleCharts(minutes),

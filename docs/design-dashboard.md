@@ -2,8 +2,9 @@
 
 Status: operational dashboard. Usability revision: 2026-11-01.
 
-This file is the contract for the front-end workers. The behaviour of the
-product is [spec.md](spec.md); this file is the contract for the page.
+The current [UI/UX contract](../dashboard/README.md#uiux-contract) governs the
+page. This document supplies detailed design references; [spec.md](spec.md)
+governs product behavior and APIs.
 
 Read this file, then the sheet of the tab you build:
 [design/components.md](design/components.md) (the component catalogue),
@@ -13,11 +14,9 @@ Read this file, then the sheet of the tab you build:
 `design/*.svg`: one per tab and state, plus one per component. Every file of
 this set stays under 400 lines.
 
-The wireframes draw the layout and the information design. The colours and the
-type of the shipped page are the ones of [design/tokens.md](design/tokens.md):
-the drawings were made before the reference became the source of the palette,
-so a drawing and the page differ in colour and in the letterforms, never in
-the arrangement.
+Earlier wireframes record the reference layout, not the current acceptance
+criteria. Follow the UI/UX contract and the usability revision below when
+they differ. Palette/type tokens are documented in [design/tokens.md](design/tokens.md).
 
 ## Current usability revision
 
@@ -64,6 +63,17 @@ server's metrics and distinguishes health readiness from metric availability.
 Chat explains its oldest-active-server selection. Connectivity, readiness
 and measured bandwidth are separate evidence on GPU links. Earlier wireframes
 and parity tables below describe the initial reference design, not these revisions.
+The all-menu pass uses the same 16/14 px type floor for controls, logs and
+benchmark data. Mobile navigation is a two-row eight-tab bar; Settings folds
+the theme, mode and live controls on narrow windows. In short windows,
+Settings scrolls above the fixed navigation. Keyboard-help
+placement and focus return are viewport-aware. Shared chart tables scroll
+locally rather than widening the page. Benchmark comparisons use wrapping
+HTML labels and verdicts; mobile result cards preserve all measurements and
+flags. Fleet labels its inputs, exposes refresh/report actions and leaves
+loading state after a response. Preference names use the `name` JSON member
+so secret-field redaction cannot erase the setting identifier.
+
 
 ## 1. Principles
 
@@ -272,9 +282,9 @@ spacing, the radii, the elevation, the motion and the chart colours are in
 | Identity | `--accent` (`#b3122c` light, `#ff5c6c` dark) and `--on-accent`; `--key` (`#8a4f00` light, `#f5c451` dark) is the one number that matters on a screen. |
 | Status | `--ok` `--warn` `--serious` `--fail` `--skip` `--info`, a four-step scale and two quiet ones. |
 | Charts | `--series-1..6` and `--seq-1..6`. |
-| Type | the system stack, no web font, no CDN. Display 900 uppercase with a hard accent shadow; lede 18 px; eyebrow 12 px uppercase; mono 12.5 px. |
-| Space and shape | 4 8 12 16 20 24 32 34 48 56 80 px; radii 6 8 9 10 16 18 999 px; two soft shadows, used by the toast and the tooltip only. |
-| Motion | 120 ms hover, 200 ms meter, 400 ms progress bar, a 220 ms card entrance. `prefers-reduced-motion` removes all of it. |
+| Type | self-hosted Inter, Montserrat and JetBrains Mono, no CDN. Operational headings use non-italic Inter without offset shadows; body 16 px, secondary and mono 14 px. |
+| Space and shape | 4 8 12 16 20 24 32 40 48 80 px; radii 6 8 9 16 999 px; 44 px touch targets; two soft shadows for toast and tooltip only. |
+| Motion | 120 ms hover, 400 ms progress bar, 800 ms running-pill spin. `prefers-reduced-motion` removes transitions and animations. |
 
 Every pair of §3 of [design/tokens.md](design/tokens.md) was measured with
 the WCAG 2.1 relative luminance formula. The numbers are the ratios.
@@ -294,8 +304,8 @@ are `design/state-headline.svg`, `design/button-primary.svg`,
 The shared JavaScript keeps its parts in `dashboard/web/components/`:
 `command.js` (the command block and the copy button), `cards.js` (the card
 head, the state headline, the empty and the failed state), `charts.js` (the
-sparkline, the area chart, the ring, the meter), `metrics.js` (the words
-of the metrics, the flags and the verdict chip) and
+sparkline, the area chart, the ring, the meter), `metrics.js` (the metric
+table, the verdict chip, the bar comparison, the length curve) and
 `timeline.js` (the step row). A worker who needs a new part puts it in the
 file of its role and tells the other workers.
 
@@ -441,16 +451,16 @@ KB below means 1024 bytes. These are payload sizes, not page-load timings.
 
 | Budget | Target | Measured | Note |
 |---|---|---|---|
-| The whole page (HTML + CSS + JS, uncompressed) | ≤ 456 KB | **448.8 KB** | the whole tree; raised from 444 KB for the compare page of the Quality tab and the look of the Dashboard |
-| HTML | ≤ 12 KB | **6.9 KB** | `index.html` |
-| CSS | ≤ 84 KB | **80.7 KB** | shared styles plus lazy tab styles; raised from 80 KB for the Quality tab and the look of the Dashboard |
-| JavaScript | ≤ 368 KB | **361.2 KB** | plain and unminified; raised from 360 KB for the compare page of the Quality tab and the look of the Dashboard |
-| JavaScript on the first paint | ≤ 112 KB | **103.6 KB** | the shell and Setup; chooser and path runner load on demand |
+| The whole page (HTML + CSS + JS, uncompressed) | ≤ 432 KB | **429.0 KB** | the whole tree; the initial HTML/CSS/JS is unchanged |
+| HTML | ≤ 12 KB | **6.6 KB** | `index.html` |
+| CSS | ≤ 80 KB | **77.6 KB** | shared styles plus lazy tab styles; obsolete dashboard rules removed |
+| JavaScript | ≤ 348 KB | **344.8 KB** | plain and unminified; unused multi-series chart machinery removed |
+| JavaScript on the first paint | ≤ 112 KB | **103.0 KB** | the shell and Setup; chooser and path runner load on demand |
 | CSS on the first paint | ≤ 40 KB | **38.6 KB** | the five initial stylesheets |
 | Fonts | ≤ 130 KB, four woff2, OFL, `font-display: swap`, `unicode-range` | **128.4 KB**, four woff2, swap ✓, range ✓ | the license texts (24.5 KB) sit next to the files; they are not loaded by the page |
 | First-paint requests | ≤ 24 | **22** (1 HTML + 5 CSS + 12 scripts + 4 fonts) | other tabs load on demand |
-| Transferred text on the first paint (gzip) | ≤ 60 KB | **48.0 KB** | initial HTML, CSS and JavaScript |
-| Text of the whole tree (gzip) | ≤ 161 KB | **157.1 KB** | 160844 bytes; raised from 157 KB for the compare page of the Quality tab and the look of the Dashboard |
+| Transferred text on the first paint (gzip) | ≤ 60 KB | **47.8 KB** | initial HTML, CSS and JavaScript |
+| Text of the whole tree (gzip) | ≤ 149 KB | **149.0 KB** | 152561 bytes; existing budget retained, with little remaining headroom |
 | First paint on a loopback host | ≤ 1.0 s | **unmeasured** | the binary runs on this Mac; a measurement on the reference box (par1-cs25) lands in `dashboard/README.md` when the integrator pushes |
 | The live numbers | one stream: `GET /api/telemetry` at 1 Hz drives metrics and charts | the stream | manual pause freezes metric presentation, not sampling or server health; hidden pages skip painting and pause polling |
 | The poller | one timer for the page, in `js/data.js`; no view opens its own timer | one timer | one `setTimeout` re-arms itself with a delay that grows on error (backoff, capped at 60 s) and shrinks on success |
@@ -509,7 +519,7 @@ every open page, so ten open tabs cost the same as one (spec §11).
 | Recipes (`#recipes`) | Setup | the recipe list, the fit, the plan, the settings with their reasons, the mode switch |
 | Runs (`#runs`) | Dashboard | the run card: state, phase, endpoint, uptime, stop, restart, the findings of the log doctor |
 | Runs, the log | Logs | the live tail, the filter, the findings, the download |
-| Bench (`#bench`) | Benchmark | the suites, the run, the results, the comparison, the charts by context, the history |
+| Bench (`#bench`) | Benchmark | the suites, the run, the results, the comparison, the length curve, the history |
 
 ### 9.2 The commit plan
 

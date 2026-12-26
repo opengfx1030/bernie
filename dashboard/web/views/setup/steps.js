@@ -1,5 +1,3 @@
-// The actions of the steps of the checklist: start a step, follow the job
-// it starts and show the progress under the step.
 // Adapted from vllm-rdna-dash by CrispyGinger (Apache-2.0).
 "use strict";
 
@@ -11,7 +9,7 @@ async function runSetupStep(step, options = {}) {
   paintSetupTimeline();
   let job;
   try {
-    job = await api("/api/onboarding/" + encodeURIComponent(id) + "/run", { method: "POST", body: {} });
+    job = await api("/api/onboarding/" + encodeURIComponent(id) + "/run", { method: "POST", body: { recipe: setupState.recipeID, mode: setupState.mode, set: setupState.sets } });
   } catch (e) {
     Object.assign(setupProgress[id], { phase: "The step could not start.", error: String(e.message || e), failed: true, running: false, ended: Date.now() });
     paintSetupTimeline();
@@ -27,7 +25,6 @@ async function runSetupStep(step, options = {}) {
   loadSetupDocument();
 }
 
-/** Keep the job outcome separate from step titles and raw output. */
 function followSetupJob(step, job, options = {}) {
   const id = step.id;
   if (setupStreams[id]) setupStreams[id].close();
@@ -117,7 +114,6 @@ function setupApplyJobProgress(state, p) {
   if (p.phase && !(nextStep === "python-env" && state.markerStep)) state.phase = setupProgressSentence(p);
 }
 
-/** Only measured byte/file totals produce a percentage. */
 function setupProgressPercent(p) {
   let done = 0;
   let total = 0;
@@ -178,7 +174,6 @@ function setupDuration(seconds) {
   return Math.floor(s / 3600) + " h " + Math.floor(s % 3600 / 60) + " min";
 }
 
-// Reuse the existing elapsed-time tick; no network polling.
 let setupTicker = null;
 function setupStartTicker() {
   if (setupTicker) return;
@@ -293,7 +288,6 @@ async function setupStopJob(id) {
   paintSetupProgress(id);
 }
 
-/** Standalone verification must never replace the installation record. */
 const setupRefreshRun = (() => {
   let lastRead = 0;
   let sequence = 0;
@@ -311,7 +305,7 @@ const setupRefreshRun = (() => {
     }
     if (ticket !== sequence) return;
     setupState.runError = "";
-    const runs = Array.isArray(doc.runs) ? doc.runs : doc.run ? [doc.run] : [];
+    const runs = (Array.isArray(doc.runs) ? doc.runs : doc.run ? [doc.run] : []).filter((r) => r.mode === setupState.mode);
     const check = (r) => r.steps && r.steps.length === 1 && r.steps[0].id === "venv.verify";
     setupState.run = runs.find((r) => r.steps && r.steps.length && !check(r)) || null;
     setupState.verifyRun = runs.find(check) || null;
@@ -357,7 +351,6 @@ const setupRefreshRun = (() => {
   };
 })();
 
-/** Close streams when leaving/re-entering Setup; jobs continue on the host. */
 function setupStopStreams() {
   for (const id of Object.keys(setupStreams)) {
     const stream = setupStreams[id];

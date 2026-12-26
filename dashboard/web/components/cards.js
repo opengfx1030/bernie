@@ -35,10 +35,11 @@ function setHead(head, title, lede) {
   if (!head) return;
   const t = head.querySelector(".display");
   const l = head.querySelector(".lede");
-  if (t) t.textContent = title;
+  if (t && t.textContent !== title) t.textContent = title;
   if (!l) return;
-  l.textContent = lede || "";
-  l.hidden = !lede;
+  const text = lede || "";
+  if (l.textContent !== text) l.textContent = text;
+  l.hidden = !text;
 }
 
 /** factRow is one fact: the name of it, the value and the reason under it. */

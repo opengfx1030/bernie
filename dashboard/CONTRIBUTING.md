@@ -2,7 +2,7 @@
 
 Thank you for helping. General rules are in
 [../CONTRIBUTING.md](../CONTRIBUTING.md). This page adds what is specific to
-the dashboard. Read [README.md](README.md) for what the UI must do.
+the dashboard. Read and preserve the [UI/UX contract](README.md#uiux-contract).
 
 ## Set up
 
@@ -48,15 +48,11 @@ missing. If the value can be a problem, show the fix next to it.
 
 ## Hand test list
 
-Check each item for every tab you changed. Write the result in the pull
-request.
-
-- [ ] Light and dark.
-- [ ] 390 px wide and 1400 px wide.
-- [ ] No GPU, no runs (empty state teaches).
-- [ ] API down (error text says what to do).
-- [ ] Keyboard only: you can reach and use every control.
-- [ ] A long value (model name, path) does not break the layout.
+Complete the [acceptance checks](README.md#acceptance-checks) for every affected
+tab, or all eight when changing the shell/navigation. That contract defines
+the required widths, short-window case, themes, modes, data states and
+interaction checks. Record what you exercised and what remains unverified
+in the pull request; screenshots do not replace working controls.
 
 ## Review checklist
 
@@ -71,6 +67,6 @@ A reviewer asks:
 
 ## UX changes
 
-The UI and UX rules in [README.md](README.md) are open to change. If you want
-to change a rule, open an issue with the problem you saw and a screenshot.
-We update the rule and the UI in the same pull request.
+The [UI/UX contract](README.md#uiux-contract) can change deliberately. Describe
+the observed problem and supply screenshots/evidence. Update the contract,
+agent guidance and implementation together, not the UI alone.

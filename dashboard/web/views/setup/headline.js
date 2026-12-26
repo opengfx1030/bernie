@@ -102,6 +102,7 @@ function setupCurrentStep(doc) {
 }
 
 function setupStartStep(step, options) {
+  if (setupState.modeLoading) return;
   setupEnsureModule("views/setup/steps.js")
     .then(() => runSetupStep(step, options))
     .catch((e) => toast("The step could not start: " + (e.message || e)));
@@ -116,7 +117,6 @@ function setupExplainWait(step) {
   toast(sentence);
 }
 
-/** Name the prerequisite without making the reader decode an id. */
 function setupWaitSentence(step) {
   const doc = setupState.doc;
   if (!doc || !step || !step.waits_for) return "";
@@ -129,7 +129,6 @@ function pathSteps(doc) {
   return (doc && doc.steps || []).filter((s) => !SETUP_EXTRA_STEPS.includes(s.id));
 }
 
-/** Copy a root command, never a doctor command with a misleading label. */
 function setupRootCommand(step) {
   const roots = (step && step.root_commands) || [];
   return roots.length ? roots[0] : ((step && step.command) || "");
@@ -207,7 +206,6 @@ function focusSetupVerify() {
   focusSetupStep("verify");
 }
 
-/** Open this tab's raw documents without changing the page-wide mode. */
 async function setupShowDetails() {
   await setupEnsureModule("views/setup/advanced.js");
   let panel = setupState.advanced;

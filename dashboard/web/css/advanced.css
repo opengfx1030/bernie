@@ -1,12 +1,11 @@
 /* The operator's console: the Advanced tab only. Every colour comes from
    the tokens of the shell; this file writes none of its own. */
+.adv-nav .row { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-3); padding-block: var(--space-1); }
 
 .adv-doctor-group { margin-top: var(--space-4); }
 .adv-doctor-cat {
-  font: 800 13px/1.2 var(--font-display);
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-  margin: 0 0 var(--space-2);
+  font: 700 16px/1.4 var(--font-body);
+  margin: 0 0 var(--space-3);
   color: var(--text-2);
 }
 .adv-doctor-list { display: grid; gap: var(--space-2); }
@@ -29,23 +28,22 @@
 
 /* ---- the preferences panel ------------------------------------------------ */
 .adv-prefs-body { margin-top: var(--space-3); }
-.adv-prefs-path { margin: 0 0 var(--space-3); color: var(--text-2); font-size: var(--small); }
-.adv-prefs-list { display: grid; gap: var(--space-4); }
-.adv-prefs-rows { display: grid; gap: var(--space-4); }
-.adv-prefs-row { border-top: 1px solid var(--border); padding-top: var(--space-3); }
+.adv-prefs-path { margin: 0 0 var(--space-3); color: var(--text-2); font-size: var(--small); overflow-wrap: anywhere; }
+.adv-prefs-list, .adv-prefs-rows { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-4); }
+.adv-prefs-row { min-width: 0; overflow-wrap: anywhere; border-top: 1px solid var(--border); padding-top: var(--space-3); }
 .adv-prefs-head { display: flex; gap: var(--space-2); align-items: baseline; flex-wrap: wrap; }
 .adv-prefs-key { font-family: var(--font-mono); font-weight: 600; }
-.adv-prefs-source { font: 800 11px/1.2 var(--font-display); letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); }
+.adv-prefs-source { font: 600 14px/1.4 var(--font-body); color: var(--muted); }
 .adv-prefs-value-wrap { margin-left: auto; }
 .adv-prefs-value { font-family: var(--font-mono); font-size: var(--small); overflow-wrap: anywhere; }
 .adv-prefs-resolved { margin: var(--space-1) 0 0; color: var(--text-2); font-size: var(--small); }
 .adv-prefs-choices { margin: var(--space-1) 0 0; color: var(--muted); font-size: var(--small); }
 .adv-prefs-hint { margin: var(--space-1) 0 0; color: var(--text-2); font-size: var(--small); }
 .adv-prefs-form { display: flex; gap: var(--space-2); align-items: center; margin-top: var(--space-2); flex-wrap: wrap; }
-.adv-prefs-input { flex: 1 1 16rem; min-width: 0; font-family: var(--font-mono); font-size: var(--small); padding: var(--space-2); color: var(--text); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius); }
+.adv-prefs-input { flex: 1 1 16rem; min-width: 0; font-family: var(--font-mono); font-size: 16px; padding: var(--space-2); color: var(--text); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .adv-prefs-form-hint { margin: 0; color: var(--muted); font-size: var(--small); }
 
 /* ---- the share report ----------------------------------------------------- */
 .adv-report-body { margin-top: var(--space-3); }
 .adv-report-note { margin: 0 0 var(--space-3); color: var(--muted); font-size: var(--small); }
-.adv-report-text { margin: 0; padding: var(--space-3); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius); font-family: var(--font-mono); font-size: var(--small); color: var(--text); max-height: 480px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.adv-report-text { margin: 0; padding: var(--space-3); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm); font-family: var(--font-mono); font-size: var(--small); color: var(--text); max-height: 480px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }

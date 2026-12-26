@@ -9,6 +9,7 @@ const dash = {
   hw: null,      // /api/hw
   runs: [],      // /api/runs
   doctor: null,  // /api/doctor
+  onboarding: null, // /api/onboarding: host GPU/access/ROCm readiness
   glossary: {},  // the plain meanings from /api/glossary
   tele: null,    // the last telemetry document
   live: {},      // the parts the stream repaints
@@ -39,9 +40,10 @@ function dashSection(label, id, ...kids) {
     ...kids);
 }
 
-function dashInfo(text) {
-  if (typeof tooltip === "function") return tooltip(text, "What this number means");
-  return h("span.tip", h("button", { type: "button", title: text, "aria-label": "What this number means" }, "i"));
+function dashInfo(text, name) {
+  const label = name ? "What " + name + " means" : "What this number means";
+  if (typeof tooltip === "function") return tooltip(text, label);
+  return h("span.tip", h("button", { type: "button", title: text, "aria-label": label }, "i"));
 }
 
 function dashPush(doc) {
@@ -74,9 +76,15 @@ function dashPush(doc) {
 function dashAgg(live) {
   const stats = live.stats;
   return {
+    engine: live.engine || stats.engine || "",
     gen: live.gen_tok_s, prompt: live.prompt_tok_s,
     running: stats.requests_running, waiting: stats.requests_waiting, kv: stats.kv_cache_usage,
-    spec: stats.spec_draft_tokens_total > 0 ? stats.spec_accept_rate * 100 : null,
+    kvBlocksFree: stats.kv_blocks_free, kvBlocksTotal: stats.kv_blocks_total,
+    radixHits: stats.radix_hits_total, prefixEvictions: stats.prefix_evictions_total,
+    decodeStepBestMS: stats.decode_step_best_ms, decodeStepRecentMS: stats.decode_step_recent_ms,
+    linearPrefixHitRate: stats.linear_prefix_hit_rate,
+    spec: stats.spec_draft_tokens_total > 0 || stats.spec_accept_rate > 0 ? stats.spec_accept_rate * 100 : null,
+    specMeanLen: stats.spec_mean_accept_len || null,
     statsKnown: true, specOn: !!stats.speculation, prefixKnown: !!stats.prefix_cache,
     ttft: stats.ttft ? stats.ttft.p50 : null, ttftP95: stats.ttft ? stats.ttft.p95 : null,
     prefix: stats.prefix_cache && stats.prefix_cache_queries_total > 0 ? stats.prefix_cache_hit_rate * 100 : null,
@@ -150,6 +158,7 @@ async function dashLoad() {
     one("/api/hw", "hw"),
     one("/api/runs", "runs"),
     one("/api/doctor", "doctor"),
+    one("/api/onboarding", "onboarding"),
   ]);
   try {
     const doc = await api("/api/glossary");
@@ -168,6 +177,7 @@ async function dashLoad() {
 function dashUpdateSimple() {
   const api = dash.live.simple;
   if (!api) return;
+  if (api.needed) api.needed.update();
   api.hero.update();
   api.tiles.update();
   api.charts.update();

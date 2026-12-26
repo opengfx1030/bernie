@@ -18,7 +18,9 @@ const setupState = {
   planError: "",
   recipeError: "",
   recipeID: "",
-  mode: "host",
+  mode: "",
+  modeLoading: false,
+  docRequest: 0,
   name: "",
   sets: [],
   prefsKeys: null,
@@ -59,6 +61,7 @@ async function viewSetup(root) {
   head.append(actions);
   const banner = h("div.banner.warn", { hidden: true });
   const hero = h("div.setup-hero");
+  const modeBox = h("section.section", { id: "setup-installation" });
   const pathBox = h("div.setup-path-box");
   const needsYou = h("section.section.needs-you", { id: "setup-needs-you", hidden: true });
   const timeline = h("div.setup-timeline-body");
@@ -80,12 +83,12 @@ async function viewSetup(root) {
   const advancedBox = h("div");
 
   Object.assign(setupState, {
-    head, actions, banner, hero, pathBox, needsYou, timeline, recipeBox, recipeHint, recipeErrors, planBox, doctorBox, glossary, glossaryBox,
+    head, actions, banner, hero, modeBox, pathBox, needsYou, timeline, recipeBox, recipeHint, recipeErrors, planBox, doctorBox, glossary, glossaryBox,
     advanced: null, advancedBox,
     onRefresh: () => loadSetupDocument(),
   });
 
-  put(root, head, banner, hero, pathBox, needsYou,
+  put(root, head, modeBox, banner, hero, pathBox, needsYou,
     h("section.section", { id: "setup-path" },
       sectionLabel("Setup steps"),
       timeline),
@@ -93,11 +96,12 @@ async function viewSetup(root) {
       sectionLabel("Choose what to serve"),
       recipeHint, recipeBox, recipeErrors, planBox),
     h("section.section", { id: "setup-doctor" },
-      sectionLabel("Host checks", h("span.grow"),
+      h("div.setup-head", sectionLabel("Host checks"),
         h("button.small", { type: "button", onclick: () => loadSetupDoctor() }, "Re-run checks")),
       doctorBox),
     glossary,
     advancedBox);
+  paintSetupMode();
 
   setupEnsureModule("views/setup/advanced.js").then(() => {
     if (!advancedBox.isConnected) return;
@@ -111,11 +115,12 @@ async function viewSetup(root) {
   put(recipeBox, loading());
   put(doctorBox, loading());
 
-  await Promise.all([loadSetupDocument(gen), loadSetupRecipes(gen), loadSetupDoctor(gen)]);
+  await loadSetupDocument(gen);
+  if (gen !== setupState.generation) return;
+  await Promise.all([loadSetupRecipes(gen), loadSetupDoctor()]);
   paintSetupRecipeHint();
 }
 
-/** Lazy modules keep the initial status read small. Failed loads can be retried. */
 function setupEnsureModule(src) {
   if (!setupState.modules[src]) {
     setupState.modules[src] = loadScript(src).catch((e) => {
@@ -126,8 +131,8 @@ function setupEnsureModule(src) {
   return setupState.modules[src];
 }
 
-/** Starting setup is always an explicit action. */
 async function setupStartPath() {
+  if (setupState.modeLoading) return;
   try {
     await setupEnsureModule("views/setup/path.js");
   } catch (e) {
@@ -137,20 +142,28 @@ async function setupStartPath() {
   setupRunPath();
 }
 
-/** Re-check drops the host cache, then reads the authoritative checklist. */
 async function loadSetupDocument(gen) {
   if (!gen) gen = setupState.generation;
   if (gen !== setupState.generation) return;
+  const request = ++setupState.docRequest;
+  const query = new URLSearchParams({ mode: setupState.mode, recipe: setupState.recipeID });
+  setupState.sets.forEach((s) => query.append("set", s));
+  setupState.modeLoading = true;
+  paintSetupMode();
+  put(setupState.actions);
   try { await refreshHost(); } catch { /* best-effort cache drop */ }
-  if (gen && gen !== setupState.generation) return;
+  if (gen !== setupState.generation || request !== setupState.docRequest) return;
   let doc = null;
   try {
-    doc = await api("/api/onboarding");
+    doc = await api("/api/onboarding?" + query);
   } catch (e) {
-    if (!gen || gen === setupState.generation) paintSetupError(e);
+    if (gen === setupState.generation && request === setupState.docRequest) { setupState.modeLoading = false; paintSetupMode(); paintSetupError(e); }
     return;
   }
-  if (gen && gen !== setupState.generation) return;
+  if (gen !== setupState.generation || request !== setupState.docRequest) return;
+  setupState.modeLoading = false;
+  if (!setupState.mode) setupState.mode = doc && doc.mode || "host";
+  paintSetupMode();
   if (!doc || !Array.isArray(doc.steps)) { paintSetupError(new Error("The server returned no setup checklist.")); return; }
   setupState.doc = doc;
   paintSetupHead(doc);
@@ -172,6 +185,7 @@ function paintSetupHead(doc) {
   const say = setupHeadline(doc);
   setHead(setupState.head, say.title, say.lede);
   put(setupState.actions, setupHeadActions(doc, say));
+  paintSetupMode();
 }
 
 function paintSetupStale(doc) {
@@ -210,6 +224,7 @@ function paintSetupTimeline(doc) {
   if (!setupState.timeline) return;
   if (!doc) doc = setupState.doc;
   if (!doc) return;
+  paintSetupMode();
   const steps = doc.steps || [];
   for (const step of steps) {
     const live = setupProgress[step.id];
@@ -246,7 +261,6 @@ function paintSetupTimeline(doc) {
   }));
 }
 
-/** Operator-only prerequisites stay above the collapsed checklist. */
 function paintSetupNeedsYou(doc) {
   const box = setupState.needsYou;
   if (!box) return;
@@ -271,7 +285,6 @@ function setupStepNote(step) {
   return null;
 }
 
-/** Historical measurements, never a new ETA. */
 function setupEstimateNote(step) {
   const e = step.estimate;
   return e && e.text ? "Last time here: " + e.text + "." : "";
@@ -280,6 +293,7 @@ function setupEstimateNote(step) {
 async function loadSetupDoctor() {
   const box = setupState.doctorBox;
   if (!box) return;
+  const mode = setupState.mode;
   put(box, loading());
   let report = null;
   try {
@@ -290,10 +304,12 @@ async function loadSetupDoctor() {
       h("button", { type: "button", onclick: () => loadSetupDoctor() }, "Try again"));
     return;
   }
+  if (mode !== setupState.mode) return;
   setupState.doctor = report;
-  const checks = report.checks || [];
+  const checks = (report.checks || []).filter((c) => mode !== "container" || !/^(python|rocm)\./.test(c.id));
   const bad = checks.filter((c) => c.status === "fail" || c.status === "warn");
-  const summary = report.summary || {};
+  const summary = {};
+  checks.forEach((c) => { summary[c.status] = (summary[c.status] || 0) + 1; });
   put(box,
     h("div.doctor-summary", ["fail", "warn", "ok", "skip"].map((s) =>
       h("span.badge", { class: "b-" + s + (["ok", "skip"].includes(s) ? " advanced-only" : "") }, (summary[s] || 0) + " " + s))),
@@ -302,7 +318,6 @@ async function loadSetupDoctor() {
     h("details.advanced.doctor-all", h("summary", "All host checks (" + checks.length + ")"), checks.map(setupDoctorFinding)));
 }
 
-/** Findings remain visible; command-sized evidence is available on demand. */
 function setupDoctorFinding(check) {
   const status = check.status || "warn";
   return h("div.finding.doctor-finding",
@@ -315,7 +330,6 @@ function setupDoctorFinding(check) {
     check.doc ? h("a.small", { href: check.doc, target: "_blank", rel: "noopener noreferrer" }, "Troubleshooting guide") : null);
 }
 
-/** A real prompt checks the server, independently of environment verification. */
 function setupVerifyBox() {
   if (!SETUP_SMOKE_ENABLED) return null;
   const running = setupServerRunning();
@@ -333,8 +347,8 @@ function setupVerifyBox() {
     },
   }, input, h("button", { type: "submit", disabled: !running }, "Ask"));
   return h("div.try-box",
-    h("p.try-label", "Ask the server something."),
-    running ? form : h("p.try-note", "Start the server first."),
+    h("p", "Ask the server something."),
+    running ? form : h("p.small.muted", "Start the server first."),
     answer);
 }
 
@@ -365,7 +379,7 @@ async function setupAskServer(prompt, answer) {
   } catch (e) {
     put(answer,
       h("p.try-error", "The server did not answer."),
-      h("p.try-reason", String(e.message || e)));
+      h("p.small.muted", String(e.message || e)));
   }
 }
 

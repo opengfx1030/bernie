@@ -13,7 +13,7 @@ const state = {
   pausedTele: null, // displayed snapshot while metric refresh is paused
   pauseStarted: 0,
   hist: {},          // key -> number[] (the last HISTORY samples)
-  tab: "setup",      // the tab that is open
+  tab: "dashboard",  // the tab that is open
   power: null,       // /api/power
   runs: [],          // /api/runs
   lastUpdate: 0,     // when the numbers were read (ms)

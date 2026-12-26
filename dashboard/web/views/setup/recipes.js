@@ -9,8 +9,7 @@ async function loadSetupRecipes(gen = setupState.generation) {
   try { list = await api("/api/recipes"); } catch (e) {
     if (gen !== setupState.generation) return;
     setupState.recipeError = String(e.message || e);
-    put(box, h("p.recipe-warning", "Recipes could not be read."),
-      h("details.advanced", h("summary", "Recipe loading error"), h("pre.step-error", setupState.recipeError)),
+    put(box, h("p.recipe-warning", "Recipes could not be read."), h("pre.step-error", setupState.recipeError),
       h("button", { type: "button", onclick: () => loadSetupRecipes() }, "Try again"));
     if (setupState.doc) paintSetupHead(setupState.doc);
     return;
@@ -22,9 +21,6 @@ async function loadSetupRecipes(gen = setupState.generation) {
     const best = setupRecommendedRecipe(recipes);
     setupState.recipeID = best ? best.id : (recipes[0] ? recipes[0].id : "");
   }
-  const selected = setupRecipe();
-  const modes = selected && selected.modes || ["host"];
-  if (!modes.includes(setupState.mode)) setupState.mode = modes[0];
   put(setupState.recipeErrors, (list.errors || []).map(setupRecipeError));
   put(box, recipes.length ? setupRecommendedCard(recipes) : emptyState("No recipe is available.",
     "A recipe selects the model and its serving settings. Check the recipe files, then try again.", "bernie recipe list --all"));
@@ -63,7 +59,7 @@ function setupRecommendedCard(recipes) {
     h("h3", best.name || best.id, recommended ? h("span.pill", "recommended") : null),
     best.description ? h("p.recipe-what", best.description) : null,
     h("p.recipe-fit", { class: "fit-" + setupFitStatus(best) + (setupFitStatus(best) === "fits" ? " advanced-only" : "") }, setupFitLine(best)),
-    recommended ? h("p.small.muted", setupRecommendationWhy(best)) : null);
+    recommended ? h("p.small.muted", "Recommended: " + setupRecommendationWhy(best)) : null);
   return h("div", h("p.small.muted", "A recipe defines the model and how to serve it. Review the choice before starting setup."), card,
     others.length ? h("details.advanced", {
       id: "setup-recipes-other",
@@ -127,7 +123,7 @@ async function loadSetupPlan() {
     setupState.planLoading = false;
     setupState.planError = String(e.message || e);
     put(box, h("p.recipe-warning", "The serving plan could not be prepared. Review the error or try another recipe."),
-      h("details.advanced", { open: false }, h("summary", "Plan error"), h("pre.step-error", setupState.planError)),
+      h("pre.step-error", setupState.planError),
       h("button", { type: "button", onclick: loadSetupPlan }, "Try plan again"));
     if (setupState.doc) paintSetupHead(setupState.doc);
     return;
@@ -144,7 +140,6 @@ async function loadSetupPlan() {
   if (setupState.doc) { paintSetupHead(setupState.doc); paintSetupFacts(setupState.doc); }
 }
 
-/** Only config-backed fields can be saved as defaults. */
 async function setupEnsurePrefs() {
   if (Array.isArray(setupState.prefsKeys)) return;
   try {
@@ -159,16 +154,8 @@ function setupRecipe() {
   return recipes.find((r) => r.id === setupState.recipeID) || null;
 }
 function setupPlanView(plan, recipe, local) {
-  const modes = recipe && recipe.modes || [plan.mode || "host"];
   return h("div.recipe-plan",
-    h("div.recipe-plan-head", h("h3", "Where this model will run"),
-      h("div.segmented-control", { role: "group", "aria-label": "Where to run the model" },
-        modes.map((m) => h("button", { type: "button", class: m === setupState.mode ? "active" : "",
-          "aria-pressed": String(m === setupState.mode), onclick: () => setupSwitchMode(m),
-        }, m === "host" ? "Host · direct" : m === "container" ? "Container · isolated" : m)))),
-    h("p.small.muted", setupState.mode === "container"
-      ? "Use the recipe's image with Docker or Podman. The host still needs a working GPU driver and device access."
-      : "Use a local Python environment and run directly on this machine. Setup prepares any missing software."),
+    h("h3", "Serving plan"),
     Object.values(setupProgress).some((s) => s.running) ? h("p.small.muted", "Changes here apply to the next run, not the job already running.") : null,
     setupFitStatus(recipe) !== "fits" ? h("p.recipe-warning", setupFitLine(recipe)) : null,
     (plan.warnings || []).map((w) => h("p.recipe-warning", w)),
@@ -216,7 +203,6 @@ function setupPlanAdjustments(plan) {
       h("span.recipe-adjustment-what", a.setting + ": " + a.from + " → " + a.to),
       h("span.recipe-adjustment-why", a.reason))));
 }
-// Required inputs stay visible; optional overrides fold away.
 function setupPlanOverrides(recipe) {
   if (!recipe) return null;
   const inputs = recipe.inputs || {};
@@ -232,7 +218,6 @@ function setupPlanOverrides(recipe) {
       h("p.small.muted", "Leave these empty to use the recipe defaults. Changes rebuild the preview, not the running server."),
       fields.filter((f) => !f.required).map((f) => f.node), setupPlanCommonOverrides(), setupPlanSaveDefaultButton()));
 }
-/** Structured overrides use the same keys as the CLI. */
 function setupPlanCommonOverrides() {
   const port = h("input", {
     type: "number", min: "1", step: "1",
@@ -301,13 +286,13 @@ function setupPlanAdjust(plan) {
     loaded = true;
     try {
       await setupEnsureModule("views/setup/plan-adjust.js");
+      await setupLoadHW();
       put(controls, setupPlanAdjustBody());
     } catch (e) { put(controls, failed(e)); }
   });
   return panel;
 }
 
-/** The save action exists only when mode is a config key. */
 function setupPlanSaveDefaultButton() {
   const keys = setupState.prefsKeys;
   if (!Array.isArray(keys) || !keys.includes("mode")) return null;
@@ -322,11 +307,19 @@ async function setupPlanSaveDefaultClick() {
   return setupSaveDefaultMode();
 }
 async function setupSwitchMode(mode) {
+  if (setupModeBusy() || setupState.modeLoading) { toast("Wait for the current setup operation before changing installation method."); return; }
   if (mode === setupState.mode) return;
   setupState.mode = mode;
-  await loadSetupPlan();
+  setupState.planRequest++;
+  setupState.doc = null;
+  setupState.plan = null;
+  put(setupState.timeline, loading());
+  setupState.needsYou.hidden = true;
+  setHead(setupState.head, "Checking installation requirements", "Reading the selected setup path…");
+  await Promise.all([loadSetupDocument(), loadSetupPlan(), loadSetupDoctor()]);
 }
 async function startSetupRecipe() {
+  if (setupState.modeLoading || setupState.planLoading || setupState.planError) return;
   const recipe = setupRecipe();
   if (!recipe) return;
   try {

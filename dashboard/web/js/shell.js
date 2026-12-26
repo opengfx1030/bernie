@@ -34,8 +34,7 @@ async function copyText(text) {
   } catch (e) { /* fall through to the text area */ }
   try {
     const area = h("textarea");
-    // The CSP forbids a style attribute; the runtime values go through the
-    // CSSOM, which the CSP allows.
+    // The CSP forbids a style attribute; the CSSOM it allows.
     area.style.position = "fixed";
     area.style.left = "-9999px";
     area.style.top = "0";
@@ -56,8 +55,8 @@ async function copy(text, what) {
   return ok;
 }
 
-// One handler for every copy button of the page: the button carries the text
-// in data-copy, or takes it from the command block it sits in.
+// One handler for every copy button: the text is in data-copy, or in the
+// command block the button sits in.
 document.addEventListener("click", async (ev) => {
   const target = ev.target instanceof Element ? ev.target : null;
   const btn = target && target.closest("[data-copy]");
@@ -73,6 +72,22 @@ document.addEventListener("click", async (ev) => {
   }
 });
 
+// The Settings button folds the display controls of the rail. The skip link
+// focuses #main itself: the fragment would open the router's default tab.
+document.addEventListener("click", (ev) => {
+  const target = ev.target instanceof Element ? ev.target : null;
+  const more = target && target.closest("#railMoreBtn");
+  if (more) {
+    const open = more.getAttribute("aria-expanded") !== "true";
+    more.setAttribute("aria-expanded", String(open));
+    more.parentElement.classList.toggle("open", open);
+    if (open) $("#railMore").scrollIntoView({ block: "nearest" });
+  } else if (target && target.closest(".skip-link")) {
+    ev.preventDefault();
+    $("#main").focus();
+  }
+});
+
 /** copySource reads the text a copy button belongs to: the code of the command
  *  block around it. */
 function copySource(btn) {
@@ -84,19 +99,33 @@ function copySource(btn) {
 /* ---------- the tooltip ---------- */
 
 let tipPanel = null;
+let tipAnchor = null;
 
-/** openTip opens a panel with an explanation next to a mark. */
+/** openTip opens a panel next to a mark, below it or above it when the window
+ *  ends there. A text is a tooltip; a node (the `?` panel) holds controls, so
+ *  it is a dialog that takes the focus and gives it back. */
 function openTip(anchor, text) {
   closeTip();
-  const panel = h("div.tip-panel", { role: "tooltip", id: "tip-panel" }, text);
+  const dialog = typeof text !== "string";
+  const panel = h("div.tip-panel", { id: "tip-panel", role: dialog ? "dialog" : "tooltip",
+    "aria-label": dialog ? anchor.getAttribute("aria-label") : null }, text);
   document.body.append(panel);
   tipPanel = panel;
+  tipAnchor = anchor;
   const box = anchor.getBoundingClientRect();
-  const left = Math.max(8, Math.min(window.innerWidth - panel.offsetWidth - 8, box.left));
-  panel.style.left = left + "px";
-  panel.style.top = (box.bottom + 6) + "px";
-  anchor.setAttribute("aria-describedby", "tip-panel");
+  const below = panel.offsetHeight <= window.innerHeight - box.bottom - 14;
+  panel.style.left = Math.max(8, Math.min(window.innerWidth - panel.offsetWidth - 8, box.left)) + "px";
+  panel.style.top = (below ? box.bottom + 6 : Math.max(8, box.top - panel.offsetHeight - 6)) + "px";
+  anchor.setAttribute(dialog ? "aria-expanded" : "aria-describedby", dialog ? "true" : "tip-panel");
+  const first = dialog && panel.querySelector("button");
+  if (first) first.focus();
 }
+
+// A click outside the `?` panel closes it; a click on its own mark toggles it.
+document.addEventListener("pointerdown", (ev) => {
+  if (tipPanel && tipPanel.getAttribute("role") === "dialog"
+    && !tipPanel.contains(ev.target) && !tipAnchor.contains(ev.target)) closeTip();
+});
 
 /** tooltip is the small mark that opens a panel with an explanation. It opens
  *  on hover and on focus, and closes on Escape and on blur. */
@@ -115,10 +144,11 @@ function tooltip(text, label) {
 
 function closeTip() {
   if (!tipPanel) return;
-  const anchor = document.querySelector('[aria-describedby="tip-panel"]');
-  if (anchor) anchor.removeAttribute("aria-describedby");
+  const back = tipPanel.contains(document.activeElement);
+  tipAnchor.removeAttribute(tipPanel.getAttribute("role") === "dialog" ? "aria-expanded" : "aria-describedby");
   tipPanel.remove();
   tipPanel = null;
+  if (back) tipAnchor.focus();
 }
 
 /* ---------- the counts on the tabs ---------- */
@@ -140,7 +170,7 @@ function setTabCount(tab, n) {
 const SHORTCUT_KEY = "bernie.shortcuts";
 
 const SHORTCUTS = [
-  ["Left and Right", "move between the tabs"],
+  ["Arrow keys", "move between the tabs"],
   ["Home and End", "the first and the last tab"],
   ["g then s", "the Setup tab"],
   ["g then d", "the Dashboard tab"],
@@ -218,10 +248,10 @@ function toggleAdvanced() {
 
 /* ---------- the run status pill ---------- */
 
-/** setRunPill paints the answer to "is something serving?" in the footer of
- *  the rail. The word carries the meaning; the colour only helps. The pill
- *  only changes when the state changes: a live region that speaks every five
- *  seconds is a failure of its own. */
+/** setRunPill paints the answer to "is something serving?" in the rail. The
+ *  word carries the meaning; the colour only helps. The pill changes only when
+ *  the state changes: a live region that speaks every five seconds is a
+ *  failure of its own. */
 function setRunPill(runs) {
   const pill = $("#runpill");
   if (!pill) return;

@@ -164,20 +164,20 @@ every cell of a matrix also carries its value as text.
 
 | What | Rule |
 |---|---|
-| Display | `font: italic 900 clamp(38px, 6vw, 74px)/.95 var(--font-display); letter-spacing: -.025em; text-transform: uppercase;` with the hard shadow `3px 3px 0 var(--accent), 6px 6px 0 var(--shadow-ink)` (the light palette uses one layer of ink) |
-| Hero number | `900 64px/1 var(--font-display)`, `--key` colour |
-| Lede | 18 px, `--text-2`, `max-width: 70ch` |
-| Eyebrow | 12 px 800, uppercase, `letter-spacing: .14em`, `--muted` |
-| Section label | 13 px 800, uppercase, `letter-spacing: .14em`, `--muted` |
-| Body | 15 px / 1.5 `--font-body` |
-| Small | 13 px, `--muted` |
-| Mono | 13 px `--font-mono` for the commands, the logs and the JSON |
-| Tile number | `900 30px/1.1` with the unit in 13 px `--muted` |
-| Spacing | 4 8 12 16 20 24 32 34 48 56 80 px |
-| Radii | 6 8 9 10 16 18 999 px |
+| Display | non-italic Inter, weight 750, 28–42 px / 1.18; no offset shadow. Dashboard identity headings use 25–32 px. |
+| Hero number | 40–52 px on the Dashboard, `--key` colour; the exact value and unit stay together. |
+| Lede | 18 px, `--text-2`, `max-width: 70ch`; Dashboard uses 16 px. |
+| Eyebrow | 14 px, uppercase, `--muted` |
+| Section label | 16 px / 1.4, weight 700, `--muted` |
+| Body | 16 px / 1.5 `--font-body` |
+| Small | 14 px minimum, `--muted` or `--text-2` |
+| Mono | 14 px minimum `--font-mono` for commands, logs and JSON |
+| Tile number | `900 30px/1.1` with a 14 px unit |
+| Spacing | 4 8 12 16 20 24 32 40 48 80 px; touch targets at least 44 px |
+| Radii | 6 8 9 16 999 px |
 | Elevation | `--shadow-1` `0 1px 2px rgba(0,0,0,.5)` and `--shadow-2` `0 6px 20px rgba(0,0,0,.55)`; the light palette uses the ink at .08 and .12. Only the toast and the tooltip have a shadow. |
-| Layout | the content `padding: 34px clamp(16px, 4vw, 56px) 80px`; a view is at most 1240 px wide; a section is a 1 px top border with 24 px of padding above it; a column grid is `repeat(auto-fit, minmax(320px, 1fr))` with a 32 px gap; a card has a 16 px radius and 20/22 px of padding |
-| Motion | 120 ms on hover and focus, 200 ms on a meter, 400 ms on a progress bar, an 800 ms spin on the running pill |
+| Layout | content has 40 px top padding, 16–56 px side padding and 80 px bottom padding; views are at most 1240 px wide. Mobile uses 16 px side padding, a 109 px two-row tab bar and 16 px cards. The desktop rail scrolls in short windows. |
+| Motion | 120 ms on hover and focus, 400 ms on a progress bar, an 800 ms running-pill spin |
 | Reduced motion | `prefers-reduced-motion: reduce` sets every transition and animation to 0 ms and removes the spin |
 
 ## Chart colours

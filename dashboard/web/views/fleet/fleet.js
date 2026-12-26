@@ -103,23 +103,24 @@ async function fleetShare() {
 async function viewFleet(root) {
   const head = stateHead("Fleet");
   const list = h("div.fleet-list");
-  const share = h("button", { type: "button" }, "Share this host");
+  const share = h("button", { type: "button" }, "Copy host report");
   share.addEventListener("click", () => fleetShare());
+  head.append(h("div.head-actions", h("button", { type: "button", onclick: () => load() }, "Refresh hosts"), share));
   const add = h("form.fleet-add");
-  const nameIn = h("input", { name: "name", placeholder: "gpu-box-2", autocomplete: "off" });
-  const urlIn = h("input", { name: "url", placeholder: "http://gpu-box-2:7860", autocomplete: "off" });
-  const tokenIn = h("input", { name: "token", type: "password", placeholder: "the token that box printed", autocomplete: "off" });
+  const nameIn = h("input", { id: "fleet-name", name: "name", placeholder: "gpu-box-2", autocomplete: "off" });
+  const urlIn = h("input", { id: "fleet-url", name: "url", type: "url", placeholder: "http://gpu-box-2:7860", autocomplete: "off" });
+  const tokenIn = h("input", { id: "fleet-token", name: "token", type: "password", placeholder: "the token that box printed", autocomplete: "off" });
   const addBtn = h("button.primary", { type: "submit" }, "Add a host");
   add.append(
-    h("div.fleet-add-row", h("label", "Name"), nameIn),
-    h("div.fleet-add-row", h("label", "Dashboard URL"), urlIn),
-    h("div.fleet-add-row", h("label", "Token"), tokenIn),
-    h("div.fleet-add-row", h("label", ""), addBtn));
+    h("div.fleet-add-row", h("label", { for: "fleet-name" }, "Name"), nameIn),
+    h("div.fleet-add-row", h("label", { for: "fleet-url" }, "Dashboard URL"), urlIn),
+    h("div.fleet-add-row", h("label", { for: "fleet-token" }, "Token"), tokenIn),
+    h("div.fleet-add-row", addBtn));
   const note = h("p.small.muted", "The token stays in the config file of this box. It is never sent to this page and never shown again.");
   const box = h("section.card", sectionLabel("The other hosts"), list, add, note);
   put(root, head, box);
 
-  setHead(head, "READING THE OTHER HOSTS.", "Each host is asked over its own dashboard API. A host that does not answer keeps its row and says why.");
+  setHead(head, "Reading the other hosts", "Each host is asked over its own dashboard API. Unreachable hosts keep their row and report the problem.");
 
   /** paint draws the rows of the list. */
   function paint(rows) {
@@ -137,9 +138,15 @@ async function viewFleet(root) {
   async function load() {
     try {
       const doc = await api("/api/fleet");
-      paint(doc && Array.isArray(doc.hosts) ? doc.hosts : (doc || []));
+      const rows = doc && Array.isArray(doc.hosts) ? doc.hosts : (doc || []);
+      paint(rows);
+      const peers = rows.filter((r) => !r.me);
+      const unavailable = peers.filter((r) => !r.reachable).length;
+      setHead(head, peers.length ? "Other hosts: " + peers.length : "Connect another host",
+        unavailable ? "Unreachable hosts: " + unavailable + ". Check their connection details below." : "Use each host's dashboard URL to monitor it here.");
     } catch (e) {
       put(list, failed(e));
+      setHead(head, "Fleet status is unavailable", "Check the connection, then choose Refresh hosts to try again.");
     }
   }
 

@@ -12,7 +12,8 @@ function topoLegend() {
     h("span.topo-legend-word", h("b", TOPO_CLASS_WORD[cls]), h("span", topoClassWords(cls)))));
   rows.push(h("div.topo-legend-row",
     h("span.topo-legend-code", "●"), h("span.topo-legend-word", h("b", "direct copy"),
-      h("span", "The pair has a KFD peer link: the cards copy to each other without the CPU.")),
+      h("span", "The pair has a KFD peer link: the cards copy to each other without the CPU."))),
+  h("div.topo-legend-row",
     h("span.topo-legend-code", "○"), h("span.topo-legend-word", h("b", "through the host"),
       h("span", "The pair has no peer link: the copy is staged through the CPU."))));
   return h("div.topo-legend", rows);
@@ -37,7 +38,7 @@ function topoTree(data) {
   for (const [sw, ns] of groups) {
     const block = h("div.topo-block");
     block.append(h("h3.topo-switch", sw ? "PCIe switch " + sw : "No PCIe switch (direct to the root port)"));
-    block.append(h("div.scroll", h("table",
+    block.append(h("div.scroll", { tabindex: "0", role: "region", "aria-label": "GPUs under " + (sw || "the root port") }, h("table",
       h("thead", h("tr", ["Card", "PCI address", "Root port", "Root complex"]
         .map((c) => h("th", { scope: "col" }, c)))),
       h("tbody", ns.map((n) => h("tr",
