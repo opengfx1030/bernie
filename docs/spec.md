@@ -154,8 +154,12 @@ other file, script or compose file is required.
   | No GPU is usable | the fix of the blocking check, with the reason after `#` |
   | No recipe fits | `bernie recipe list --all   # No recipe fits this host.` |
   | A recipe fits, nothing serves | `bernie up RECIPE` |
+  | A healthy unattached server runs on this host | `bernie attach URL   # ENGINE is already serving on this host`, then `bernie dash` |
   | A run is starting | `bernie logs NAME -f   # NAME is starting: WAITING`, then `bernie dash` |
   | A run is running | `bernie dash`, then `bernie bench` |
+
+  `status --json` also includes `detected` (`[Found]`) when healthy
+  inference servers answer on this host.
 
   A run is starting until it answers a completion ([§8.3](#83-run-record))
   and while its log shows a loading phase. WAITING is its `waiting` reason.
@@ -260,7 +264,7 @@ other file, script or compose file is required.
 | `bernie hw` | no | Hardware and OS inventory. |
 | `bernie topo [--bandwidth] [--venv DIR]` | no | PCIe tree, P2P matrix, link classes. Optional bandwidth test. |
 | `bernie topo --check [--recipe ID]` | no | P2P readiness checklist ([§4.5](#45-p2p-readiness-checklist)). Exit 3 if an item fails. |
-| `bernie doctor [--category C]... [--venv DIR]` | no | All checks. Exit 3 if one check fails. |
+| `bernie doctor [--rocm] [--category C]... [--venv DIR]` | no | All checks (or with `--rocm`, only `os`, `gpu`, `kernel`, `topo.p2p` and `rocm`, skipping `python`, `container`, `resources` and `tuning`). Exit 3 if one check fails. |
 | `bernie doctor --log FILE\|-` / `doctor --run NAME` | no | Match a vLLM log against known failures ([§5.3](#53-log-doctor)). |
 | `bernie doctor --report` | no | The share report of this host: the OS, the kernel, the CPU, the RAM, the cards and every check that did not pass, as markdown. Every line is cleaned: the home directory becomes `~`, the user name `<user>`, the hostname `<host>` (as a whole word) and a secret `<redacted>` ([§11](#11-dashboard) redaction). `removed` lists each kind (`hostname`, `user name`, `home path`, `secret`) with the number of places it was taken out, also when it is 0, and the text ends with the same list. `--json` prints `{"report", "sections", "removed"}`. |
 | `bernie setup plan [--mode M] [--venv DIR] [--image I] [--model M]` | no | Ordered install steps for this host. |

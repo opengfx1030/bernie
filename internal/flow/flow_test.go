@@ -61,6 +61,15 @@ func TestNextCommand(t *testing.T) {
 			t.Errorf("%s: next = %q, want %q", c.name, got, c.want)
 		}
 	}
+	// A healthy unattached engine on this host takes precedence over `bernie up`.
+	det := &Summary{
+		Onboarding: onboarding.Build(&onboarding.Facts{GPUs: one, Recipe: "r1", Best: "r1"}),
+		Detected:   []runner.Found{{URL: "http://127.0.0.1:18094", Port: 18094, Engine: "hix2", Healthy: true}},
+	}
+	want := []string{"bernie attach http://127.0.0.1:18094   # hix2 is already serving on this host", "bernie dash"}
+	if got := next(det); !reflect.DeepEqual(got, want) {
+		t.Errorf("detected unattached hix2: next = %q, want %q", got, want)
+	}
 }
 
 // Snapshot probes the real host; on one without GPUs (CI) the document must
@@ -71,6 +80,9 @@ func TestSnapshotWithoutGPUs(t *testing.T) {
 	}
 	t.Setenv("BERNIE_CONFIG_DIR", t.TempDir())
 	t.Setenv("BERNIE_STATE_DIR", t.TempDir())
+	oldDisc := discoverServers
+	discoverServers = func(context.Context) ([]runner.Found, error) { return nil, nil }
+	t.Cleanup(func() { discoverServers = oldDisc })
 	s, err := Snapshot(context.Background(), "")
 	if err != nil {
 		t.Fatal(err)

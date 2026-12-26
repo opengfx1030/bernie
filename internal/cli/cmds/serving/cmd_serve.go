@@ -256,11 +256,27 @@ func printRuns(w io.Writer, runs []flow.Run) {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "NAME\tRECIPE\tMODE\tSTATE\tPID/CONTAINER\tURL\tSTARTED")
 	for _, r := range runs {
+		recipeName := r.Recipe
+		if recipeName == "" && r.Foreign {
+			recipeName = r.Model
+		}
+		mode := r.Mode
+		if r.Foreign {
+			mode = "attached"
+			if r.ServerEngine != "" {
+				mode = "attached/" + r.ServerEngine
+			}
+		}
 		who := fmt.Sprint(r.PID)
 		if r.Container != "" {
 			who = r.Container
+		} else if r.Foreign && r.PID == 0 {
+			who = "local"
+			if r.Host != "" && r.Host != "127.0.0.1" && r.Host != "localhost" && r.Host != "::1" {
+				who = "remote"
+			}
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", r.Name, r.Recipe, r.Mode, r.State, who, r.URL(),
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", r.Name, recipeName, mode, r.State, who, r.URL(),
 			r.StartedAt.Local().Format(time.DateTime))
 	}
 	tw.Flush()

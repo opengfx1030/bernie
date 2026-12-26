@@ -132,3 +132,34 @@ func TestDoctorLogRun(t *testing.T) {
 		t.Errorf("unknown run: err = %v", err)
 	}
 }
+
+func TestDoctorROCmFlag(t *testing.T) {
+	run := func(args ...string) (string, error) {
+		var buf bytes.Buffer
+		c := &cli.Context{Ctx: context.Background(), Out: &buf, Err: &buf, JSON: true}
+		cmd := &cli.Command{Name: "doctor"}
+		err := runDoctor(c, cmd, args)
+		return buf.String(), err
+	}
+	if _, err := run("--rocm", "--category", "gpu"); err == nil {
+		t.Error("--rocm --category should fail")
+	}
+	if _, err := run("--rocm", "--report"); err == nil {
+		t.Error("--rocm --report should fail")
+	}
+	if _, err := run("--rocm", "--log", "x"); err == nil {
+		t.Error("--rocm --log should fail")
+	}
+	out, _ := run("--rocm")
+	var rep doctor.Report
+	if err := json.Unmarshal([]byte(out), &rep); err != nil {
+		t.Fatalf("doctor --rocm json: %v\n%s", err, out)
+	}
+	for _, ch := range rep.Checks {
+		switch ch.Category {
+		case "os", "gpu", "kernel", "topo.p2p", "rocm":
+		default:
+			t.Errorf("unexpected category %q under --rocm", ch.Category)
+		}
+	}
+}

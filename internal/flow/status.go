@@ -12,7 +12,13 @@ import (
 	"github.com/opengfx1030/bernie/internal/onboarding"
 	"github.com/opengfx1030/bernie/internal/serving/runner"
 	"github.com/opengfx1030/bernie/internal/setup"
+	"github.com/opengfx1030/bernie/internal/support/hostroot"
 )
+
+// discoverServers lists running inference servers on this host. Tests replace it.
+var discoverServers = func(ctx context.Context) ([]runner.Found, error) {
+	return runner.Discover(ctx, hostroot.Root())
+}
 
 // Summary is a compact, human-sized view of one host (spec §3.1).
 type Summary struct {
@@ -26,6 +32,9 @@ type Summary struct {
 	Best        string                `json:"best_recipe"`
 	Fits        []string              `json:"fitting_recipes"`
 	Runs        []Run                 `json:"runs"`
+	// Detected holds healthy inference servers found on this host (hix2,
+	// radiance, vllm, llama.cpp, openai), including unattached ones.
+	Detected []runner.Found `json:"detected,omitempty"`
 	// Serving holds what the server of every live run measures (spec §11).
 	Serving []Serving `json:"serving"`
 	Next    []string  `json:"next"`
@@ -62,6 +71,13 @@ func Snapshot(ctx context.Context, venv string) (*Summary, error) {
 		s.Runs = []Run{}
 	}
 	s.Serving = serving(ctx, runs)
+	if found, err := discoverServers(ctx); err == nil {
+		for _, f := range found {
+			if f.Healthy {
+				s.Detected = append(s.Detected, f)
+			}
+		}
+	}
 	if run, err := setup.DefaultRunStore().Latest(); err == nil {
 		s.SetupRun = run
 	}
@@ -89,6 +105,15 @@ func next(s *Summary) []string {
 			return []string{"bernie dash", "bernie bench"}
 		}
 		return startingNext(s.Runs)
+	}
+	for _, f := range s.Detected {
+		if f.Healthy && f.Run == "" {
+			label := f.Engine
+			if label == "" || label == "openai" {
+				label = "an inference server"
+			}
+			return []string{"bernie attach " + f.URL + "   # " + label + " is already serving on this host", "bernie dash"}
+		}
 	}
 	step := findStep(doc.Steps, doc.Next)
 	if step == nil {

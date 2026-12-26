@@ -167,7 +167,14 @@ func printStatus(w io.Writer, s *flow.Summary) {
 		fmt.Fprintln(w, "runs")
 		tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
 		for _, r := range s.Runs {
-			fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\n", r.Name, r.State, r.Mode, r.URL())
+			mode := r.Mode
+			if r.Foreign {
+				mode = "attached"
+				if r.ServerEngine != "" {
+					mode = "attached/" + r.ServerEngine
+				}
+			}
+			fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\n", r.Name, r.State, mode, r.URL())
 		}
 		tw.Flush()
 		for _, r := range s.Runs {
@@ -179,6 +186,34 @@ func printStatus(w io.Writer, s *flow.Summary) {
 				fmt.Fprintf(w, "    %s log: %s (bernie ps shows cause and fix)\n", r.Name, strings.Join(ids, ", "))
 			}
 		}
+	}
+	hasUnattached := false
+	for _, f := range s.Detected {
+		if f.Run == "" {
+			hasUnattached = true
+			break
+		}
+	}
+	if hasUnattached {
+		fmt.Fprintln(w, "detected")
+		tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+		for _, f := range s.Detected {
+			if f.Run != "" {
+				continue
+			}
+			metrics := "no /metrics"
+			if f.Metrics {
+				metrics = "metrics"
+			}
+			where := f.Source
+			if f.Container != "" {
+				where = f.Source + ":" + f.Container
+			} else if f.PID > 0 {
+				where = fmt.Sprintf("pid %d", f.PID)
+			}
+			fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\n", f.URL, cli.OrDash(f.Engine), cli.OrDash(f.Model), where, metrics)
+		}
+		tw.Flush()
 	}
 	for _, sv := range s.Serving {
 		fmt.Fprintf(w, "serving %s\n", servingLine(sv))
@@ -205,6 +240,17 @@ func servingLine(sv flow.Serving) string {
 		fmt.Sprintf("%d running, %d waiting", int(st.RequestsRunning), int(st.RequestsWaiting)),
 		fmt.Sprintf("KV cache %d %%", int(st.KVCacheUsage*100)),
 	}
+	if st.LiveDecodeTokS != nil {
+		parts = append(parts, fmt.Sprintf("%.1f tok/s", *st.LiveDecodeTokS))
+	}
+	if st.KVBlocksTotal != nil && *st.KVBlocksTotal > 0 && st.KVBlocksFree != nil {
+		parts = append(parts, fmt.Sprintf("%d/%d blk", int(*st.KVBlocksTotal-*st.KVBlocksFree), int(*st.KVBlocksTotal)))
+	} else if st.DecodeStepRecentMS != nil {
+		parts = append(parts, fmt.Sprintf("step %.1f ms", *st.DecodeStepRecentMS))
+	}
+	if st.Speculation && st.SpecAcceptRate > 0 {
+		parts = append(parts, fmt.Sprintf("spec %.0f%%", st.SpecAcceptRate*100))
+	}
 	if st.TTFT != nil {
 		parts = append(parts, fmt.Sprintf("first token p50 %.3f s p95 %.3f s", st.TTFT.P50, st.TTFT.P95))
 	} else {
@@ -216,5 +262,9 @@ func servingLine(sv flow.Serving) string {
 	} else {
 		parts = append(parts, "prefix cache -")
 	}
-	return sv.Name + ": " + strings.Join(parts, ", ")
+	name := sv.Name
+	if st.Engine != "" {
+		name += " [" + st.Engine + "]"
+	}
+	return name + ": " + strings.Join(parts, ", ")
 }
