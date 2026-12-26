@@ -1,62 +1,31 @@
-/* bernie dashboard: the styles of Setup, the disclosures, the doctor and the findings.
-   The shared parts (buttons, pills, cards, tables) are in components.css. */
+/* bernie dashboard: the styles of Host Check, Recipes & Tuning, disclosures,
+   the doctor and the findings. Shared parts live in components.css. */
 
-.setup-fact { min-width: 0; }
+/* ---- Host Check readiness grid ----------------------------------------- */
+.check-grid { display: grid; gap: var(--space-3); grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); margin-top: var(--space-3); }
+.check-tile { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; padding: var(--space-3) var(--space-4);
+  background: var(--surface-2); border: 1px solid var(--border); border-left: 3px solid var(--skip); border-radius: var(--radius-sm); }
+.check-tile.check-ok { border-left-color: var(--ok); }
+.check-tile.check-warn { border-left-color: var(--warn); }
+.check-tile.check-fail { border-left-color: var(--fail); }
+.check-tile-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); flex-wrap: wrap; }
+.check-tile p { margin: 0; overflow-wrap: anywhere; }
+.check-cmds { margin-top: var(--space-1); }
 
-/* the installation method and the host */
-#setup-installation .segmented-control { display: flex; max-width: 440px; }
-#setup-installation .segmented-control button { flex: 1; justify-content: center; min-height: 44px; padding: 0 16px; font-size: var(--small); }
-#setup-installation button[aria-pressed="true"]::before { content: "✓"; }
-.setup-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; margin-bottom: 16px; }
-.setup-head .section-label { margin: 0; }
+/* ---- Recipes & Tuning layout ------------------------------------------- */
+.recipes-stack { display: grid; gap: var(--space-4); min-width: 0; }
+.recipes-stack > * { min-width: 0; }
+.recipes-stack details.advanced { margin: 0; }
+.recipes-plan-controls { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; margin-bottom: var(--space-3); }
+.recipes-plan-controls input[type="text"] { flex: 1 1 240px; min-width: 0; }
+.recipes-selected { background: color-mix(in srgb, var(--key) 9%, transparent); }
+.recipes-selected > td:first-child { box-shadow: inset 3px 0 0 var(--key); }
+.recipes-facts dd { overflow-wrap: anywhere; }
+.recipes-logs-host { min-width: 0; }
+.recipes-logs-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-2); }
+.recipes-logs-head p.lede { margin: 0; }
 
-/* the step timeline */
-.step-timeline { list-style: none; margin: 0; padding: 0; }
-.step-row { display: grid; grid-template-columns: 36px minmax(0, 1fr) auto; gap: 12px; align-items: start; padding: 12px 0 16px; border-top: 1px solid var(--border); }
-.step-row:first-child { border-top: 0; }
-.step-mark { width: 36px; height: 36px; border-radius: 50%; display: grid; place-items: center; background: var(--surface-3); color: var(--text); font: italic 900 14px/1 var(--font-display); }
-.step-done .step-mark { background: var(--ok); color: var(--on-accent); }
-.step-running .step-mark { background: var(--info); color: var(--on-accent); }
-.step-blocked .step-mark { background: var(--warn); color: var(--on-accent); }
-.step-failed .step-mark { background: var(--fail); color: var(--on-accent); }
-.step-body { min-width: 0; overflow-wrap: anywhere; }
-.step-body h3 { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 0 0 4px; font-size: var(--body); }
-.step-summary { color: var(--text-2); margin: 0 0 4px; }
-.step-detail, .step-progress-detail { color: var(--text-2); font-size: var(--small); margin: 0 0 4px; }
-.step-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-.step-progress { margin-top: 8px; }
-.step-progress:empty { margin-top: 0; }
-.step-progress-sentence, .progress-sentence { margin: 0 0 8px; color: var(--text-2); }
-
-/* the run rows under the path box: one line per step */
-.step-run-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 8px 12px; border-radius: var(--radius-xs); font-size: var(--small); color: var(--text-2); font-variant-numeric: tabular-nums; }
-.step-run-row-running { color: var(--text); background: var(--surface-2); font-weight: 600; }
-.step-run-row-running::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; }
-.step-run-row-state { text-transform: lowercase; font-weight: 400; }
-.step-run-list { display: flex; flex-direction: column; gap: 2px; }
-.step-log-box { margin-top: 8px; }
-.step-log-line { margin: 2px 0 0; overflow-wrap: anywhere; }
-.setup-run-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-.step-run-commands { flex-basis: 100%; min-width: 0; margin: 0; }
-.step-error { max-height: 240px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
-.step-error:empty, .setup-history-warning:empty { display: none; }
-.step-log { max-height: 200px; overflow: auto; }
-.step-bar { height: 10px; border-radius: var(--radius-xs); background: var(--surface-3); overflow: hidden; margin: 8px 0; }
-.step-bar > i { display: block; height: 100%; width: 0; background: var(--key); transition: width var(--motion-progress) ease; }
 .log-lines { max-height: 160px; overflow: auto; background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 6px 8px; font: var(--mono) var(--font-mono); white-space: pre-wrap; word-break: break-word; }
-
-/* the problems that hold a step back */
-.step-problems { margin-top: 8px; }
-.step-problem { border-top: 1px solid var(--border); padding: 8px 0; }
-.step-problem:first-child { border-top: 0; }
-.step-problem-head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
-.step-problem-id { font: var(--small) var(--font-mono); color: var(--muted); }
-.step-problem-detail { color: var(--text-2); font-size: var(--small); }
-.step-problem-doc, .doctor-finding > a { display: inline-block; padding: 8px 0; font-size: var(--small); }
-
-/* the Python environment check */
-.python-env > button { margin: 8px 8px 0 0; }
-.python-env-row { display: flex; flex-wrap: wrap; gap: 0 12px; padding: 8px 0; border-top: 1px solid var(--border); font-size: var(--small); }
 
 /* the recipes */
 .recipe-chooser { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); }
@@ -147,12 +116,6 @@ details.advanced > summary:hover { color: var(--text); }
 .needs-you-summary { margin: 0 0 8px; color: var(--text-2); }
 .needs-you-command { margin: 8px 0 0; }
 .needs-you-foot { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
-
-/* the rail is 200 px wide or gone: the step action goes under the text */
-@media (max-width: 959px) {
-  .step-row { grid-template-columns: 36px minmax(0, 1fr); }
-  .step-row > .step-actions { grid-column: 2; }
-}
 
 @media (max-width: 719px) {
   details.advanced { padding-inline: 12px; }

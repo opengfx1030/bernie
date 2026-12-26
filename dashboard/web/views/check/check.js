@@ -66,9 +66,9 @@ async function viewCheck(root) {
     return h("div.check-cmds", cmds.map((cmd) => cmdBlock(cmd, "Copy the command")));
   }
 
-  function readinessRow(title, pill, summary, cmds) {
-    return h("div.finding",
-      h("div.row", pill, h("b", title)),
+  function readinessRow(title, pill, summary, cmds, kind) {
+    return h("div.check-tile", { class: kind ? "check-" + kind : "" },
+      h("div.check-tile-head", h("b", title), pill),
       h("p.small.muted", summary || "Status unavailable."),
       cmds);
   }
@@ -82,6 +82,7 @@ async function viewCheck(root) {
       ["rocm", "ROCm runtime"],
       ["container", "Container runtime"],
     ];
+    const kindOf = (s) => (s === "done" ? "ok" : s === "blocked" ? "fail" : s === "todo" ? "warn" : "skip");
     const rows = defs.map(([id, label]) => {
       const step = byId.get(id);
       if (!step) {
@@ -89,21 +90,23 @@ async function viewCheck(root) {
           ? "Onboarding status unavailable: " + errors["/api/onboarding"]
           : "Step result not returned. Missing data is not a pass.";
         return readinessRow(label, statePill("skip", "Unknown"), msg,
-          cmdBlock("bernie status --steps", "Copy the command"));
+          cmdBlock("bernie status --steps", "Copy the command"), "skip");
       }
       const desc = step.summary || step.detail || step.title || "No detail reported.";
-      return readinessRow(step.title || label, stepPill(step.state), desc, readinessCommands(step));
+      return readinessRow(step.title || label, stepPill(step.state), desc, readinessCommands(step), kindOf(step.state));
     });
 
     const p2pErr = errors["/api/topo/check"];
-    const p2pFailCmd = (!topoCheck && p2pErr) || (topoCheck && topoCheck.summary && topoCheck.summary.fail)
+    const p2pSum = (topoCheck && topoCheck.summary) || {};
+    const p2pKind = !topoCheck || !(topoCheck.checklist || []).length ? "skip" : p2pSum.fail ? "fail" : p2pSum.warn ? "warn" : p2pSum.skip ? "skip" : "ok";
+    const p2pFailCmd = (!topoCheck && p2pErr) || p2pSum.fail
       ? cmdBlock("bernie topo --check", "Copy the command")
       : null;
-    rows.push(readinessRow("P2P / PCIe links", p2pPill(topoCheck), p2pSummary(topoCheck, p2pErr), p2pFailCmd));
+    rows.push(readinessRow("P2P / PCIe links", p2pPill(topoCheck), p2pSummary(topoCheck, p2pErr), p2pFailCmd, p2pKind));
 
     put(readinessBox, cardHead("Machine readiness", "/api/onboarding"),
       h("p.small.muted", "Core checks from onboarding and topology readiness. Copy root commands and run them in a terminal; bernie never runs sudo."),
-      rows);
+      h("div.check-grid", rows));
   }
 
   function doctorCounts(doc) {

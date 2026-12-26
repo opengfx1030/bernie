@@ -35,7 +35,11 @@ async function viewLogs(root) {
   const download = h("button", { type: "button", disabled: true, onclick: () => {
     if (!tail.save()) toast("There is no log to download yet.");
   } }, "Download the log");
-  const head = stateHead("Logs", h("div.row", rescan, download));
+  const head = embedded
+    ? h("div.card.recipes-logs-head",
+        h("div.row", h("b", "Logs"), h("p.lede.small.muted", "Reading runs…")),
+        h("div.row", rescan, download))
+    : stateHead("Logs", h("div.row", rescan, download));
   const runsBox = h("div.lg-runs-box", loading());
   const findBox = h("div.lg-findings", loading());
   const advanced = logsAdvanced(() => logsRun);
@@ -55,6 +59,18 @@ async function viewLogs(root) {
     if (lede) lede.textContent = "The tail follows the log of " + picked.name + ". " + logCount(n) + " lines so far.";
   }
 
+  /** writeHead updates the standalone hero or the embedded card header. */
+  function writeHead(title, lede) {
+    if (embedded) {
+      const t = head.querySelector("b");
+      const l = head.querySelector(".lede");
+      if (t) t.textContent = title;
+      if (l) l.textContent = lede;
+      return;
+    }
+    setHead(head, title, lede);
+  }
+
   /** setHeadline says in one sentence what the log of the picked run is. A
    *  serving run keeps its headline: the known problems sit above the tail
    *  and speak for themselves. */
@@ -62,26 +78,28 @@ async function viewLogs(root) {
     const known = (matches || []).filter((m) => m.severity === "error");
     if (known.length) {
       headKind = "failed";
-      setHead(head, "Log errors need attention.",
-        "Process state: " + (run.state || "unknown") + ". " +
-        (known[0].cause || "A known error pattern was found.") + " Review the recovery steps below.");
+      writeHead("Log errors need attention.",
+        embedded
+          ? "Process state: " + (run.state || "unknown") + ". " + (known[0].cause || "A known error pattern was found.")
+          : "Process state: " + (run.state || "unknown") + ". " +
+            (known[0].cause || "A known error pattern was found.") + " Review the recovery steps below.");
       return;
     }
     if (run.state === "running") {
       headKind = "running";
-      setHead(head, "Following " + run.name + ".",
-        "The tail follows the log of " + run.name + ". " + logCount(tail.count()) + " lines so far.");
+      writeHead("Following " + run.name + ".",
+        (embedded ? "Live tail of " : "The tail follows the log of ") + run.name + ". " + logCount(tail.count()) + " lines so far.");
       return;
     }
     if (run.state === "starting") {
       headKind = "starting";
-      setHead(head, "The server is starting.",
-        [run.phase && run.phase.sentence, run.waiting].filter(Boolean).join(" ") || "The server is loading the model. The tail follows it.");
+      writeHead("The server is starting.",
+        [run.phase && run.phase.sentence, run.waiting].filter(Boolean).join(" ") || (embedded ? "Loading model weights…" : "The server is loading the model. The tail follows it."));
       return;
     }
     headKind = "ended";
-    setHead(head, "The run has ended.",
-      "The log remains available. Review any problems above before restarting in Setup.");
+    writeHead("The run has ended.",
+      embedded ? "The log remains available." : "The log remains available. Review any problems above before restarting in Setup.");
   }
 
   /** loadFindings reads the findings of the log doctor for the picked run. */
@@ -133,7 +151,7 @@ async function viewLogs(root) {
       put(runsBox, failed(e));
       put(findBox, emptyState("The findings could not be read.", "Try again.", "bernie doctor --run NAME"));
       headKind = "error";
-      setHead(head, "Runs could not be read.", "Press Refresh logs to try again. Their status is unknown.");
+      writeHead("Runs could not be read.", "Press Refresh logs to try again. Their status is unknown.");
       return;
     }
     runs = logRuns(doc);
@@ -146,7 +164,7 @@ async function viewLogs(root) {
       tail.close();
       download.disabled = true;
       headKind = "none";
-      setHead(head, "No log yet.", "Start the server first, then follow its log here.");
+      writeHead("No log yet.", "Start the server first, then follow its log here.");
       return;
     }
     const keep = runs.find((r) => r.name === logsRun);

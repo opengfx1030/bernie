@@ -26,7 +26,7 @@ async function viewRecipes(root) {
     prefsCard.el, jobsCard.el, advDocuments());
   const section = (id, title, ...kids) => h("section.section", {
     id: "recipes-" + id, "data-section": id,
-  }, sectionLabel(title), ...kids);
+  }, sectionLabel(title), h("div.recipes-stack", ...kids));
 
   put(root, head,
     section("engines", "Auto-detected & running engines", enginesBox, runsBox, attachPanel),
@@ -162,7 +162,7 @@ async function viewRecipes(root) {
       btn.addEventListener("click", () => {
         st.selectedId = r.id; st.plan = null; st.planKey = ""; st.planError = ""; paintRecipes();
       });
-      return h("tr", h("td", fitPill(fitStatus(r))),
+      return h("tr", { class: selected ? "recipes-selected" : "" }, h("td", fitPill(fitStatus(r))),
         h("td", h("b", r.name || r.id), r.name && r.name !== r.id ? h("div.small.muted", r.id) : null),
         h("td", r.engine || (r.entrypoint === "command" ? "command" : "vllm")), h("td", archLabel(r)), h("td", r.description || "–"), h("td", btn));
     });
@@ -235,7 +235,7 @@ async function viewRecipes(root) {
             : "Select a recipe above, then preview its plan.");
 
     put(planBox, cardHead("Launch plan", st.selectedId ? "/api/recipes/" + encodeURIComponent(st.selectedId) + "/plan" : ""),
-      h("div.row", modeSel, overrideInput, previewBtn, startBtn), detail);
+      h("div.recipes-plan-controls", modeSel, overrideInput, previewBtn, startBtn), detail);
   }
 
   function paintTuning() {
@@ -255,7 +255,7 @@ async function viewRecipes(root) {
       h("td", p.lib_sha256 ? p.lib_sha256.slice(0, 12) : "–"), h("td", p.status || "–"),
       h("td.num", p.rows_per_rank != null ? String(p.rows_per_rank) : "–")));
     put(tuningBox, cardHead("TunableOp & rocBLAS profiles", "/api/tuning"),
-      h("dl", factRow("Active profile", status.profile || "none (per-user fallback)"),
+      h("dl.recipes-facts", factRow("Active profile", status.profile || "none (per-user fallback)"),
         factRow("rocBLAS path", status.rocblas || "not found"),
         factRow("SHA-256 prefix", status.sha256 ? status.sha256.slice(0, 12) : "–"),
         factRow("GPU archs", Array.isArray(status.archs) && status.archs.length ? status.archs.join(", ") : "–"),

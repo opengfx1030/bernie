@@ -197,9 +197,9 @@ body[data-advanced="on"] .regular-only { display: none !important; }
   .setup-hero { grid-template-columns: minmax(0, 1fr); }
 }
 
-/* Mobile status/settings scroll; reserve the fixed eight-tab bar's height. */
+/* Mobile status/settings scroll; reserve the fixed single-row tab bar height. */
 @media (max-width: 719px) {
-  :root { --tabbar: 109px; }
+  :root { --tabbar: 58px; }
   html { scroll-padding-bottom: var(--tabbar); }
   body.shell { grid-template-columns: minmax(0, 1fr); padding-bottom: var(--tabbar); }
 
@@ -220,19 +220,26 @@ body[data-advanced="on"] .regular-only { display: none !important; }
     right: 0;
     bottom: 0;
     z-index: 20;
-    display: grid;
-    grid-template-columns: repeat(4, minmax(max-content, 1fr));
+    display: flex;
+    flex-direction: row;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
     gap: var(--space-1);
-    padding: var(--space-2);
+    padding: var(--space-1) var(--space-2);
     border-top: 1px solid var(--border-strong);
     background: var(--surface);
   }
 
+  .tabs::-webkit-scrollbar { display: none; }
+
   .tabs a {
     position: relative;
+    flex: 0 0 auto;
     justify-content: center;
     min-height: var(--tap);
-    padding: 8px var(--space-1) 2px;
+    padding: 8px 10px 2px;
     border-left: 0;
     border-bottom: 3px solid transparent;
     font-size: var(--small);

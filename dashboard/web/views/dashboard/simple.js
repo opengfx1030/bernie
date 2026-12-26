@@ -313,12 +313,15 @@ function dashSimpleMachine(section) {
       const hw = dash.hw || {};
       const host = hw.host || {};
       const gpus = hw.gpus || [];
+      const gpuSummary = [...gpus.reduce((m, g) => {
+        const k = g.name || g.gfx;
+        return k ? m.set(k, (m.get(k) || 0) + 1) : m;
+      }, new Map())].map(([k, n]) => (n > 1 ? n + "× " + k : k)).join(" · ");
       const rows = dash.hw ? [
         ["Host", host.hostname || "Not reported", ""],
         ["CPU", host.cpu && host.cpu.model ? host.cpu.model : "Not reported", ""],
         ["RAM", host.ram_bytes ? bytes(host.ram_bytes) : "Not reported", ""],
-        ["GPUs", gpus.length + (gpus.length === 1 ? " card" : " cards"),
-          gpus.map((g) => g.name || g.gfx).filter(Boolean).join(" · ")],
+        ["GPUs", gpus.length + (gpus.length === 1 ? " card" : " cards"), gpuSummary],
       ] : [["Hardware", "Unavailable", (dash.errors || {})["/api/hw"] || "Hardware data has not arrived."]];
       put(facts, rows.map(([label, value, why]) => h("div",
         h("dt", label), h("dd", value, why ? h("span.why", why) : null))));

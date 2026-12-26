@@ -10,9 +10,9 @@ function dashPLXSection() {
   const pairBox = h("div");
   const recheckBtn = h("button.small", { type: "button" }, "Re-check links");
   const card = h("div.card",
-    cardHead("PCIe / PLX & P2P links", "/api/topo", recheckBtn),
+    cardHead("Direct copy matrix", "/api/topo", recheckBtn),
     summary,
-    matrixBox,
+    h("div.scroll", matrixBox),
     h("details.advanced", h("summary", "PCIe / PLX switch tree"), treeBox),
     h("details.advanced", h("summary", "P2P readiness checklist"), checkBox),
     h("details.advanced", h("summary", "Measured transfer speed"), bwBox),

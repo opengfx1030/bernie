@@ -24,7 +24,7 @@ function benchToolsPanel() {
   const targetSel = h("select", { id: "harness-target", "aria-label": "Target server" },
     h("option", { value: "" }, "Auto (active server)"));
   const refreshBtn = h("button.small", { type: "button" }, "Refresh");
-  const controls = h("div.bench-pickers",
+  const controls = h("div.bench-pickers.harness-toolbar",
     h("label", { for: "harness-quick" }, quickInput, " Quick mode"),
     h("label", { for: "harness-target" }, "Target"), targetSel,
     h("label", { for: "harness-tag" }, "Tag"), tagInput,
@@ -100,7 +100,7 @@ function benchToolsPanel() {
               h("div.small.muted", t.available ? (t.resolved_bin || "") : (t.install_hint || ""))),
             h("td", btn));
         })));
-      put(toolsBox, tbl);
+      put(toolsBox, h("div.scroll", tbl));
     }
 
     if (!runs.length) {
