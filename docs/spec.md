@@ -297,8 +297,6 @@ other file, script or compose file is required.
 | `bernie bench [--url U] [flags]` | no | Benchmark a server. Save the result. With no arguments it runs the benchmark with the default flags; it never prints help. |
 | `bernie bench suites` | no | The built-in suites with their digest and their groups. |
 | `bernie bench list` / `bench show <ID> [--csv]` | no | Saved results. `--csv` prints the cells of a result as CSV ([§10.1](#101-what-the-numbers-mean)). |
-| `bernie bench import <file.json\|->` | yes | Validate and store an external benchmark result JSON file in `<state>/bench`. |
-| `bernie bench eval import <file.json\|->` | yes | Validate and store an external eval result JSON file in `<state>/bench/eval`. |
 | `bernie bench compare <ID-A> <ID-B> [--band P] [--markdown]` | no | Two results side by side with a verdict. Refuses two different workloads. `--markdown` prints the receipt of the comparison as markdown. |
 | `bernie bench ab --base ARM --cand ARM` | yes (it starts and stops a server for every arm) | Run a baseline and a candidate in the order base, cand, cand, base and tell the verdict. |
 | `bernie bench eval [--url U] [--kind K] [--model M,...] [--suite S] [--context N,...] [--tracks T,...] [--seed N] [--repeats N]` | no | Grade the answers of a server on seeded technical-workflow cases. Save the result ([§10.5](#105-quality-evaluation)). |
@@ -2452,9 +2450,7 @@ The sparklines of the last minute keep every sample.
 | GET | `/api/bench/{id}/events` | Server-sent events of a benchmark run: one `log` event per progress line, a `progress` event with the job document, then a `done` or `failed` event with the job document. The document carries the typed event of the run, so the page reads the state of the run and not the text of the log. |
 | GET | `/api/bench/compare?a=ID&b=ID&format=markdown` | the receipt of the comparison as `text/markdown`: the text of `bernie bench compare A B --markdown`. |
 | GET | `/api/bench/csv?id=ID` | `bench show ID --csv` as a `text/csv` download named `ID.csv`. 404 for an unknown result. |
-| POST | `/api/bench/import` | validate and store an external benchmark JSON result (up to 8 MiB, requires at least one cell) → `201` with `{"id", "path", "result"}`. Invalid JSON or missing cells answer 400. |
 | GET | `/api/eval` | `bench eval list` JSON: the saved eval results, without their cases. |
-| POST | `/api/eval/import` | validate and store an external eval JSON result (up to 16 MiB, requires summary or cases) → `201` with `{"id", "path", "result"}`. Invalid JSON or empty results answer 400. |
 | GET | `/api/eval/{id}` | `bench eval show ID` JSON. With `format=csv`, `bench eval show ID --csv` as a `text/csv` download named `ID.csv`. 404 for an unknown result. |
 | GET | `/api/onboarding` | the onboarding checklist of this host ([§3.3](#33-the-onboarding-checklist)). Optional `mode=host\|container`, `recipe=ID`, and repeated `set=K=V` select the same inputs as setup actions; invalid modes answer 400. Mode and recipe have separate cache entries. The document comes from the cache when younger than 15 s; an older one is served with `stale` and refreshed in the background. |
 | GET | `/api/setup/runs` | the records of the setup runs of this host, newest first, and the newest one in full ([§6.4](#64-the-run-record)). The answer is `{"runs": [Run], "run": Run}`. |

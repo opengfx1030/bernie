@@ -71,7 +71,7 @@ func benchEvalCommand() *cli.Command {
 			}
 		})
 	}
-	cmd.Subs = []*cli.Command{list, show, tracks, benchEvalProposeCommand(), evalImportCommand()}
+	cmd.Subs = []*cli.Command{list, show, tracks, benchEvalProposeCommand()}
 	return cmd
 }
 
