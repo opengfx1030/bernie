@@ -109,6 +109,104 @@ hix2_http_errors_total{code="500"} 1
 	}
 }
 
+func TestSummarizeHix2Par1Snapshot(t *testing.T) {
+	t.Run("zero values", func(t *testing.T) {
+		raw := `
+vllm:num_requests_running 1
+vllm:kv_cache_usage_perc 0.291667
+vllm:prompt_tokens_total 470459
+hix2_requests_active 1
+hix2_requests_waiting 0
+hix2_connections_active 2
+hix2_tp_world_size 1
+hix2_kv_blocks_free 13184
+hix2_kv_blocks_total 18432
+hix2_decode_steps_total 1567
+hix2_prefill_tokens_computed_total 468411
+hix2_kfd_evicted_ms 0
+hix2_moe_offload_vram_mb 0
+hix2_moe_offload_hits_total 0
+hix2_moe_offload_misses_total 0
+hix2_spec_suffix_hit_rate 0.000000
+`
+		m, err := ParseMetrics([]byte(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := DetectEngine(m); got != "hix2" {
+			t.Fatalf("DetectEngine = %q, want hix2", got)
+		}
+		s := Summarize(m)
+		if s.Engine != "hix2" {
+			t.Fatalf("Engine = %q, want hix2", s.Engine)
+		}
+		if s.RequestsRunning != 1 || s.RequestsWaiting != 0 || s.PromptTokens != 470459 || s.GenerationTokens != 1567 {
+			t.Errorf("req run=%g wait=%g prompt=%g gen=%g", s.RequestsRunning, s.RequestsWaiting, s.PromptTokens, s.GenerationTokens)
+		}
+		if math.Abs(s.KVCacheUsage-0.291667) > 1e-9 {
+			t.Errorf("KVCacheUsage = %g, want 0.291667", s.KVCacheUsage)
+		}
+		if s.ActiveConnections == nil || *s.ActiveConnections != 2 || s.TPWorldSize == nil || *s.TPWorldSize != 1 {
+			t.Errorf("conn=%v tp=%v", s.ActiveConnections, s.TPWorldSize)
+		}
+		if s.KVBlocksFree == nil || *s.KVBlocksFree != 13184 || s.KVBlocksTotal == nil || *s.KVBlocksTotal != 18432 {
+			t.Errorf("kv blocks free=%v total=%v", s.KVBlocksFree, s.KVBlocksTotal)
+		}
+		if s.DecodeSteps == nil || *s.DecodeSteps != 1567 {
+			t.Errorf("decode steps=%v", s.DecodeSteps)
+		}
+		if s.KFDEvictedMS == nil || *s.KFDEvictedMS != 0 {
+			t.Errorf("kfd_evicted_ms = %v, want 0", s.KFDEvictedMS)
+		}
+		if s.MoEOffloadVRAMMB == nil || *s.MoEOffloadVRAMMB != 0 {
+			t.Errorf("moe_offload_vram_mb = %v, want 0", s.MoEOffloadVRAMMB)
+		}
+		if s.MoEOffloadHits == nil || *s.MoEOffloadHits != 0 {
+			t.Errorf("moe_offload_hits_total = %v, want 0", s.MoEOffloadHits)
+		}
+		if s.MoEOffloadMisses == nil || *s.MoEOffloadMisses != 0 {
+			t.Errorf("moe_offload_misses_total = %v, want 0", s.MoEOffloadMisses)
+		}
+		if s.SpecSuffixHitRate == nil || *s.SpecSuffixHitRate != 0 {
+			t.Errorf("spec_suffix_hit_rate = %v, want 0", s.SpecSuffixHitRate)
+		}
+	})
+
+	t.Run("nonzero values", func(t *testing.T) {
+		raw := `
+hix2_requests_active 1
+hix2_kfd_evicted_ms 42.5
+hix2_moe_offload_vram_mb 2048
+hix2_moe_offload_hits_total 120
+hix2_moe_offload_misses_total 15
+hix2_spec_suffix_hit_rate 0.375
+`
+		m, err := ParseMetrics([]byte(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := DetectEngine(m); got != "hix2" {
+			t.Fatalf("DetectEngine = %q, want hix2", got)
+		}
+		s := Summarize(m)
+		if s.KFDEvictedMS == nil || *s.KFDEvictedMS != 42.5 {
+			t.Errorf("kfd_evicted_ms = %v, want 42.5", s.KFDEvictedMS)
+		}
+		if s.MoEOffloadVRAMMB == nil || *s.MoEOffloadVRAMMB != 2048 {
+			t.Errorf("moe_offload_vram_mb = %v, want 2048", s.MoEOffloadVRAMMB)
+		}
+		if s.MoEOffloadHits == nil || *s.MoEOffloadHits != 120 {
+			t.Errorf("moe_offload_hits_total = %v, want 120", s.MoEOffloadHits)
+		}
+		if s.MoEOffloadMisses == nil || *s.MoEOffloadMisses != 15 {
+			t.Errorf("moe_offload_misses_total = %v, want 15", s.MoEOffloadMisses)
+		}
+		if s.SpecSuffixHitRate == nil || math.Abs(*s.SpecSuffixHitRate-0.375) > 1e-9 {
+			t.Errorf("spec_suffix_hit_rate = %v, want 0.375", s.SpecSuffixHitRate)
+		}
+	})
+}
+
 func TestSummarizeRadiance(t *testing.T) {
 	raw := `
 vllm:num_requests_running{model_name="m",engine="0"} 1

@@ -84,6 +84,11 @@ type Stats struct {
 	VisionCalls         *float64 `json:"vision_calls_total,omitempty"`
 	VCNDecodes          *float64 `json:"vcn_decodes_total,omitempty"`
 	HTTPErrors          *float64 `json:"http_errors_total,omitempty"`
+	KFDEvictedMS        *float64 `json:"kfd_evicted_ms,omitempty"`
+	MoEOffloadVRAMMB    *float64 `json:"moe_offload_vram_mb,omitempty"`
+	MoEOffloadHits      *float64 `json:"moe_offload_hits_total,omitempty"`
+	MoEOffloadMisses    *float64 `json:"moe_offload_misses_total,omitempty"`
+	SpecSuffixHitRate   *float64 `json:"spec_suffix_hit_rate,omitempty"`
 }
 
 // Latency is one distribution of the server: the median, the 95th

@@ -31,6 +31,11 @@ const (
 	MetricHix2VisionCalls           = "hix2_vision_calls_total"
 	MetricHix2VCNDecodes            = "hix2_vcn_decodes_total"
 	MetricHix2HTTPErrors            = "hix2_http_errors_total"
+	MetricHix2KFDEvictedMS          = "hix2_kfd_evicted_ms"
+	MetricHix2MoEOffloadVRAMMB      = "hix2_moe_offload_vram_mb"
+	MetricHix2MoEOffloadHits        = "hix2_moe_offload_hits_total"
+	MetricHix2MoEOffloadMisses      = "hix2_moe_offload_misses_total"
+	MetricHix2SpecSuffixHitRate     = "hix2_spec_suffix_hit_rate"
 
 	// radiance gauges and counters (core/server/metrics.cpp).
 	MetricRadiancePrefillTPS          = "radiance:prefill_tokens_per_second"
@@ -247,6 +252,11 @@ func enrichHix2(s *Stats, m map[string]float64) {
 	s.VisionCalls = sumPtr(m, MetricHix2VisionCalls)
 	s.VCNDecodes = sumPtr(m, MetricHix2VCNDecodes)
 	s.HTTPErrors = sumPtr(m, MetricHix2HTTPErrors)
+	s.KFDEvictedMS = sumPtr(m, MetricHix2KFDEvictedMS)
+	s.MoEOffloadVRAMMB = sumPtr(m, MetricHix2MoEOffloadVRAMMB)
+	s.MoEOffloadHits = sumPtr(m, MetricHix2MoEOffloadHits)
+	s.MoEOffloadMisses = sumPtr(m, MetricHix2MoEOffloadMisses)
+	s.SpecSuffixHitRate = sumPtr(m, MetricHix2SpecSuffixHitRate)
 }
 
 func enrichLlama(s *Stats, m map[string]float64) {

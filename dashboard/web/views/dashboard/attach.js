@@ -63,6 +63,11 @@ function dashLiveFacts(eng, agg) {
       agg.megaSteps ? num(agg.megaSteps, 0) + " mega" : "",
       agg.visionCalls ? num(agg.visionCalls, 0) + " vis" : "",
       agg.vcnDecodes ? num(agg.vcnDecodes, 0) + " vcn" : "",
+      agg.kfdEvictedMS > 0 ? "kfd " + num(agg.kfdEvictedMS, 0) + " ms" : "",
+      agg.moeOffloadVRAMMB > 0 || agg.moeOffloadHits > 0 || agg.moeOffloadMisses > 0
+        ? "offload " + num(agg.moeOffloadHits || 0, 0) + "h/" + num(agg.moeOffloadMisses || 0, 0) + "m (" + num(agg.moeOffloadVRAMMB || 0, 0) + " MiB)"
+        : "",
+      agg.specSuffixHitRate > 0 ? "suffix " + num(agg.specSuffixHitRate * 100, 0) + "%" : "",
     ].filter(Boolean).join(" · ") || "–";
     return {
       source: "Live hix2 telemetry",

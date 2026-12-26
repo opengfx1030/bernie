@@ -164,11 +164,11 @@ async function viewRecipes(root) {
       });
       return h("tr", h("td", fitPill(fitStatus(r))),
         h("td", h("b", r.name || r.id), r.name && r.name !== r.id ? h("div.small.muted", r.id) : null),
-        h("td", archLabel(r)), h("td", r.description || "–"), h("td", btn));
+        h("td", r.engine || (r.entrypoint === "command" ? "command" : "vllm")), h("td", archLabel(r)), h("td", r.description || "–"), h("td", btn));
     });
     put(recipeListBox, cardHead("Recipes", "/api/recipes"),
       st.recipeErrors.length ? h("p.small.muted", st.recipeErrors.length + " recipe file(s) had load errors.") : null,
-      h("div.scroll", h("table", tableHead(["Fit", "Recipe", "Arch", "Description", "Action"]), h("tbody", rows))));
+      h("div.scroll", h("table", tableHead(["Fit", "Recipe", "Engine", "Arch", "Description", "Action"]), h("tbody", rows))));
     paintPlanControls();
   }
 
