@@ -49,6 +49,9 @@ type Record struct {
 	// attached with `bernie attach` (R29). bernie never stops a foreign
 	// server; Stop only forgets the record.
 	Foreign bool `json:"foreign,omitempty"`
+	// ServerEngine is the detected inference engine of an attached server:
+	// hix2, radiance, vllm, llama.cpp or openai.
+	ServerEngine string `json:"server_engine,omitempty"`
 	// Scheme is the scheme of an attached server: http (the default) or
 	// https.
 	Scheme string `json:"scheme,omitempty"`

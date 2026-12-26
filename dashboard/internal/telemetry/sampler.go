@@ -46,10 +46,11 @@ type document struct {
 
 // runMetrics is the live vLLM state of one run that is not exited.
 type runMetrics struct {
-	Name  string      `json:"name"`
-	URL   string      `json:"url"`
-	State string      `json:"state"`
-	Stats *vllm.Stats `json:"stats,omitempty"`
+	Name   string      `json:"name"`
+	URL    string      `json:"url"`
+	State  string      `json:"state"`
+	Engine string      `json:"engine,omitempty"`
+	Stats  *vllm.Stats `json:"stats,omitempty"`
 	// Window is what the server did in the last minute. It is absent
 	// until the sampler has read the server twice: a window needs two
 	// readings.
@@ -189,6 +190,15 @@ func (s *Sampler) Sample(ctx context.Context) []byte {
 			m.GenTokS = rate(p.gen, cur.gen, now.Sub(p.at))
 			m.PromptTokS = rate(p.prompt, cur.prompt, now.Sub(p.at))
 		}
+		if m.GenTokS == 0 && m.Stats.LiveDecodeTokS != nil && (sp.prev[m.Name].at.IsZero() || m.Stats.RequestsRunning > 0) {
+			m.GenTokS = *m.Stats.LiveDecodeTokS
+		}
+		if m.PromptTokS == 0 && m.Stats.LivePrefillTokS != nil && (sp.prev[m.Name].at.IsZero() || m.Stats.RequestsRunning > 0) {
+			m.PromptTokS = *m.Stats.LivePrefillTokS
+		}
+		if m.Engine == "" && m.Stats.Engine != "" {
+			m.Engine = m.Stats.Engine
+		}
 		sp.prev[m.Name] = cur
 	}
 	for name := range sp.prev {
@@ -245,7 +255,7 @@ func rate(prev, cur float64, dt time.Duration) float64 {
 
 func scrape(ctx context.Context, r runner.Status, w *vllm.Watcher) runMetrics {
 	u := r.URL()
-	m := runMetrics{Name: r.Name, URL: u, State: r.State}
+	m := runMetrics{Name: r.Name, URL: u, State: r.State, Engine: r.ServerEngine}
 	ctx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
 	defer cancel()
 	reading, err := w.Sample(ctx)

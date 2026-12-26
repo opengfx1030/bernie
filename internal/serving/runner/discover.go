@@ -16,66 +16,82 @@ import (
 	"github.com/opengfx1030/bernie/internal/support/execx"
 )
 
-// Found is a vLLM server that runs on this host, found by Discover (spec
-// §8.5). Run names the run that already records it; an empty Run means
+// Found is an inference server that runs on this host, found by Discover
+// (spec §8.5). Run names the run that already records it; an empty Run means
 // bernie does not know the server yet and `bernie attach URL` adds it.
 type Found struct {
 	URL       string `json:"url"`
 	Port      int    `json:"port"`
 	Model     string `json:"model,omitempty"`
-	Source    string `json:"source"` // process, docker or podman
+	Engine    string `json:"engine,omitempty"` // hix2, radiance, vllm, llama.cpp, openai
+	Source    string `json:"source"`           // process, docker, podman or port
 	PID       int    `json:"pid,omitempty"`
 	Container string `json:"container,omitempty"`
 	Healthy   bool   `json:"healthy"`
+	Metrics   bool   `json:"metrics"`
 	Run       string `json:"run,omitempty"`
 }
 
-// foundArgs are the parts of a vLLM command line that say where the
-// server listens and what it serves.
+// foundArgs are the parts of an inference server command line that say where
+// the server listens, what it serves and which engine it is.
 type foundArgs struct {
-	port  int
-	model string
+	port   int
+	model  string
+	engine string
 }
 
-// parseServe reads a vLLM command line: `vllm serve MODEL`, the
-// openai.api_server module or the cli module, with --port, --model and
-// --served-model-name. ok is false for any other command.
+// parseServe reads a server command line for vLLM, radiance, hix2 or
+// llama-server. ok is false for any other command.
 func parseServe(argv []string) (foundArgs, bool) {
-	a := foundArgs{port: 8000}
+	a := foundArgs{}
 	ok := false
+	start := 0
 	for i, arg := range argv {
+		base := filepath.Base(arg)
 		switch {
-		case filepath.Base(arg) == "vllm" && i+1 < len(argv) && argv[i+1] == "serve":
-			ok = true
+		case base == "vllm" && i+1 < len(argv) && argv[i+1] == "serve":
+			ok, a.engine, a.port, start = true, "vllm", 8000, i+2
 			if i+2 < len(argv) && !strings.HasPrefix(argv[i+2], "-") {
 				a.model = argv[i+2]
 			}
 		case strings.Contains(arg, "vllm.entrypoints.openai.api_server"):
-			ok = true
+			ok, a.engine, a.port, start = true, "vllm", 8000, i+1
 		case strings.Contains(arg, "vllm.entrypoints.cli.main") && i+1 < len(argv) && argv[i+1] == "serve":
-			ok = true
+			ok, a.engine, a.port, start = true, "vllm", 8000, i+2
 			if i+2 < len(argv) && !strings.HasPrefix(argv[i+2], "-") {
 				a.model = argv[i+2]
 			}
+		case base == "hix2" && i+1 < len(argv) && argv[i+1] == "serve":
+			ok, a.engine, a.port, start = true, "hix2", 8080, i+2
+		case base == "radiance" || base == "rad-server":
+			if i+1 < len(argv) && isNonServeSubcmd(argv[i+1]) {
+				return a, false
+			}
+			ok, a.engine, a.port, start = true, "radiance", 8000, i+1
+		case base == "llama-server":
+			ok, a.engine, a.port, start = true, "llama.cpp", 8080, i+1
+		}
+		if ok {
+			break
 		}
 	}
 	if !ok {
 		return a, false
 	}
 	served := ""
-	for i := 0; i < len(argv); i++ {
+	for i := start; i < len(argv); i++ {
 		name, val, inline := strings.Cut(argv[i], "=")
 		if !inline && i+1 < len(argv) {
 			val = argv[i+1]
 		}
 		switch name {
-		case "--port":
+		case "--port", "-p":
 			if n, err := strconv.Atoi(val); err == nil && n > 0 && n < 65536 {
 				a.port = n
 			}
-		case "--model":
+		case "--model", "-m":
 			a.model = val
-		case "--served-model-name":
+		case "--served-model-name", "--alias", "-a":
 			served = val
 		}
 	}
@@ -85,7 +101,23 @@ func parseServe(argv []string) (foundArgs, bool) {
 	return a, true
 }
 
-// scanProcesses reads <root>/proc/*/cmdline for vLLM servers.
+func isEngineBin(base string) bool {
+	switch base {
+	case "vllm", "hix2", "radiance", "rad-server", "llama-server":
+		return true
+	}
+	return false
+}
+
+func isNonServeSubcmd(s string) bool {
+	switch s {
+	case "bench", "test", "version", "help", "--help", "-h":
+		return true
+	}
+	return false
+}
+
+// scanProcesses reads <root>/proc/*/cmdline for inference servers.
 func scanProcesses(root string) []Found {
 	dirs, _ := filepath.Glob(filepath.Join(root, "proc", "[0-9]*"))
 	var out []Found
@@ -100,7 +132,7 @@ func scanProcesses(root string) []Found {
 			continue
 		}
 		pid, _ := strconv.Atoi(filepath.Base(d))
-		out = append(out, Found{Port: a.port, Model: a.model, Source: "process", PID: pid})
+		out = append(out, Found{Port: a.port, Model: a.model, Engine: a.engine, Source: "process", PID: pid})
 	}
 	return out
 }
@@ -123,9 +155,23 @@ var listContainers = func(ctx context.Context, engine string) (string, error) {
 
 var publishRE = regexp.MustCompile(`:(\d+)->(\d+)/tcp`)
 
-// scanContainers finds the containers whose image or command is vLLM. A
-// published port maps to the host; a container on the host network
-// listens on the port of its command.
+func containerPrefix(blob string) ([]string, bool) {
+	switch {
+	case strings.Contains(blob, "hix2"):
+		return []string{"hix2"}, true
+	case strings.Contains(blob, "radiance"):
+		return []string{"radiance"}, true
+	case strings.Contains(blob, "llama-server") || strings.Contains(blob, "llama.cpp"):
+		return []string{"llama-server"}, true
+	case strings.Contains(blob, "vllm"):
+		return []string{"vllm", "serve"}, true
+	}
+	return nil, false
+}
+
+// scanContainers finds the containers whose image or command is a known
+// inference server. A published port maps to the host; a container on the
+// host network listens on the port of its command.
 func scanContainers(ctx context.Context) []Found {
 	var out []Found
 	for _, engine := range []string{"docker", "podman"} {
@@ -135,11 +181,19 @@ func scanContainers(ctx context.Context) []Found {
 		}
 		for _, line := range strings.Split(text, "\n") {
 			f := strings.Split(line, "\t")
-			if len(f) < 4 || !strings.Contains(strings.ToLower(f[1]+" "+f[2]), "vllm") {
+			if len(f) < 4 {
+				continue
+			}
+			prefix, ok := containerPrefix(strings.ToLower(f[1] + " " + f[2]))
+			if !ok {
 				continue
 			}
 			cmd := strings.Fields(strings.Trim(f[2], `"`))
-			a, ok := parseServe(append([]string{"vllm", "serve"}, cmd...))
+			argv := cmd
+			if len(cmd) == 0 || !isEngineBin(filepath.Base(cmd[0])) {
+				argv = append(prefix, cmd...)
+			}
+			a, ok := parseServe(argv)
 			if !ok {
 				continue
 			}
@@ -150,16 +204,16 @@ func scanContainers(ctx context.Context) []Found {
 					break
 				}
 			}
-			out = append(out, Found{Port: port, Model: a.model, Source: engine, Container: f[0]})
+			out = append(out, Found{Port: port, Model: a.model, Engine: a.engine, Source: engine, Container: f[0]})
 		}
 	}
 	return out
 }
 
-// Discover finds the vLLM servers of this host: the processes under
-// <root>/proc and the containers of docker and podman. It only reads: it
-// starts, stops and records nothing. Every server is checked on /health of
-// 127.0.0.1 and matched with the runs bernie records.
+// Discover finds the inference servers of this host: the processes under
+// <root>/proc, the containers of docker and podman, and any OpenAI-compatible
+// server answering on a listening loopback port (spec §8.5). It only reads:
+// it starts, stops and records nothing.
 func Discover(ctx context.Context, root string) ([]Found, error) {
 	byPort := map[int]Found{}
 	for _, f := range append(scanProcesses(root), scanContainers(ctx)...) {
@@ -174,11 +228,6 @@ func Discover(ctx context.Context, root string) ([]Found, error) {
 	out := make([]Found, 0, len(byPort))
 	for _, f := range byPort {
 		f.URL = "http://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(f.Port))
-		for _, r := range runs {
-			if r.State != StateExited && r.Port == f.Port && (r.Host == "" || isLocal(r.Host)) {
-				f.Run = r.Name
-			}
-		}
 		out = append(out, f)
 	}
 	var wg sync.WaitGroup
@@ -186,10 +235,30 @@ func Discover(ctx context.Context, root string) ([]Found, error) {
 		wg.Add(1)
 		go func(f *Found) {
 			defer wg.Done()
-			f.Healthy = healthy(ctx, f.URL)
+			probeCandidate(ctx, f)
 		}(&out[i])
 	}
 	wg.Wait()
+
+	// Also probe listening loopback ports not already matched by process or
+	// container scan, so servers in other namespaces or custom launchers show up.
+	var extraPorts []int
+	for _, p := range DetectPorts(root) {
+		if _, exists := byPort[p]; !exists {
+			extraPorts = append(extraPorts, p)
+		}
+	}
+	for _, f := range detectPortsOn(ctx, extraPorts) {
+		out = append(out, f)
+	}
+
+	for i := range out {
+		for _, r := range runs {
+			if r.State != StateExited && r.Port == out[i].Port && (r.Host == "" || isLocal(r.Host)) {
+				out[i].Run = r.Name
+			}
+		}
+	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Port < out[j].Port })
 	return out, nil
 }

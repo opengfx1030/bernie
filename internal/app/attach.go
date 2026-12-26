@@ -38,6 +38,19 @@ func Attach(ctx context.Context, o AttachOptions) (*AttachResult, error) {
 	return &AttachResult{Run: rec, Note: AttachSentence(&AttachResult{Run: rec})}, nil
 }
 
+// ConnectDetected registers the engine that is already serving on this host
+// and returns it with the model it serves. A host with no running engine
+// returns nil, "", nil: the caller starts a server.
+func ConnectDetected(ctx context.Context) (*AttachResult, string, error) {
+	rec, model, err := runner.ConnectDetected(ctx, "")
+	if err != nil || rec == nil {
+		return nil, "", err
+	}
+	res := &AttachResult{Run: rec}
+	res.Note = AttachSentence(res)
+	return res, model, nil
+}
+
 // AttachSentence is the one sentence the CLI, the MCP tool and the page
 // print after an attach: what bernie did, and what it will not do.
 func AttachSentence(r *AttachResult) string {

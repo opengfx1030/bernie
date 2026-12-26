@@ -67,10 +67,11 @@ func TestAttachRegistersAForeignRun(t *testing.T) {
 }
 
 // TestAttachRefusesAServerThatFailsACheck checks that the attach is
-// refused, with the reason, when one of the three endpoints fails.
+// refused, with the reason, when /health or /v1/models fails, and that a
+// missing /metrics endpoint is allowed (e.g. llama-server without --metrics).
 func TestAttachRefusesAServerThatFailsACheck(t *testing.T) {
 	t.Setenv("BERNIE_STATE_DIR", t.TempDir())
-	for _, missing := range []string{"/health", "/metrics", "/v1/models"} {
+	for _, missing := range []string{"/health", "/v1/models"} {
 		srv := fakeVLLM(t, missing)
 		_, err := Attach(context.Background(), AttachOptions{Name: "ext", URL: srv.URL})
 		if err == nil {
@@ -79,6 +80,43 @@ func TestAttachRefusesAServerThatFailsACheck(t *testing.T) {
 		}
 		if _, statErr := os.Stat(recordPath("ext")); statErr == nil {
 			t.Errorf("the run was saved although %s failed", missing)
+		}
+	}
+	noMetrics := fakeVLLM(t, "/metrics")
+	rec, err := Attach(context.Background(), AttachOptions{Name: "nometrics", URL: noMetrics.URL})
+	if err != nil {
+		t.Fatalf("attach without /metrics failed: %v", err)
+	}
+	if rec.ServerEngine != "openai" {
+		t.Errorf("ServerEngine = %q, want openai", rec.ServerEngine)
+	}
+}
+
+// TestAttachDetectsServerEngine checks that Attach records hix2, radiance and
+// vllm from their /health and /metrics responses.
+func TestAttachDetectsServerEngine(t *testing.T) {
+	t.Setenv("BERNIE_STATE_DIR", t.TempDir())
+	cases := []struct {
+		name, health, metrics, want string
+	}{
+		{"hix2", `{"status":"ok","engine":"hix2","zero_rocm":true}`, "hix2_requests_active 0\nvllm:num_requests_running 0\n", "hix2"},
+		{"radiance", `{"status":"ok","in_flight":0,"queue_cap":64}`, "radiance:decode_tokens_total 10\nvllm:num_requests_running 0\n", "radiance"},
+		{"vllm", `{}`, "vllm:num_requests_running 0\n", "vllm"},
+		{"llama", `{"status":"ok"}`, "llamacpp:requests_processing 0\n", "llama.cpp"},
+	}
+	for _, c := range cases {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(c.health)) })
+		mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(c.metrics)) })
+		mux.HandleFunc("/v1/models", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`{"data":[{"id":"m"}]}`)) })
+		srv := httptest.NewServer(mux)
+		rec, err := Attach(context.Background(), AttachOptions{Name: c.name, URL: srv.URL})
+		srv.Close()
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if rec.ServerEngine != c.want {
+			t.Errorf("%s: ServerEngine = %q, want %q", c.name, rec.ServerEngine, c.want)
 		}
 	}
 }

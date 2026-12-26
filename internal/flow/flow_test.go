@@ -88,6 +88,9 @@ func TestUpBlockedWithoutGPUs(t *testing.T) {
 		t.Skip("host has GPUs")
 	}
 	t.Setenv("BERNIE_CONFIG_DIR", t.TempDir())
+	old := connectDetected
+	connectDetected = func(context.Context, string) (*runner.Record, string, error) { return nil, "", nil }
+	t.Cleanup(func() { connectDetected = old })
 	res, err := Up(context.Background(), UpOptions{Yes: true}, &bytes.Buffer{})
 	var b *Blocked
 	if res != nil || !errors.As(err, &b) {

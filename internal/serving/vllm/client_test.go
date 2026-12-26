@@ -82,14 +82,14 @@ func TestSummarize(t *testing.T) {
 				`vllm:spec_decode_num_accepted_tokens_total`:           150,
 				`vllm:spec_decode_num_accepted_tokens_per_pos_total{}`: 9, // different metric
 			},
-			want: vllm.Stats{RequestsRunning: 3, RequestsWaiting: 4, KVCacheUsage: 0.6,
+			want: vllm.Stats{Engine: "vllm", RequestsRunning: 3, RequestsWaiting: 4, KVCacheUsage: 0.6,
 				PromptTokens: 1000, GenerationTokens: 500, SpecDrafts: 100, SpecDraftTokens: 200,
 				SpecAcceptedTokens: 150, SpecAcceptRate: 0.75, SpecMeanAcceptLen: 2.5, Speculation: true},
 		},
 		{
 			name: "old kv gauge, no speculation",
 			m:    map[string]float64{`vllm:gpu_cache_usage_perc{model_name="a"}`: 0.4},
-			want: vllm.Stats{KVCacheUsage: 0.4},
+			want: vllm.Stats{Engine: "vllm", KVCacheUsage: 0.4},
 		},
 		{name: "empty", m: map[string]float64{}, want: vllm.Stats{}},
 	}

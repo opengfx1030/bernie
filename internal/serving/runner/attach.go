@@ -44,8 +44,8 @@ type AttachOptions struct {
 // run. The server is never started or stopped by bernie: the record
 // carries a Foreign flag and Stop only removes the record (R29).
 //
-// The probe checks /health, /metrics and /v1/models in order. Each one
-// that fails is reported; the run is registered only when all three pass.
+// The probe checks /health and /v1/models (required) and /metrics
+// (best-effort, so servers like llama-server without --metrics still attach).
 func Attach(ctx context.Context, o AttachOptions) (*Record, error) {
 	if o.Name == "" {
 		return nil, &AttachError{Reason: "name is required (--name NAME)"}
@@ -59,15 +59,22 @@ func Attach(ctx context.Context, o AttachOptions) (*Record, error) {
 	if err != nil {
 		return nil, &AttachError{Reason: "url is not a server address", Err: err}
 	}
-	if _, err := attachProbe(ctx, base, "/health"); err != nil {
+	healthBody, err := attachProbe(ctx, base, "/health")
+	if err != nil {
 		return nil, &AttachError{Reason: "/health did not answer", Err: err}
-	}
-	if _, err := attachProbe(ctx, base, "/metrics"); err != nil {
-		return nil, &AttachError{Reason: "/metrics did not answer", Err: err}
 	}
 	models, err := attachProbe(ctx, base, "/v1/models")
 	if err != nil {
 		return nil, &AttachError{Reason: "/v1/models did not answer", Err: err}
+	}
+	metricsBody, _ := attachProbe(ctx, base, "/metrics")
+	eng := fingerprintEngine(healthBody, metricsBody, nil)
+	if eng == "" && looksLikeRadianceHealth(healthBody) {
+		versionBody, _ := attachProbe(ctx, base, "/version")
+		eng = fingerprintEngine(healthBody, metricsBody, versionBody)
+	}
+	if eng == "" {
+		eng = "openai"
 	}
 	port := 0
 	if p, _ := urlPort(base); p != "" {
@@ -75,11 +82,12 @@ func Attach(ctx context.Context, o AttachOptions) (*Record, error) {
 	}
 	rec := &Record{
 		Name: o.Name, Recipe: o.Recipe, Host: attachHost(base),
-		Port:      port,
-		StartedAt: time.Now().UTC().Truncate(time.Second),
-		Foreign:   true,
-		Scheme:    attachScheme(base),
-		Model:     firstModel(models),
+		Port:         port,
+		StartedAt:    time.Now().UTC().Truncate(time.Second),
+		Foreign:      true,
+		ServerEngine: eng,
+		Scheme:       attachScheme(base),
+		Model:        firstModel(models),
 	}
 	if err := writeRecord(rec); err != nil {
 		return nil, &AttachError{Reason: "save the record", Err: err}

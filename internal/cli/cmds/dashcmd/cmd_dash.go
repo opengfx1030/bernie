@@ -122,6 +122,7 @@ func runForeground(c *cli.Context, args []string) error {
 				fmt.Fprintf(w, "It is already running (pid %d). Stop it with `bernie dash stop`.\n", st.PID)
 			})
 	}
+	connectEngine(c)
 	if *demo {
 		if os.Getenv(app.DemoEnv) == "" {
 			env, err := app.PrepareDemo()
@@ -164,6 +165,26 @@ func runForeground(c *cli.Context, args []string) error {
 	})
 }
 
+// connectEngine registers an engine that already serves this host, so the
+// page opens on it. It never blocks the dashboard: the run record appears
+// when the probe answers, and the runs poll picks it up.
+func connectEngine(c *cli.Context) {
+	if os.Getenv(app.DemoEnv) != "" {
+		return
+	}
+	go func() {
+		res, model, err := app.ConnectDetected(c.Ctx)
+		if err != nil || res == nil {
+			return
+		}
+		if model != "" {
+			fmt.Fprintf(c.Err, "bernie dashboard: connected to %s at %s (%s)\n", res.Run.Name, res.Run.URL(), model)
+		} else {
+			fmt.Fprintf(c.Err, "bernie dashboard: connected to %s at %s\n", res.Run.Name, res.Run.URL())
+		}
+	}()
+}
+
 // samePort reports whether two listen addresses ("host:port" or ":port")
 // resolve to the same TCP port. An unparsable address returns false.
 func samePort(a, b string) bool {
@@ -202,6 +223,7 @@ func runChildMode(c *cli.Context, args []string) error {
 	ctx, cancel := signal.NotifyContext(c.Ctx, syscall.SIGTERM, syscall.SIGINT)
 	defer cancel()
 	defer dashsvc.RunChildCleanup()
+	connectEngine(c)
 	if err := dashsvc.RunChild(ctx, dashsvc.ChildOptions{
 		Listen:  listen,
 		Token:   token,

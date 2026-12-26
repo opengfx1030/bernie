@@ -57,6 +57,20 @@ type Stats struct {
 	ITL   *Latency `json:"itl"`
 	E2E   *Latency `json:"e2e"`
 	Queue *Latency `json:"queue"`
+	// Engine identifies the server that emitted these metrics:
+	// hix2, radiance, llama.cpp or vllm.
+	Engine string `json:"engine,omitempty"`
+	// Engine-native rates and internals (omitempty for plain vLLM).
+	LiveDecodeTokS      *float64 `json:"live_decode_tok_s,omitempty"`
+	LivePrefillTokS     *float64 `json:"live_prefill_tok_s,omitempty"`
+	DecodeStepBestMS    *float64 `json:"decode_step_best_ms,omitempty"`
+	DecodeStepRecentMS  *float64 `json:"decode_step_recent_ms,omitempty"`
+	LinearPrefixHitRate *float64 `json:"linear_prefix_hit_rate,omitempty"`
+	PrefixEvictions     *float64 `json:"prefix_evictions_total,omitempty"`
+	KVBlocksFree        *float64 `json:"kv_blocks_free,omitempty"`
+	KVBlocksTotal       *float64 `json:"kv_blocks_total,omitempty"`
+	RadixHits           *float64 `json:"radix_hits_total,omitempty"`
+	TPWorldSize         *float64 `json:"tp_world_size,omitempty"`
 }
 
 // Latency is one distribution of the server: the median, the 95th
@@ -139,6 +153,7 @@ func Summarize(m map[string]float64) Stats {
 	s.ITL = latencyOf(hs, MetricInterTokenLatency)
 	s.E2E = latencyOf(hs, MetricE2ELatency)
 	s.Queue = latencyOf(hs, MetricQueueTime)
+	enrichEngineStats(&s, m)
 	return s
 }
 

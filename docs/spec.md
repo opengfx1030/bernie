@@ -164,6 +164,10 @@ other file, script or compose file is required.
   every step. `bernie setup report` prints the record of the run and
   `bernie setup log` the log of one step ([\u00a76.4](#64-the-run-record)).
 - `bernie up [RECIPE]` does the full path in one command:
+  0. If a run is live, or an engine answers on a loopback port, that server
+     is the connection: `up` registers it (a foreign run), starts the
+     dashboard and skips setup and serve. A `--json` document says
+     `"connected": true`.
   1. It reads the onboarding steps ([§3.3](#33-the-onboarding-checklist)). A
      blocked step (the GPUs are not usable by this user yet) stops `up` with
      the fix commands.
@@ -271,8 +275,8 @@ other file, script or compose file is required.
 | `bernie smoke [--url URL] [--model NAME]` | no | Check that the running server answers: `/health`, then one chat completion of `What is 2+2? Answer with one number.` so the model applies its chat template. The answer carries the time to the first token, the number of tokens and the output speed under `--json`; the human output prints the server, the model, the answer, the verdict of the check (`ok: contains 4` or `answered`), the TTFT and the tok/s. `--url` picks the server (default: the running run). |
 | `bernie chat [--run NAME] [--max-tokens N] "PROMPT"` | no | Send one prompt to the run (default: the run that serves) and stream the answer to stdout as it comes. The reasoning of a model that sends one goes to stderr, and so does the last line: the run, the model, the time to the first token, the tokens and the tok/s. `--json` streams nothing and prints `{"run", "model", "reply", "reasoning", "ttft_ms", "output_tokens", "tok_s"}`. A run that is not `running` ([§8.3](#83-run-record)) is refused and the exit code is not 0. |
 | `bernie connect [openai\|opencode\|openwebui] [--run NAME]` | no | Print the config an app needs to use the run: the base URL (`<run URL>/v1`) and the model name, which is the first id of the server's `/v1/models`. `openai` (the default) prints the `OPENAI_*` variables and a `curl` call, `opencode` an `opencode.json` provider, `openwebui` the variables of its OpenAI connection. stdout holds only the config, so it can be redirected into a file; where it goes is a comment on stderr. `--json` prints `{"app", "run", "base_url", "model", "where", "config"}`. It writes nothing. |
-| `bernie attach <url\|port> [--name N] [--recipe ID]` | yes | Register a vLLM server that bernie did not start, on this host or another one, as a run ([§8.4](#84-attached-servers)). |
-| `bernie attach --scan` | no | List the vLLM servers that run on this host, processes and containers, with the command that attaches each one ([§8.5](#85-servers-found-on-this-host)). |
+| `bernie attach [url\|port] [--name N] [--recipe ID]` | yes | Register an inference server that bernie did not start, on this host or another one, as a run ([§8.4](#84-attached-servers)). With no argument, it attaches the first healthy engine found on this host. |
+| `bernie attach --scan` | no | List the inference servers that run on this host (vLLM, radiance, hix2, llama.cpp or generic OpenAI-compatible servers), with the command that attaches each one ([§8.5](#85-servers-found-on-this-host)). |
 | `bernie stop [NAME]` | yes | Stop a run (the only run if NAME is absent). An attached run is only forgotten. |
 | `bernie logs [NAME] [-f] [--tail N]` | no | Show the log of a run. |
 | `bernie compose <id> [--set K=V]... [--mode M] [--name N] [--venv DIR] [--engine E] [--device-access A] [--profile P] [--no-tunableop] [--tuning] [-o FILE]` | no* | Write a `compose.yml` for the plan (*writes FILE only). |
@@ -1425,21 +1429,28 @@ name has one run. `serve` refuses a name that is not `exited`.
 
 ### 8.4 Attached servers
 
-`bernie attach` registers a vLLM server that bernie did not start as a run.
-The dashboard's Use a server that is already running form does the same
+`bernie attach` registers an inference server that bernie did not start as a
+run. The dashboard's Use a server that is already running form does the same
 through `POST /api/attach`.
 
 - The address is a URL (`http://chardis:8000`, `https://chardis.lan`) or a
-  port. A port means `http://127.0.0.1:PORT`.
+  port. A port means `http://127.0.0.1:PORT`. With no argument, the CLI
+  attaches the first healthy unattached engine found on this host.
 - The host may be another machine. Then the run shows that server: its
   state, its metrics, Chat, the smoke check, the benchmark and the app base
   URL all use it. The GPU readings stay those of this host, and the
   dashboard says so.
-- bernie checks `/health`, `/metrics` and `/v1/models` first. A server that
-  fails one is refused with the reason.
-- The record has `"foreign": true`, `"model"` (the first id of
-  `/v1/models`), and `"scheme": "https"` for an https server. bernie never starts or stops the server: `stop` only forgets the
-  record, and an attached run has no log.
+- bernie requires `/health` and `/v1/models` to answer. `/metrics` is probed
+  as best-effort so servers without Prometheus metrics (such as `llama-server`
+  without `--metrics`) still attach.
+- From `/metrics` (checking `hix2_` and `radiance:` before `vllm:`),
+  `/health`, and optionally `/version`, bernie fingerprints the engine and
+  records `"server_engine"` as `hix2`, `radiance`, `vllm`, `llama.cpp`, or
+  `openai`.
+- The record has `"foreign": true`, `"server_engine"`, `"model"` (the first
+  id of `/v1/models`), and `"scheme": "https"` for an https server. bernie
+  never starts or stops the server: `stop` only forgets the record, and an
+  attached run has no log.
 - The dashboard names an attached run after its host (`chardis` for
   `http://chardis:8000`) and `attached` for a loopback address. The CLI
   default is `attached`.
@@ -1450,29 +1461,44 @@ through `POST /api/attach`.
 
 ### 8.5 Servers found on this host
 
-A vLLM stack that runs already does not need a new setup. `bernie attach
---scan` and `GET /api/discover` find its servers; `bernie attach` (or the
-Attach button of the Dashboard) adds one as a run of §8.4.
+An inference server that runs already does not need a new setup. `bernie
+attach --scan` and `GET /api/discover` find running servers; `bernie attach`
+(or the Attach button of the Dashboard) adds one as a run of §8.4.
 
-- **Processes.** Every `<root>/proc/*/cmdline` of `vllm serve MODEL`,
-  `python -m vllm.entrypoints.openai.api_server` or `python -m
-  vllm.entrypoints.cli.main serve`. The port is `--port` (default 8000); the
-  model is `--served-model-name`, else `--model`, else the argument after
-  `serve`.
+- **Processes.** Every `<root>/proc/*/cmdline` of `vllm serve`,
+  `python -m vllm.entrypoints.openai.api_server`,
+  `python -m vllm.entrypoints.cli.main serve`, `hix2 serve`, `radiance` /
+  `rad-server`, or `llama-server`. Ports come from `--port`/`-p` (default 8000
+  for vLLM/radiance, 8080 for hix2/llama.cpp); models come from
+  `--served-model-name`/`--alias`/`-a`, else `--model`/`-m`, else the
+  argument after `serve`.
 - **Containers.** `docker ps` and `podman ps`, five seconds each: a
-  container whose image or command names vLLM. A published port maps to the
-  host port; a container on the host network listens on the port of its
-  command. A container's server is listed once, as the container.
-- Every server is checked on `http://127.0.0.1:PORT/health`. A server that a
-  run already records names that run.
+  container whose image or command names `vllm`, `radiance`, `hix2`,
+  `llama-server`, or `llama.cpp`. A published port maps to the host port; a
+  container on the host network listens on the port of its command. A
+  container's server is listed once, as the container.
+- **Port probes.** Listening loopback ports from `<root>/proc/net/tcp*` and
+  known defaults (`8000`, `8001`, `8080`, `18081`, `18094`) not matched above
+  are probed over HTTP. A port is reported with `source: "port"` only when
+  both `/health` and `/v1/models` (with at least one model) answer.
+- Every server is checked on `http://127.0.0.1:PORT/health`, `/v1/models`,
+  and best-effort `/metrics` to report `healthy`, `metrics`, and `engine`
+  (`hix2`, `radiance`, `vllm`, `llama.cpp`, or `openai`). A server that a run
+  already records names that run.
 - The scan only reads: it starts, stops and records nothing.
 
-`GET /api/discover` answers `{"servers": [{"url", "port", "model", "source",
-"pid", "container", "healthy", "run"}]}`. `source` is `process`, `docker` or
-`podman`. The Dashboard scans when the "Use a server that is already
-running" panel opens and offers an Attach button for every healthy server
-that no run records. It names the run after the container, else the last
-part of the model.
+`GET /api/discover` answers `{"servers": [{"url", "port", "model", "engine",
+"source", "pid", "container", "healthy", "metrics", "run"}]}`. `source` is
+`process`, `docker`, `podman` or `port`. The Dashboard scans when the "Use a
+server that is already running" panel opens and offers an Attach button for
+every healthy server that no run records.
+
+Prometheus scraping (`internal/serving/vllm`) prioritizes `hix2_` and
+`radiance:` metric prefixes before `vllm:`, and also reads `llamacpp:`. The
+telemetry stream reports `engine` on each run and uses engine-native rates
+(`radiance:decode_tokens_per_second`, `radiance:prefill_tokens_per_second`,
+`llamacpp:predicted_tokens_seconds`, `llamacpp:prompt_tokens_seconds`) when
+available.
 
 ## 9. Tuning
 
@@ -2400,7 +2426,7 @@ The sparklines of the last minute keep every sample.
 | GET | `/api/runs` | `ps` JSON. An exited run has `findings` ([§8.3](#83-run-record)); the Logs tab shows them next to its log. A live run has `phase` ([§5.4](#54-log-phase)); the Logs tab shows the sentence under its state badge. |
 | POST | `/api/runs` | `{"recipe": "", "set": ["K=V"], "mode": "", "name": ""}` → run record. A name that is already running answers 409 Conflict. |
 | DELETE | `/api/runs/{name}` | stop (an attached run is only forgotten) |
-| GET | `/api/discover` | the vLLM servers of this host ([§8.5](#85-servers-found-on-this-host)). Read-only. |
+| GET | `/api/discover` | the inference servers of this host ([§8.5](#85-servers-found-on-this-host)). Read-only. |
 | POST | `/api/attach` | `{"url", "name", "recipe"}` → `{"run", "note"}`: attach a running server ([§8.4](#84-attached-servers)). An empty url answers 400; a server that fails a check answers 502 with the reason. |
 | GET | `/api/runs/{name}/logs?tail=N` | Server-sent events, one line per event (`tail` default 200). Ends with an `end` or `error` event. |
 | GET | `/api/runs/{name}/log?tail=2000&level=all&info&warn&error&q=text` | the tail of the log of a run: `{name, state, total_lines, truncated, lines: [{no, level, text}]}`. Every line carries its number in the log and its level. `level` is `all` (the default), `info`, `warn` or `error`; `q` is a case-insensitive substring; `tail` is 2000 lines by default. The levels are the rules of the log doctor: a line with `ERROR`, `Traceback`, `RuntimeError`, `CUDA error` or `Error:` is an error, a line with `WARNING` or `WARN` is a warning, every other line is info. A line that a finding points at is an error. |

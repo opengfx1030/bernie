@@ -59,17 +59,38 @@ type UpOptions struct {
 
 // UpResult is the outcome of a completed Up.
 type UpResult struct {
-	Recipe  string         `json:"recipe"`
-	Mode    string         `json:"mode"`
-	Applied []string       `json:"applied_steps"`
-	Run     *runner.Record `json:"run"`
-	Healthy bool           `json:"healthy"`
-	URL     string         `json:"url"`
+	Recipe    string         `json:"recipe"`
+	Mode      string         `json:"mode"`
+	Applied   []string       `json:"applied_steps"`
+	Run       *runner.Record `json:"run"`
+	Healthy   bool           `json:"healthy"`
+	URL       string         `json:"url"`
+	Connected bool           `json:"connected,omitempty"`
 }
+
+// connectDetected returns the run of an engine that is already serving.
+// Tests replace it.
+var connectDetected = runner.ConnectDetected
 
 // Up runs the whole path of spec §3.1: doctor, setup (non-root), recipe,
 // serve, wait for health. Progress goes to log.
 func Up(ctx context.Context, o UpOptions, log io.Writer) (*UpResult, error) {
+	// 0. An engine that already answers is the connection, not a new
+	// server: register it, start the dashboard and skip setup and serve.
+	if rec, model, err := connectDetected(ctx, ""); err == nil && rec != nil {
+		res := &UpResult{Recipe: rec.Recipe, Run: rec, URL: rec.URL(), Healthy: true, Connected: true}
+		if model == "" {
+			model = "an engine"
+		}
+		fmt.Fprintf(log, "up: already serving: %s at %s (%s); setup and serve are skipped\n", rec.Name, rec.URL(), model)
+		if o.Dashboard != nil {
+			if err := o.Dashboard.Start(ctx); err != nil {
+				fmt.Fprintf(log, "up: dashboard: %v\n", err)
+			}
+		}
+		return res, nil
+	}
+
 	f, err := onboarding.Gather(ctx, onboarding.Options{
 		Venv: o.Venv, Recipe: o.Recipe, Mode: o.Mode, Sets: o.Sets, Engine: o.Engine, Name: o.Name,
 	})
