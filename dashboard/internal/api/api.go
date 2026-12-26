@@ -77,6 +77,7 @@ var routes = []struct {
 	{"POST /api/chat", (*handler).postChat},
 	{"GET /api/power", (*handler).getPower},
 	{"PUT /api/power", (*handler).putPower},
+	{"GET /api/tuning", (*handler).getTuning},
 	{"GET /api/bench", (*handler).getBench},
 	{"GET /api/bench/suites", (*handler).getBenchSuites},
 	{"GET /api/bench/compare", (*handler).getBenchCompare},
