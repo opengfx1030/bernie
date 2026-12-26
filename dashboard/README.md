@@ -105,7 +105,7 @@ Regenerate the table rows with `scripts/check-web.sh --print-globals`.
 | `dashboard/web/components/gputable.js` | `gpuValueTable` |
 | `dashboard/web/components/metrics.js` | `METRIC_HELP`, `VERDICTS`, `COMPARE_METRICS`, `benchNum`, `benchDigits`, `SPREAD_STEADY`, `cellFlags`, `verdictChip` |
 | `dashboard/web/components/timeline.js` | `TIMELINE_STATE_WORD`, `TIMELINE_MARK`, `TIMELINE_PILL`, `stepTimeline`, `stepCurrentID`, `stepRow`, `stepPill`, `stepMark`, `stepSummary`, `stepActionLabel`, `stepAction`, `stepProgressNode`, `stepBar`, `stepProblem`, `stepToggleLog` |
-| `dashboard/web/js/boot.js` | `VIEWS`, `OLD_ROUTES`, `TAB_SCRIPTS`, `TAB_CSS`, `tabReady`, `tabLoading`, `loadedScripts`, `loadScript`, `loadStyle`, `openTab`, `parseHash`, `route`, `preparePanel`, `focusSection`, `tabsKey`, `pendingG`, `shortcutsKey`, `boot` |
+| `dashboard/web/js/boot.js` | `VIEWS`, `OLD_ROUTES`, `TAB_SCRIPTS`, `TAB_CSS`, `tabReady`, `tabLoading`, `loadedScripts`, `loadScript`, `loadedStyles`, `loadStyle`, `openTab`, `parseHash`, `route`, `preparePanel`, `focusSection`, `tabsKey`, `pendingG`, `shortcutsKey`, `boot` |
 | `dashboard/web/js/core.js` | `h`, `add`, `put`, `$`, `GiB`, `bytes`, `num`, `ago`, `badge`, `sh`, `SVG_NS`, `chartSvg` |
 | `dashboard/web/js/data.js` | `HISTORY`, `RUN_POLL_MS`, `MAX_POLL_MS`, `STALE_MS`, `state`, `request`, `api`, `loadHW`, `runsOf`, `runURL`, `pushHist`, `slowAgeNote`, `openTelemetry`, `openRunLogs`, `openJobEvents`, `openBenchEvents`, `JOB_POLL_MS`, `watchBenchJob`, `apiText`, `frameJobs`, `frameHandle`, `frameFallback`, `FRAME_FALLBACK_MS`, `runFrameJobs`, `onFrame`, `frameSubs`, `onTabFrame`, `telemetryStream`, `pollTimer`, `pollDelay`, `pollCycle`, `presentTelemetry`, `setLivePaused`, `startTelemetry`, `pollRuns`, `pollCounts`, `schedulePoll`, `startPolling`, `refreshHost` |
 | `dashboard/web/js/shell.js` | `ADVANCED_KEY`, `toastTimer`, `toast`, `copyText`, `copy`, `copySource`, `tipPanel`, `tipAnchor`, `openTip`, `tooltip`, `closeTip`, `setTabCount`, `SHORTCUT_KEY`, `SHORTCUTS`, `shortcutsOn`, `setShortcuts`, `shortcutsText`, `advancedOn`, `applyAdvanced`, `toggleAdvanced`, `setRunPill`, `setPillAge`, `phaseSentence`, `demoBanner` |
@@ -124,11 +124,13 @@ Regenerate the table rows with `scripts/check-web.sh --print-globals`.
 | `dashboard/web/views/quality/quality.js` | `quality`, `qPct`, `qLabel`, `qSame`, `qScores`, `qRing`, `qHeat`, `qSpeed`, `qWhy`, `qCase`, `qReport`, `viewQuality` |
 | `dashboard/web/views/benchmark/suites.js` | `benchSuiteCells`, `benchSuiteEstS`, `benchMinutes`, `benchSuiteCard`, `benchSuiteCards`, `benchSentence`, `benchProgress`, `benchBest`, `benchSuiteOf`, `benchHistoryRow`, `benchHistory`, `benchAB`, `benchAdvanced` |
 | `dashboard/web/views/chat/chat.js` | `chatState`, `viewChat` |
-| `dashboard/web/views/dashboard/dashboard.js` | `dash`, `dashGroup`, `dashAgg`, `dashPickRun`, `dashSection`, `dashInfo`, `dashPush`, `dashSeries`, `dashLiveRun`, `dashRunStatus`, `dashPhase`, `dashLoad`, `dashUpdateSimple`, `dashHistory`, `dashWindowSeries`, `viewDashboard`, `dashSample` |
+| `dashboard/web/views/check/check.js` | `viewCheck` |
+| `dashboard/web/views/dashboard/dashboard.js` | `dash`, `dashGroup`, `dashAgg`, `dashPickRun`, `dashSection`, `dashInfo`, `dashPush`, `dashSeries`, `dashLiveRun`, `dashRunStatus`, `dashPhase`, `dashLoad`, `dashScanEngines`, `dashUpdateSimple`, `dashHistory`, `dashWindowSeries`, `viewDashboard`, `dashSample` |
 | `dashboard/web/views/dashboard/details.js` | `DASH_DETAIL_WINDOWS`, `dashDetails`, `dashLoadDetails`, `dashDetailsRead`, `dashDetailsWindow`, `dashWindowMinutes`, `dashDetailsPower`, `dashDetailsDocuments` |
 | `dashboard/web/views/dashboard/gpus.js` | `dashTile`, `dashEcc`, `dashGPUOverview`, `renderGPUs`, `dashSubscribe` |
 | `dashboard/web/views/dashboard/attach.js` | `dashAttachPanel`, `dashLiveFacts`, `dashQuickFound` |
 | `dashboard/web/views/dashboard/needed.js` | `DASH_HOST_CHECK_STEPS`, `dashHostIssues`, `dashSetupNeeded` |
+| `dashboard/web/views/dashboard/plx.js` | `dashPLXSection`, `dashFleetSection` |
 | `dashboard/web/views/dashboard/simple.js` | `dashSimpleHero`, `dashEngineConfig`, `runRemote`, `dashStopRun`, `dashMeaning`, `dashSimpleTiles`, `dashSimpleCharts`, `dashSimpleMachine`, `dashBuildSimple`, `dashSimpleConnect` |
 | `dashboard/web/views/fleet/fleet.js` | `FLEET_STATE_WORD`, `fleetStatePill`, `fleetGPUs`, `fleetRow`, `fleetShare`, `viewFleet` |
 | `dashboard/web/views/logs/advanced.js` | `logsJsonLink`, `logsAdvanced` |
@@ -137,6 +139,7 @@ Regenerate the table rows with `scripts/check-web.sh --print-globals`.
 | `dashboard/web/views/logs/logs.js` | `logsTail`, `logsRun`, `stopLogs`, `logSection`, `logRuns`, `viewLogs`, `followLogs`, `stopRun` |
 | `dashboard/web/views/logs/picker.js` | `logRunState`, `logRunPicker` |
 | `dashboard/web/views/logs/tail.js` | `LOG_MAX_LINES`, `LOG_FILTER_LEVELS`, `logCount`, `logTail` |
+| `dashboard/web/views/recipes/recipes_tab.js` | `viewRecipes` |
 | `dashboard/web/views/setup/advanced.js` | `setupAdvancedPanel`, `loadSetupAdvanced`, `setupDownloadLimit`, `setupAdvancedDocument` |
 | `dashboard/web/views/setup/chooser.js` | `setupRecipeCard`, `setupPaintRecipeList`, `setupSelectRecipe`, `setupPaintRecipeSelection` |
 | `dashboard/web/views/setup/facts.js` | `paintSetupFacts`, `setupFactList`, `setupFact`, `setupFactsFromHost`, `setupMemoryWhy`, `setupPlanSentence`, `setupModeBusy`, `paintSetupMode`, `setupLoadHW`, `setupLoadDoctorReport` |
@@ -206,21 +209,19 @@ number.
 5. Show the unit and the range of every number. Show `–` when a number is
    missing.
 
-## The nine tabs
+## The five tabs
 
-Each tab answers one question. Keep it that way.
+Each tab answers one question. Legacy hashes (`#setup`, `#topology`, `#fleet`,
+`#quality`, `#logs`, `#advanced`, `#classic`, `#bench`, `#engines`) alias into
+these five menus.
 
 | Tab | Question it answers | Data | Actions |
 |---|---|---|---|
-| Setup | Is this host ready, what do I do next, and what can it serve? | `/api/onboarding`, `/api/hw`, `/api/doctor`, `/api/recipes`, `.../plan` | run a step, start a run |
-| Dashboard | Is it serving, how fast is it, and how does an app connect? | `/api/telemetry`, `/api/hw`, `/api/runs`, `/api/glossary`, `/api/gpus/history` | copy the URL, stop the run, copy a curl or Python request |
-| Chat | What will I ask the model? | `/api/chat`, `/api/runs` | send one prompt, stop the answer |
-| Benchmark | How fast is it, and does it read the whole prompt? | `/api/bench`, `/api/bench/suites`, `.../compare`, `/api/bench/csv` | start a bench, compare two results, download a result as CSV |
-| Quality | Does it answer right, and how do saved runs compare? | `/api/eval`, `/api/eval/{id}` | pick runs to compare, open the cases of a heatmap cell or a failing family, open the cause of a case, download the cases as CSV |
-| Topology | Can the cards copy to each other? | `/api/topo`, `/api/topo/check` | check the readiness again |
-| Fleet | What do the other hosts do? | `/api/fleet`, `/api/report` | add a host, forget a host, copy the redacted report, open that host's own dashboard |
-| Logs | What is running, and why did it fail? | `/api/runs` (state, phase sentence), `.../logs` | stop, read logs, read the findings |
-| Advanced | What can I inspect and change on this host? | `/api/hw`, `/api/doctor`, `/api/power`, `/api/runs`, `/api/jobs`, `/api/telemetry` | write the power cap, re-check the host |
+| Dashboard | What is running, how fast is it, and how are the GPUs and PLX links behaving? | `/api/telemetry`, `/api/hw`, `/api/runs`, `/api/discover`, `/api/topo`, `/api/topo/check`, `/api/glossary`, `/api/gpus/history`, `/api/fleet` | scan/attach engines, copy URL, stop/detach run, inspect GPU clocks/temps & PLX P2P matrix, open Fleet |
+| Host Check | Does this machine have everything needed (ROCm, Docker, GPUs, P2P)? | `/api/onboarding`, `/api/hw`, `/api/doctor`, `/api/topo/check`, `/api/report` | re-check host, copy root fix commands, copy redacted host report |
+| Chat | Do the running endpoints answer properly? | `/api/chat`, `/api/smoke`, `/api/runs`, `/api/discover`, `/api/models` | switch target endpoint, one-click smoke test (`2+2`), attach discovered server, stream one prompt |
+| Benchmarks | How fast and accurate are the engines across suites and harnesses? | `/api/harness/*`, `/api/bench/*`, `/api/eval/*`, `/api/runs` | run external harnesses (BetterBench, LIL Bench, SpecBench, BroodBench, QualityBench), browse/compare results & SVG charts, run built-in suites & evals |
+| Recipes & Tuning | Which engine should I attach, launch, inspect or tune? | `/api/discover`, `/api/runs`, `/api/recipes`, `.../plan`, `/api/runs/{name}/logs`, `/api/power`, `/api/tuning`, `/api/doctor`, `/api/jobs` | auto-detect/attach/stop engines, preview plan & launch recipes, read logs & findings, edit power caps, inspect TunableOp profiles |
 
 The Advanced tab is the operator's console: the things about the host that
 belong to no single tab. It holds the full per-GPU sensor table (the Dashboard

@@ -13,8 +13,7 @@
 <link rel="stylesheet" href="css/components.css">
 <link rel="stylesheet" href="css/overlays.css">
 <link rel="stylesheet" href="css/views.css">
-<!-- The stylesheet of a tab that is not the first one comes with its files:
-     the manifest of js/boot.js names it. -->
+<!-- The stylesheet of each tab loads on first open via js/boot.js. -->
 <link rel="icon" href="data:,">
 </head>
 <body class="shell">
@@ -27,14 +26,10 @@
     </div>
     <nav id="tabs" class="tabs" role="tablist" aria-label="The tabs of the dashboard">
       <a id="tab-dashboard" role="tab" href="#dashboard" data-tab="dashboard" aria-controls="panel-dashboard" aria-selected="true" tabindex="0"><span class="ico" aria-hidden="true">▲</span>Dashboard<span class="tab-count" data-count="dashboard" hidden></span></a>
+      <a id="tab-check" role="tab" href="#check" data-tab="check" aria-controls="panel-check" aria-selected="false" tabindex="-1"><span class="ico" aria-hidden="true">◆</span>Host Check<span class="tab-count" data-count="check" hidden></span></a>
       <a id="tab-chat" role="tab" href="#chat" data-tab="chat" aria-controls="panel-chat" aria-selected="false" tabindex="-1"><span class="ico" aria-hidden="true">✉</span>Chat</a>
-      <a id="tab-benchmark" role="tab" href="#benchmark" data-tab="benchmark" aria-controls="panel-benchmark" aria-selected="false" tabindex="-1"><span class="ico" aria-hidden="true">■</span>Benchmark</a>
-      <a id="tab-quality" role="tab" href="#quality" data-tab="quality" aria-controls="panel-quality" aria-selected="false" tabindex="-1"><span class="ico" aria-hidden="true">✓</span>Quality</a>
-      <a id="tab-topology" role="tab" href="#topology" data-tab="topology" aria-controls="panel-topology" aria-selected="false" tabindex="-1"><span class="ico" aria-hidden="true">✚</span>GPU links<span class="tab-count" data-count="topology" hidden></span></a>
-      <a id="tab-fleet" role="tab" href="#fleet" data-tab="fleet" aria-controls="panel-fleet" aria-selected="false" tabindex="-1"><span class="ico" aria-hidden="true">▦</span>Fleet</a>
-      <a id="tab-logs" role="tab" href="#logs" data-tab="logs" aria-controls="panel-logs" aria-selected="false" tabindex="-1"><span class="ico" aria-hidden="true">≡</span>Logs</a>
-      <a id="tab-advanced" role="tab" href="#advanced" data-tab="advanced" aria-controls="panel-advanced" aria-selected="false" tabindex="-1"><span class="ico" aria-hidden="true">★</span>Tools</a>
-      <a id="tab-setup" role="tab" href="#setup" data-tab="setup" aria-controls="panel-setup" aria-selected="false" tabindex="-1"><span class="ico" aria-hidden="true">◆</span>Setup<span class="tab-count" data-count="setup" hidden></span></a>
+      <a id="tab-benchmark" role="tab" href="#benchmark" data-tab="benchmark" aria-controls="panel-benchmark" aria-selected="false" tabindex="-1"><span class="ico" aria-hidden="true">■</span>Benchmarks</a>
+      <a id="tab-recipes" role="tab" href="#recipes" data-tab="recipes" aria-controls="panel-recipes" aria-selected="false" tabindex="-1"><span class="ico" aria-hidden="true">★</span>Recipes &amp; Tuning</a>
     </nav>
     <div class="rail-foot">
       <span id="runpill" class="pill skip" role="status" title="No run is serving on this host." aria-label="idle — No run is serving on this host."><span class="pill-icon">–</span><span class="pill-word">idle</span></span>
@@ -63,15 +58,11 @@
   <main id="main" class="content" tabindex="-1">
     <div id="demo-banner" class="banner warn" role="status" hidden><strong>Demo: nothing here is real.</strong> A captured host and a fake run: no GPU of this machine is used, and nothing outside the sandbox under the user cache is touched.</div>
     <div id="livePauseNote" class="banner warn" role="status" hidden></div>
-    <section id="panel-setup" class="panel" role="tabpanel" aria-labelledby="tab-setup" data-tab-panel="setup" hidden></section>
     <section id="panel-dashboard" class="panel" role="tabpanel" aria-labelledby="tab-dashboard" data-tab-panel="dashboard" hidden></section>
+    <section id="panel-check" class="panel" role="tabpanel" aria-labelledby="tab-check" data-tab-panel="check" hidden></section>
     <section id="panel-chat" class="panel" role="tabpanel" aria-labelledby="tab-chat" data-tab-panel="chat" hidden></section>
     <section id="panel-benchmark" class="panel" role="tabpanel" aria-labelledby="tab-benchmark" data-tab-panel="benchmark" hidden></section>
-    <section id="panel-quality" class="panel" role="tabpanel" aria-labelledby="tab-quality" data-tab-panel="quality" hidden></section>
-    <section id="panel-topology" class="panel" role="tabpanel" aria-labelledby="tab-topology" data-tab-panel="topology" hidden></section>
-    <section id="panel-fleet" class="panel" role="tabpanel" aria-labelledby="tab-fleet" data-tab-panel="fleet" hidden></section>
-    <section id="panel-logs" class="panel" role="tabpanel" aria-labelledby="tab-logs" data-tab-panel="logs" hidden></section>
-    <section id="panel-advanced" class="panel advanced" role="tabpanel" aria-labelledby="tab-advanced" data-tab-panel="advanced" hidden></section>
+    <section id="panel-recipes" class="panel" role="tabpanel" aria-labelledby="tab-recipes" data-tab-panel="recipes" hidden></section>
   </main>
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 <script src="js/core.js"></script>
@@ -79,13 +70,7 @@
 <script src="components/cards.js"></script>
 <script src="js/shell.js"></script>
 <script src="js/data.js"></script>
-<script src="components/timeline.js"></script>
-<script src="views/setup/setup.js"></script>
-<script src="views/setup/headline.js"></script>
-<script src="views/setup/facts.js"></script>
-<script src="views/setup/recipes.js"></script>
 <script src="js/boot.js"></script>
-<!-- The files of the other tabs come when their tab opens for the first
-     time: the manifest of js/boot.js names them. -->
+<!-- Every tab loads its own scripts and CSS on first open via js/boot.js. -->
 </body>
 </html>

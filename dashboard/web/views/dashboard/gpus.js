@@ -84,7 +84,7 @@ function dashGPUOverview(section) {
     compact: true, controls: inspector.id,
     onInspect: () => { lost = ""; inspector.open = true; inspect(); },
   });
-  section.append(h("div.dash-gpu-heading", scope, h("a.btn.small", { href: "#topology" }, "GPU links")), plan, note, table.el, inspector);
+  section.append(h("div.dash-gpu-heading", scope, h("a.btn.small", { href: "#dashboard/topology" }, "GPU links")), plan, note, table.el, inspector);
   const api = {
     update: () => {
       const doc = dash.tele;

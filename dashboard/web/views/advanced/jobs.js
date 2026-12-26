@@ -23,7 +23,7 @@ function advJobList() {
         h("td", job.started_at ? ago(job.started_at) : "not recorded"),
         h("td.advanced-only", job.id || "–")));
       put(card, cardHead("Background work", "/api/jobs"),
-        h("p.small", failed + " failed · " + running + " in progress. Failed actions need review in Setup before retrying."),
+        h("p.small", failed + " failed · " + running + " in progress. Failed actions need review in Host Check before retrying."),
         h("div.scroll", h("table", h("thead", h("tr",
           ["Action", "State", "Progress or reason", "Started"].map((label) => h("th", { scope: "col" }, label)),
           h("th.advanced-only", { scope: "col" }, "Job ID"))), h("tbody", rows))));

@@ -9,20 +9,23 @@ async function viewChat(root) {
     "aria-label": "Your question", disabled: true,
   });
   const send = h("button.primary", { type: "button", id: "chat-send", disabled: true }, "Send prompt");
+  const smoke = h("button", { type: "button", id: "chat-smoke", disabled: true }, "Smoke test (2+2)");
   const stop = h("button", { type: "button", id: "chat-stop", hidden: true }, "Stop answer");
   const check = h("button", { type: "button" }, "Check again");
+  const serverPick = h("select", { id: "chat-server", "aria-label": "Target server", hidden: true });
+  const serverRow = h("div.row", { hidden: true }, h("label", { for: "chat-server" }, "Target server"), serverPick);
   const reasoningText = h("div");
   const reasoning = h("details.chat-reasoning", { hidden: true }, h("summary", "Model reasoning"), reasoningText);
   const reply = h("div.chat-reply");
   const metrics = h("p.chat-metrics", { role: "status", "aria-live": "polite" });
   const modelLine = h("div.chat-model");
-  const box = h("div.chat-box", modelLine, h("label", { for: "chat-prompt" }, "Your question"), prompt,
-    h("div.chat-actions", send, stop, check), h("p.small.muted", "⌘/Ctrl + Enter to send. Stop answer cancels only this response, not the model server."));
+  const box = h("div.chat-box", serverRow, modelLine, h("label", { for: "chat-prompt" }, "Your question"), prompt,
+    h("div.chat-actions", send, smoke, stop, check), h("p.small.muted", "⌘/Ctrl + Enter to send. Stop answer cancels only this response, not the model server."));
   put(root, head, box, h("div.chat-answer", reasoning, reply, metrics),
     h("p.chat-note", "A one-prompt test, not a conversation. The dashboard keeps no chat history. Use Check again after changing servers."),
     h("p.chat-note", h("a", { href: "#dashboard" }, "Model status and connection details"), " · ",
-      h("a", { href: "#logs" }, "Open Logs"), " · ", h("a", { href: "#setup" }, "Start a model")));
-  let controller = null, busy = false, ready = false;
+      h("a", { href: "#recipes/logs" }, "Open Logs"), " · ", h("a", { href: "#recipes" }, "Start a model")));
+  let controller = null, busy = false, ready = false, serverKey = "";
 
   function numbers(doc) {
     const parts = [];
@@ -82,7 +85,7 @@ async function viewChat(root) {
     const text = prompt.value.trim();
     if (!text) { prompt.focus(); return; }
     busy = true;
-    send.disabled = check.disabled = true;
+    send.disabled = smoke.disabled = check.disabled = serverPick.disabled = true;
     stop.hidden = false;
     reply.textContent = reasoningText.textContent = "";
     reasoning.hidden = true;
@@ -125,29 +128,93 @@ async function viewChat(root) {
     } finally {
       busy = false;
       controller = null;
-      send.disabled = !ready;
-      check.disabled = false;
+      send.disabled = smoke.disabled = !ready;
+      check.disabled = serverPick.disabled = false;
       stop.hidden = true;
+    }
+  }
+
+  async function smokeTest() {
+    if (busy || !ready) return;
+    busy = true;
+    send.disabled = smoke.disabled = check.disabled = serverPick.disabled = true;
+    reply.textContent = reasoningText.textContent = "";
+    reasoning.hidden = true;
+    metrics.textContent = "Running smoke test (2+2)…";
+    try {
+      const doc = await api("/api/smoke", { method: "POST", body: { run: chatState.run || "" } });
+      const ok = !!(doc && doc.ok);
+      const verdict = ok ? "Smoke test passed" : "Smoke test check failed";
+      const checkNote = doc && doc.check ? doc.check : "";
+      const stats = numbers(doc || {});
+      metrics.textContent = [verdict, checkNote, stats].filter(Boolean).join(" · ");
+      reply.textContent = (doc && doc.reply) || "The model finished without answer text.";
+    } catch (e) {
+      chatState.errors["/api/smoke"] = (e && e.message) || String(e);
+      metrics.textContent = "Smoke test failed: " + chatState.errors["/api/smoke"];
+    } finally {
+      busy = false;
+      send.disabled = smoke.disabled = !ready;
+      check.disabled = serverPick.disabled = false;
     }
   }
 
   async function loadModel() {
     if (busy) return;
     ready = false;
-    send.disabled = prompt.disabled = check.disabled = true;
+    send.disabled = smoke.disabled = prompt.disabled = check.disabled = serverPick.disabled = true;
     setHead(head, "Checking model availability", "Checking which server this one-prompt test will use.");
     modelLine.textContent = "Reading model servers…";
     try {
       const runs = runsOf(await api("/api/runs"));
       const active = runs.filter((r) => r.state !== "exited");
-      // Matches ChatTarget: the server picked on the Dashboard, else the oldest active one.
+      // Matches ChatTarget: the server picked on Dashboard or here, else the oldest active one.
       let picked = "";
       try { picked = localStorage.getItem("bernie.server") || ""; } catch (e) { /* the oldest one */ }
+      if (!picked) picked = chatState.run || "";
       const live = active.find((r) => r.name === picked) || active[0];
       chatState.run = live ? live.name : "";
+      const options = active.map((r) => {
+        const m = (r.plan && (r.plan.served_name || r.plan.model)) || r.model || "";
+        return { value: r.name, label: m && m !== r.name ? r.name + " · " + m : r.name };
+      });
+      const nextKey = options.map((o) => o.value + "=" + o.label).join("\n");
+      serverRow.hidden = serverPick.hidden = !active.length;
+      if (nextKey !== serverKey) {
+        serverKey = nextKey;
+        serverPick.replaceChildren(...options.map((o) => h("option", { value: o.value }, o.label)));
+      }
+      if (live && serverPick.value !== live.name) serverPick.value = live.name;
       if (!live) {
         setHead(head, "Start a model to chat", "No model server is active on this host.");
-        put(modelLine, emptyState("No model is available yet.", h("a", { href: "#setup" }, "Start a model in Setup"), "bernie serve <recipe>"));
+        let found = [];
+        try {
+          const disc = await api("/api/discover");
+          found = (disc && Array.isArray(disc.servers) ? disc.servers : []).filter((f) => f.healthy && !f.run);
+        } catch (e) { /* discovery is best-effort */ }
+        const attachBtns = found.map((f) => {
+          const b = h("button.small", { type: "button" }, "Attach " + [f.engine || "server", f.url].filter(Boolean).join(" · "));
+          b.addEventListener("click", async () => {
+            b.disabled = true;
+            try {
+              const fb = f.engine && f.engine !== "openai" ? f.engine : "server-" + f.port;
+              const name = (f.container || (f.model || "").split("/").pop() || fb).toLowerCase().replace(/[^a-z0-9._-]+/g, "-");
+              const res = await api("/api/attach", { method: "POST", body: { url: f.url, name: name } });
+              if (res && res.note && typeof toast === "function") toast(res.note, true);
+              chatState.run = name;
+              try { localStorage.setItem("bernie.server", name); } catch (e) { /* storage unavailable */ }
+              await loadModel();
+            } catch (err) {
+              chatState.errors["/api/attach"] = (err && err.message) || String(err);
+              metrics.textContent = "Attach failed: " + chatState.errors["/api/attach"];
+              b.disabled = false;
+            }
+          });
+          return b;
+        });
+        put(modelLine,
+          attachBtns.length ? h("div.chat-actions", h("span.small.muted", "Running on this host:"), ...attachBtns) : null,
+          emptyState("No model is available yet.", h("a", { href: "#recipes" }, "Start a model in Recipes & Tuning"), "bernie serve <recipe>"));
         return;
       }
       const phase = (live.phase || {}).id;
@@ -166,7 +233,7 @@ async function viewChat(root) {
       const plan = live.plan || {};
       const model = reported || plan.served_name || plan.model || live.model || live.recipe || live.name;
       put(modelLine, h("b", (reported ? "Model: " : "Configured model: ") + model), " · Server: " + live.name,
-        active.length > 1 ? h("p.small.muted", active.length + " servers are active. Chat uses " + live.name + ", the server picked on the Dashboard.") : null,
+        active.length > 1 ? h("p.small.muted", active.length + " servers are active. Use Target server above to switch.") : null,
         modelError ? h("p.small", "The model list could not be read: " + modelError + ". A prompt will test whether this server can answer.") : null);
       setHead(head, ready ? "Ready for a test prompt" : failed ? "The server reported a failure"
         : unresponsive ? "The server is not responding" : "The model is still starting",
@@ -178,14 +245,20 @@ async function viewChat(root) {
       setHead(head, "Model status unavailable", "The server list could not be checked; this does not mean no model is running.");
       put(modelLine, emptyState("Could not check model availability.", chatState.errors["/api/runs"] + " · Use Check again or open Dashboard.", "bernie ps"));
     } finally {
-      send.disabled = prompt.disabled = !ready;
-      check.disabled = false;
+      send.disabled = smoke.disabled = prompt.disabled = !ready;
+      check.disabled = serverPick.disabled = false;
     }
   }
 
   send.addEventListener("click", ask);
+  smoke.addEventListener("click", smokeTest);
   stop.addEventListener("click", () => { if (controller) controller.abort(); });
   check.addEventListener("click", loadModel);
+  serverPick.addEventListener("change", () => {
+    chatState.run = serverPick.value;
+    try { localStorage.setItem("bernie.server", serverPick.value); } catch (e) { /* storage unavailable */ }
+    loadModel();
+  });
   prompt.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); ask(); }
   });

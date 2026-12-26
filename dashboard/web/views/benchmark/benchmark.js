@@ -123,6 +123,9 @@ async function viewBenchmark(root) {
   const resultCard = h("div.card.bench-card");
   const compareCard = h("div.card.bench-card");
   const historyCard = h("div.card.bench-card");
+  const qualityBox = h("div");
+  const qualitySec = h("section.section", { id: "benchmark-quality", "data-section": "quality" },
+    sectionLabel("Quality evaluations"), qualityBox);
   const advanced = benchAdvanced(benchDocs);
 
   const base = h("select", { id: "bench-cmp-base" });
@@ -144,6 +147,7 @@ async function viewBenchmark(root) {
       cmpOut)),
     benchSection("The history", historyCard),
     benchSection("An A/B run", benchAB((b, c, out, btn, prog) => runAB(b, c, out, btn, prog))),
+    qualitySec,
     advanced.el);
 
   /** benchDocs reads the raw documents of the endpoints of the tab: the
@@ -341,7 +345,46 @@ async function viewBenchmark(root) {
     receiptBtn.disabled = false;
   });
 
+  async function loadQuality() {
+    try {
+      const raw = await api("/api/eval");
+      const list = (Array.isArray(raw) ? raw : []).slice().sort((a, b) => new Date(b.time) - new Date(a.time));
+      if (!list.length) {
+        put(qualityBox, h("div.card.bench-card", emptyState("No built-in eval yet.",
+          "Run QualityBench or BroodBench above, or run bernie bench eval.", "bernie bench eval --context auto")));
+        return;
+      }
+      if (typeof qReport !== "function" && typeof loadScript === "function") await loadScript("views/quality/quality.js");
+      const full = (await Promise.all(list.map((r) => api("/api/eval/" + encodeURIComponent(r.id)).catch(() => null)))).filter(Boolean);
+      if (!full.length) {
+        put(qualityBox, h("div.card.bench-card", h("p.small.muted", "Saved eval reports could not be read.")));
+        return;
+      }
+      const picked = h("select", { id: "bench-q-pick", "aria-label": "Quality evaluation report" },
+        full.map((r) => h("option", { value: r.id }, qLabel(r))));
+      const reportBox = h("div");
+      const drawReport = () => {
+        const cur = full.find((r) => r.id === picked.value) || full[0];
+        put(reportBox, ...(cur.summary || []).map((m) => qReport(cur, m)));
+      };
+      picked.addEventListener("change", drawReport);
+      const s0 = (full[0].summary || [])[0] || {};
+      const same = full.every((r) => qSame(r) === qSame(full[0]));
+      put(qualityBox,
+        h("div.card.bench-card",
+          h("p.small.muted", "Latest: " + qLabel(full[0]) + " · " + qPct(s0.graded ? s0.accuracy : null)),
+          same ? null : h("p.err", "These runs asked different things: their scores are not comparable."),
+          qScores(full),
+          full.length > 1 ? h("div.bench-pickers", h("label", { for: "bench-q-pick" }, "Inspect report"), picked) : null),
+        reportBox);
+      drawReport();
+    } catch (e) {
+      put(qualityBox, h("div.card.bench-card", benchFailed("Quality evaluations could not be loaded.", e, loadQuality)));
+    }
+  }
+
   await loadSuites();
   await loadResults();
+  loadQuality();
   if (!benchState.suite && benchState.suites.length) pickSuite(benchState.suites[0].id);
 }

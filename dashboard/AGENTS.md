@@ -350,27 +350,27 @@ for the first time (the manifest of `web/js/boot.js`).
 
 | Budget | Target | Now | Check |
 |---|---|---|---|
-| HTML + CSS + JS, uncompressed (the whole tree) | ≤ 484 KB | 476.7 KB | **[budget]** |
-| HTML file | ≤ 12 KB | 7.1 KB | **[budget]** |
+| HTML + CSS + JS, uncompressed (the whole tree) | ≤ 524 KB | 515.6 KB | **[budget]** |
+| HTML file | ≤ 12 KB | 5.4 KB | **[budget]** |
 | CSS total | ≤ 84 KB | 79.7 KB | **[budget]** |
-| JavaScript total (the nine tabs) | ≤ 396 KB | 390.0 KB | **[budget]** |
-| JavaScript on the first paint | ≤ 112 KB | 105.8 KB | **[budget]** |
+| JavaScript total (all lazy modules) | ≤ 436 KB | 430.5 KB | **[budget]** |
+| JavaScript on the first paint | ≤ 64 KB | 49.5 KB | **[budget]** |
 | CSS on the first paint | ≤ 40 KB | 37.7 KB | **[budget]** |
 | Fonts | ≤ 130 KB, ≤ 4 files, woff2, `font-display:swap`, `unicode-range` | 128.4 KB, 4 files, swap, range ✓ | **[budget]** |
-| Requests on the first paint | ≤ 24 | 22 | **[budget]** |
-| Transferred text on the first paint (gzip) | ≤ 60 KB | 49.0 KB | **[budget]** |
-| Text of the whole tree (gzip) | ≤ 172 KB | 166.8 KB | **[budget]** |
+| Requests on the first paint | ≤ 20 | 17 | **[budget]** |
+| Transferred text on the first paint (gzip) | ≤ 40 KB | 30.9 KB | **[budget]** |
+| Text of the whole tree (gzip) | ≤ 184 KB | 178.5 KB | **[budget]** |
 | Points drawn per chart | ≤ 240 | unbounded | **[review]** |
 | Pollers | 1 | 1 poller + 1 extra 1 Hz timer | **[review]** |
 | Live streams | 1 SSE at 1 Hz | 1 SSE | **[review]** |
 | Pointer target | ≥ 24×24 px (SC 2.5.8 AA) | 18×18 (info button), ≈11 px (JSON link), 20×20 (radio) | **[review]** |
 | CSP | strict, no `'unsafe-inline'` | strict, but inline styles are still used | **[lint]** |
 
-The JavaScript of the page is plain, hand-written and unminified: nine tabs
-of it are 390.0 KB. It is not one file that the reader downloads, it is
-390.0 KB of which 105.8 KB arrive with the first paint. The line that
-matters is the first paint: it is the one the reader waits for. The whole
-tree is the line that keeps the binary and the review honest.
+The JavaScript of the page is plain, hand-written and unminified: the whole
+tree holds 430.5 KB across lazy modules, of which only 49.5 KB arrive with
+the first paint (17 requests, 30.9 KB gzip). Each of the five menus loads its
+own bundle on first open. The whole tree is the line that keeps the binary
+and the review honest.
 
 The Core Web Vitals targets (LCP ≤ 2.5 s, INP ≤ 200 ms, CLS ≤ 0.1, TBT
 ≤ 200 ms, no task > 50 ms) are not measured yet; the dev-only browser

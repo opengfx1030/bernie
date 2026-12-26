@@ -2,46 +2,62 @@
 // Router and tab-asset manifest. Loaded last.
 
 const VIEWS = {
-  setup: "viewSetup",
   dashboard: "viewDashboard",
+  check: "viewCheck",
   chat: "viewChat",
   benchmark: "viewBenchmark",
-  quality: "viewQuality",
-  topology: "viewTopology",
-  fleet: "viewFleet",
-  logs: "viewLogs",
-  advanced: "viewAdvanced",
+  recipes: "viewRecipes",
 };
 
-// The old routes and where they land now.
+// Old routes and aliases mapped onto the five menus.
 const OLD_ROUTES = {
   home: ["dashboard", ""],
   overview: ["dashboard", ""],
-  recipes: ["setup", "recipes"],
   gpus: ["dashboard", "gpus"],
-  runs: ["dashboard", "runs"],
-  bench: ["benchmark", "suites"],
-  classic: ["advanced", ""],
+  runs: ["dashboard", ""],
+  topology: ["dashboard", "topology"],
+  fleet: ["dashboard", "fleet"],
+  setup: ["check", ""],
+  bench: ["benchmark", ""],
+  quality: ["benchmark", "quality"],
+  engines: ["recipes", "engines"],
+  logs: ["recipes", "logs"],
+  advanced: ["recipes", "tuning"],
+  classic: ["recipes", "tuning"],
 };
 
 /* ---------- the files of the tabs ---------- */
 
-// The first paint carries the shell and the Setup tab (see index.html). Every
-// other tab brings its own files the first time it opens: the page then holds
-// the code of the tab the reader is looking at, not the code of the four
-// tabs that are closed. The order inside a bundle is the order of
-// index.html: a file may use the ones above it.
+// Every tab brings its own files the first time it opens. The order inside a
+// bundle guarantees each script can use the helpers above it.
 const TAB_SCRIPTS = {
-  setup: [],       // the Setup tab is the first paint: index.html carries it
   dashboard: [
     "views/dashboard/needed.js",
     "components/charts.js",
     "components/gputable.js",
+    "views/topology/topology.js",
+    "views/topology/matrix.js",
+    "views/topology/links.js",
+    "views/topology/checklist.js",
+    "views/topology/advanced.js",
+    "views/fleet/fleet.js",
     "views/dashboard/dashboard.js",
     "views/dashboard/details.js",
     "views/dashboard/gpus.js",
     "views/dashboard/attach.js",
+    "views/dashboard/plx.js",
     "views/dashboard/simple.js",
+  ],
+  check: [
+    "views/advanced/console.js",
+    "views/advanced/doctor.js",
+    "views/advanced/report.js",
+    "views/topology/topology.js",
+    "views/topology/checklist.js",
+    "views/check/check.js",
+  ],
+  chat: [
+    "views/chat/chat.js",
   ],
   benchmark: [
     "components/metrics.js",
@@ -49,64 +65,39 @@ const TAB_SCRIPTS = {
     "views/benchmark/report.js",
     "views/benchmark/tools_viz.js",
     "views/benchmark/tools.js",
+    "views/quality/quality.js",
     "views/benchmark/benchmark.js",
     "views/benchmark/suites.js",
   ],
-  quality: [
-    "components/metrics.js",
-    "components/compare.js",
-    "views/benchmark/report.js",
-    "views/benchmark/tools_viz.js",
-    "views/quality/quality.js",
-  ],
-  chat: [
-    "views/chat/chat.js",
-  ],
-  topology: [
-    "views/topology/topology.js",
-    "views/topology/matrix.js",
-    "views/topology/links.js",
-    "views/topology/checklist.js",
-    "views/topology/advanced.js",
-  ],
-  fleet: [
-    "views/fleet/fleet.js",
-  ],
-  logs: [
-    "views/logs/logs.js",
+  recipes: [
+    "views/dashboard/attach.js",
     "views/logs/levels.js",
     "views/logs/picker.js",
     "views/logs/findings.js",
     "views/logs/tail.js",
     "views/logs/advanced.js",
-  ],
-  advanced: [
-    "components/gputable.js",
+    "views/logs/logs.js",
     "views/advanced/console.js",
     "views/advanced/power.js",
     "views/advanced/doctor.js",
+    "views/advanced/prefs.js",
     "views/advanced/jobs.js",
     "views/advanced/documents.js",
-    "views/advanced/prefs.js",
-    "views/advanced/report.js",
+    "views/recipes/recipes_tab.js",
   ],
 };
 
 // The stylesheets of the tabs that are not open yet.
 const TAB_CSS = {
-  setup: [],
-  dashboard: ["views/dashboard/dashboard.css", "views/dashboard/simple.css"],
-  benchmark: ["css/bench.css"],
-  quality: ["css/bench.css"],
+  dashboard: ["views/dashboard/dashboard.css", "views/dashboard/simple.css", "views/topology/topology.css", "views/fleet/fleet.css"],
+  check: ["css/advanced.css", "views/topology/topology.css"],
   chat: ["views/chat/chat.css"],
-  topology: ["views/topology/topology.css"],
-  fleet: ["views/fleet/fleet.css"],
-  logs: ["views/logs/logs.css"],
-  advanced: ["css/advanced.css"],
+  benchmark: ["css/bench.css"],
+  recipes: ["views/logs/logs.css", "css/advanced.css"],
 };
 
 // The tabs whose files are on the page.
-const tabReady = new Set(["setup"]);
+const tabReady = new Set();
 // The tabs whose files are on their way.
 const tabLoading = new Map();
 
@@ -129,9 +120,14 @@ function loadScript(src) {
   });
 }
 
-/** loadStyle adds one stylesheet of the page. A sheet that does not arrive
- *  must not stop the tab: the tab paints without it. */
+/** loadedStyles are the stylesheets loadStyle added to the page. */
+const loadedStyles = new Set();
+
+/** loadStyle adds one stylesheet of the page once. A sheet that does not
+ *  arrive must not stop the tab: the tab paints without it. */
 function loadStyle(href) {
+  if (loadedStyles.has(href)) return Promise.resolve();
+  loadedStyles.add(href);
   return new Promise((resolve) => {
     const el = document.createElement("link");
     el.rel = "stylesheet";
@@ -272,7 +268,7 @@ function shortcutsKey(ev) {
   if (!shortcutsOn()) return;
   if (pendingG) {
     pendingG = false;
-    const tab = { s: "setup", d: "dashboard", b: "benchmark", q: "quality", t: "topology", l: "logs", c: "advanced" }[k];
+    const tab = { d: "dashboard", h: "check", c: "chat", b: "benchmark", r: "recipes" }[k];
     if (tab) {
       ev.preventDefault();
       location.hash = "#" + tab;
@@ -281,7 +277,7 @@ function shortcutsKey(ev) {
   }
   if (k === "g") {
     pendingG = true;
-    toast("Now press s, d, b, t, l or c.");
+    toast("Now press d, h, c, b or r.");
     setTimeout(() => (pendingG = false), 1500);
   }
 }

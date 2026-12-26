@@ -2369,8 +2369,19 @@ Rules for responses and tokens:
   them for the rule to remove. They go through the same rule all the same, so
   a route that is added later cannot forget it.
 
-The page has nine tabs: Setup, Dashboard, Chat, Benchmark, Quality,
-Topology, Fleet, Logs and Advanced. The Quality tab is BroodBench's compare page
+The page has five menus: **Dashboard** (`#dashboard`, landing menu with GPU
+clocks/temps, live engine metrics, always-on engine discovery, inline
+PCIe/PLX & P2P links, and collapsible Fleet), **Host Check** (`#check`,
+ROCm/GPU/access/Docker/CDI/P2P readiness checklist, doctor checks and redacted
+host report), **Chat** (`#chat`, endpoint switcher, one-click smoke test,
+quick-attach and one-prompt streaming), **Benchmarks** (`#benchmark`, external
+harnesses with target-server selector/kind filter/SVG charts/comparison,
+built-in suites, and saved eval results), and **Recipes & Tuning** (`#recipes`,
+auto-detected engine attach/stop, recipe plan preview + launch, logs/findings,
+power limits, TunableOp profiles, and advanced tools). Legacy hashes (`#setup`,
+`#topology`, `#fleet`, `#quality`, `#logs`, `#advanced`, `#classic`, `#bench`,
+`#engines`) alias into these five menus. The Quality evaluation view is
+BroodBench's compare page
 over the saved results of `bernie bench eval` (`/api/eval`): the reader
 picks runs as chips (the newest by default); the page warns when they asked
 different things (version, suite, seed, contexts, temperature, repeats,
@@ -2444,6 +2455,7 @@ The sparklines of the last minute keep every sample.
 | POST | `/api/chat` | one prompt to the run that serves: `{"prompt": "", "run": ""}` → a stream of server-sent events. The events are `delta` (`{"text": ""}`) with the text of the answer, `reasoning` (`{"text": ""}`) with the reasoning of the model when it sends one, `done` (`{"ttft_ms": 0, "output_tokens": 0, "tok_s": 0}`) with the numbers of the answer and `error` (`{"error": ""}`). The target is the run named by `run` (the server the Dashboard shows) when it serves, else the first run that serves; a target that is neither a server of this host nor an attached server answers 400. Nothing serves answers 503, an empty prompt or a prompt of more than 8192 bytes answers 400, an answer that is already running answers 409, and a server that does not answer answers 502 with the reason. The request to the server ends when the page goes away. The stream ends with the `done` event and the terminator of the chunked body, in that order: a reader that reads the body to the end sees the final event and no error. The `Stop` control of the page aborts the request on purpose; that abort is the reader's own doing and is not an error of the answer. |
 | GET | `/api/power` | `tune power service status` JSON |
 | PUT | `/api/power` | `{"gpu": "all", "watts": 180}` → write the desired cap. `gpu` is `all` or a HIP index. The power service must be installed. The value is clamped to the range the cards share (spec §9.2); the answer names the cards that were clamped in `clamped`. |
+| GET | `/api/tuning` | TunableOp status (`app.TunableOpStatus("")`) and built-in profiles (`tuning.Profiles()`): `{"status", "profiles"}`. |
 | GET | `/api/bench` | `bench list` JSON |
 | GET | `/api/bench/suites` | `bench suites` JSON: the built-in suites with their digest and their groups |
 | POST | `/api/bench` | bench flags as JSON (`concurrency` is a list or `"1,8"`) → result. The target is always a loopback server of this host. One bench at a time; a second gets 409. |

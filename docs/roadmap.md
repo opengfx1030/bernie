@@ -196,8 +196,10 @@ Every item of this group has shipped.
 
 ## Dashboard status
 
-The dashboard lands on `#dashboard` and holds nine tabs (`Dashboard`, `Chat`,
-`Benchmark`, `Quality`, `GPU links`, `Fleet`, `Logs`, `Tools`, `Setup`).
+The dashboard lands on `#dashboard` and holds five menus (`Dashboard`,
+`Host Check`, `Chat`, `Benchmarks`, `Recipes & Tuning`), with hash aliases
+for all legacy routes (`#setup`, `#topology`, `#fleet`, `#quality`, `#logs`,
+`#advanced`, `#classic`, `#bench`, `#engines`).
 `dashboard/README.md` is the contract for the UI and its published globals.
 
 The design of the dashboard and parts of its markup and CSS come from

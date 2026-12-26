@@ -165,6 +165,7 @@ async function dashLoad() {
   await Promise.all([
     one("/api/hw", "hw"),
     one("/api/runs", "runs"),
+    one("/api/discover", "discovered"),
     one("/api/doctor", "doctor"),
     one("/api/onboarding", "onboarding"),
   ]);
@@ -179,9 +180,24 @@ async function dashLoad() {
   }
   if (!Array.isArray(dash.runs)) dash.runs = [];
   else state.runs = dash.runs;
-  if (!dash.runs.some((r) => r.state !== "exited")) await one("/api/discover", "discovered");
-  else dash.discovered = null;
   dashUpdateSimple();
+}
+
+async function dashScanEngines() {
+  const read = async (path, key) => {
+    try { dash[key] = await api(path); if (dash.errors) delete dash.errors[path]; }
+    catch (e) { dash[key] = null; dash.errors = dash.errors || {}; dash.errors[path] = e.message || String(e); }
+  };
+  await Promise.all([read("/api/runs", "runs"), read("/api/discover", "discovered")]);
+  if (!Array.isArray(dash.runs)) dash.runs = [];
+  else state.runs = dash.runs;
+  dashUpdateSimple();
+  const found = dash.discovered && Array.isArray(dash.discovered.servers)
+    ? dash.discovered.servers.filter((s) => s.healthy && !s.run).length : 0;
+  if (typeof toast === "function") {
+    toast(found ? found + (found === 1 ? " local engine found." : " local engines found.")
+      : "Scan complete. No unattached local engines found.", found > 0);
+  }
 }
 
 function dashUpdateSimple() {
@@ -225,6 +241,7 @@ async function viewDashboard(root) {
   await dashLoad();
   if (dash.tele) dashPush(dash.tele);
   dashBuildSimple(root);
+  if (dash.live.simple && dash.live.simple.plx) dash.live.simple.plx.load();
   await dashHistory();
   dashSubscribe();
   renderGPUs();

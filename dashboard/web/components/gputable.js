@@ -6,7 +6,7 @@ function gpuValueTable(gpus, samples, checks, options = {}) {
   const body = h("tbody");
   const columns = compact
     ? ["GPU", { label: "Activity", num: true }, { label: "VRAM used / total", num: true },
-      { label: "Temperature", num: true }, { label: "Power", num: true }, "Warnings"]
+      { label: "Temperature", num: true }, { label: "Power", num: true }, { label: "Clocks", num: true }, "Warnings"]
     : ["GPU", { label: "Load", num: true }, { label: "Memory", num: true },
       { label: "Power", num: true }, { label: "Edge", num: true },
       { label: "Junction", num: true }, { label: "Memory temp", num: true },
@@ -39,7 +39,7 @@ function gpuValueTable(gpus, samples, checks, options = {}) {
     r.cells = {};
     r.values = {};
     r.meters = {};
-    const fields = compact ? ["load", "mem", "edge", "pow", "warnings"]
+    const fields = compact ? ["load", "mem", "edge", "pow", "clocks", "warnings"]
       : ["load", "mem", "pow", "edge", "junction", "memtemp", "sclk", "mclk", "ecc"];
     r.tr = h("tr", { role: "row" }, h("th.gpu-identity", { scope: "row", role: "rowheader" }, identity));
     for (const [index, field] of fields.entries()) {
@@ -118,7 +118,19 @@ function gpuValueTable(gpus, samples, checks, options = {}) {
       }
       text(cells.pow, value(s && s.power_w, "")
         + (s && s.power_cap_w > 0 ? " / " + num(s.power_cap_w) : "") + " W");
-      text(cells.edge, value(s && s.temp_c, " °C"));
+      if (compact) {
+        const edge = value(s && s.temp_c, " °C");
+        const j = s && Number.isFinite(s.temp_junction_c) ? "j " + num(s.temp_junction_c) : null;
+        const m = s && Number.isFinite(s.temp_mem_c) ? "m " + num(s.temp_mem_c) : null;
+        const extra = [j, m].filter(Boolean).join(" / ");
+        text(cells.edge, extra ? edge + " · " + extra + " °C" : edge);
+        const sclk = s && Number.isFinite(s.sclk_mhz) ? num(s.sclk_mhz) : null;
+        const mclk = s && Number.isFinite(s.mclk_mhz) ? num(s.mclk_mhz) : null;
+        text(cells.clocks, sclk != null && mclk != null ? sclk + " / " + mclk + " MHz"
+          : sclk != null ? sclk + " MHz" : mclk != null ? mclk + " MHz" : "–");
+      } else {
+        text(cells.edge, value(s && s.temp_c, " °C"));
+      }
       const check = (nextChecks || []).find((c) => c.id === "gpu.ecc." + r.hip);
       const ecc = check && check.status || "unknown";
       const warnings = [];

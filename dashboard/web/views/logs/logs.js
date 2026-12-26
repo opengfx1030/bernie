@@ -30,7 +30,8 @@ async function viewLogs(root) {
   let runs = [];
   let headKind = "";   // the headline that owns the line under it
 
-  const rescan = h("button.primary", { type: "button", onclick: () => refresh() }, "Refresh logs");
+  const embedded = !!(root && root.classList && root.classList.contains("recipes-logs-host"));
+  const rescan = h(embedded ? "button.small" : "button.primary", { type: "button", onclick: () => refresh() }, "Refresh logs");
   const download = h("button", { type: "button", disabled: true, onclick: () => {
     if (!tail.save()) toast("There is no log to download yet.");
   } }, "Download the log");

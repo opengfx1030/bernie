@@ -10,10 +10,11 @@ function dashSimpleHero() {
   const config = dashEngineConfig();
   let lastStatus = "";
   const stop = h("button", { type: "button" }, "Stop server");
-  const start = h("a.btn.primary", { href: "#setup" }, "Start a model");
+  const start = h("a.btn.primary", { href: "#recipes" }, "Start a model");
   const chat = h("a.btn.primary", { href: "#chat" }, "Test in Chat");
   const connect = h("a.btn", { href: "#dashboard/connect" }, "Connect an app");
-  const logs = h("a.btn", { href: "#logs" }, "Open Logs");
+  const logs = h("a.btn", { href: "#recipes/logs" }, "Open Logs");
+  const scan = h("button", { type: "button" }, "Scan engines");
   const attach = dashAttachPanel();
   const quick = h("div.dash-found", { hidden: true });
   const pick = h("select.dash-pick", { "aria-label": "The server the dashboard shows" });
@@ -27,6 +28,11 @@ function dashSimpleHero() {
     stop.disabled = true;
     try { await dashStopRun(shown); } finally { stop.disabled = false; }
   });
+  scan.addEventListener("click", async () => {
+    scan.disabled = true;
+    scan.textContent = "Scanning…";
+    try { await dashScanEngines(); } finally { scan.disabled = false; scan.textContent = "Scan engines"; }
+  });
   const word = h("h1.display", "Reading model status");
   const lede = h("p.lede");
   const scope = h("p.small.muted");
@@ -38,7 +44,7 @@ function dashSimpleHero() {
   const eyebrow = h("span.eyebrow", "Inference engine");
   left.append(h("div.dash-simple-top", h("span.dash-pick-row", eyebrow, pick), statusBadge), word,
     h("div.dash-engine-identity", layout, technical), lede,
-    h("div.dash-simple-actions", start, chat, connect, logs, stop), quick, attach, scope,
+    h("div.dash-simple-actions", start, chat, connect, logs, scan, stop), quick, attach, scope,
     h("div.dash-simple-endpoint", endpointLabel, endpointCode, endpointCopy, endpointNone), metricsNote);
   const amount = h("span", "–");
   const unit = h("small.dash-hero-unit", "tokens/s");
@@ -251,20 +257,16 @@ function dashSimpleTiles() {
           if (agg.radixHits != null && agg.radixHits > 0) extra.push(num(agg.radixHits, 0) + " radix hits");
           if (agg.linearPrefixHitRate != null && agg.linearPrefixHitRate > 0) extra.push("linear " + num(agg.linearPrefixHitRate * 100, 0) + "%");
           if (agg.prefixEvictions != null && agg.prefixEvictions > 0) extra.push(num(agg.prefixEvictions, 0) + " evicted");
-          sub = agg.prefix == null
-            ? (agg.prefixKnown === false
-              ? "this server has no prefix cache"
-              : agg.statsKnown ? "No prompt processed yet" : "Waiting for live metrics")
+          sub = agg.prefix == null ? (agg.prefixKnown === false ? "this server has no prefix cache"
+            : agg.statsKnown ? "No prompt processed yet" : "Waiting for live metrics")
             : num(agg.prefixCached, 0) + " of " + num(agg.prefixQueried, 0) + " prompt tokens came from cache"
               + (extra.length ? " · " + extra.join(" · ") : "");
           max = 100;
         } else if (key === "spec") {
           tile.classList.toggle("advanced-only", !agg.specOn);
           value = agg.spec == null ? "–" : num(agg.spec, 0);
-          sub = agg.spec == null
-            ? (agg.specOn === false
-              ? "speculation is off"
-              : agg.statsKnown ? "No draft tokens yet" : "Waiting for live metrics")
+          sub = agg.spec == null ? (agg.specOn === false ? "speculation is off"
+            : agg.statsKnown ? "No draft tokens yet" : "Waiting for live metrics")
             : "drafts kept" + (agg.specMeanLen ? " · " + num(agg.specMeanLen, 2) + " tok/step" : "");
           max = 100;
         }
@@ -335,18 +337,13 @@ function dashBuildSimple(root) {
   minutes.classList.add("advanced-only");
   const gpus = dashSection("GPU overview", "gpus");
   gpus.id = "dashboard-gpus";
+  const plx = dashPLXSection();
+  const fleet = dashFleetSection();
   const bottom = h("div.dash-simple-bottom");
   const details = dashDetails();
-  put(root, needed.el, hero.el, engine, gpus, bottom, minutes, details.el);
-  const api = {
-    needed: needed,
-    hero: hero,
-    tiles: tiles,
-    charts: dashSimpleCharts(minutes),
-    gpus: dashGPUOverview(gpus),
-    connect: dashSimpleConnect(bottom),
-    machine: dashSimpleMachine(bottom),
-  };
+  put(root, needed.el, hero.el, engine, gpus, plx.el, fleet.el, bottom, minutes, details.el);
+  const api = { needed, hero, tiles, charts: dashSimpleCharts(minutes),
+    gpus: dashGPUOverview(gpus), plx, fleet, connect: dashSimpleConnect(bottom), machine: dashSimpleMachine(bottom) };
   dash.live.simple = api;
   return api;
 }
@@ -381,7 +378,7 @@ function dashSimpleConnect(section) {
     if (!endpoint.base) {
       const inspect = status.active || status.unknown;
       put(text, inspect ? "The server’s API address is unavailable. " : "Start a model to get connection details. ",
-        h("a", { href: inspect ? "#logs" : "#setup" }, inspect ? "Inspect the server in Logs" : "Open Setup"));
+        h("a", { href: inspect ? "#recipes/logs" : "#recipes" }, inspect ? "Inspect the server in Logs" : "Open Recipes & Tuning"));
       put(command, emptyState("No model API address is available.",
         "An app needs the model server’s base URL, not the dashboard URL.", inspect ? "bernie ps" : "bernie serve <recipe>"));
       return;

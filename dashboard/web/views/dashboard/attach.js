@@ -4,7 +4,7 @@
 // another host (spec §8.4, §8.5).
 
 /** dashAttachPanel is the "Use a server that is already running" panel. */
-function dashAttachPanel() {
+function dashAttachPanel(onAttach) {
   const attachURL = h("input", { inputmode: "url", placeholder: "http://chardis:8000", "aria-label": "Address of the running inference server" });
   const attachBtn = h("button", { type: "submit" }, "Attach");
   const attachForm = h("form.dash-attach-form", attachURL, attachBtn);
@@ -45,7 +45,8 @@ function dashAttachPanel() {
       toast(res.note, true);
       attachURL.value = attachURL.dataset.name = "";
       attach.open = false;
-      await dashLoad();
+      if (typeof onAttach === "function") await onAttach();
+      else if (typeof dashLoad === "function") await dashLoad();
     } catch (err) { toast("Attach failed: " + (err.message || err)); } finally { attachBtn.disabled = false; }
   });
   return attach;
@@ -97,11 +98,11 @@ function dashLiveFacts(eng, agg) {
 }
 
 function dashQuickFound(box, active) {
-  const free = !active && dash.discovered && Array.isArray(dash.discovered.servers)
+  const free = dash.discovered && Array.isArray(dash.discovered.servers)
     ? dash.discovered.servers.filter((f) => f.healthy && !f.run) : [];
   box.hidden = !free.length;
   if (!free.length) return;
-  put(box, h("span.small.muted", "Running on this host:"), ...free.map((f) => {
+  put(box, h("span.small.muted", active ? "Unattached on this host:" : "Running on this host:"), ...free.map((f) => {
     const b = h("button.small", { type: "button" }, [f.engine || "server", f.url, f.model || ""].filter(Boolean).join(" · "));
     b.addEventListener("click", async () => {
       b.disabled = true;
@@ -110,7 +111,7 @@ function dashQuickFound(box, active) {
         const name = (f.container || (f.model || "").split("/").pop() || fb).toLowerCase().replace(/[^a-z0-9._-]+/g, "-");
         const res = await api("/api/attach", { method: "POST", body: { url: f.url, name } });
         toast(res.note, true);
-        await dashLoad();
+        if (typeof dashLoad === "function") await dashLoad();
       } catch (e) { toast("Attach failed: " + (e.message || e)); b.disabled = false; }
     });
     return b;

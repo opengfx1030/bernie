@@ -162,10 +162,10 @@ func TestPayloadBudget(t *testing.T) {
 	// The numbers are honest: the next commit that breaks a line changes the
 	// doc first.
 	const htmlMax = 12 * 1024
-	const jsMax = 396 * 1024 // ~390.0 KB now: lazy-loaded external harness charts and comparison UI
+	const jsMax = 436 * 1024 // ~430.5 KB now: lazy-loaded five-menu views (check, recipes_tab, plx)
 	const cssMax = 84 * 1024 // ~79.7 KB now: the Quality tab, harness layout and Dashboard look
 	const fontsMax = 130 * 1024
-	const treeMax = 484 * 1024 // ~476.7 KB now: whole-tree html+css+js
+	const treeMax = 524 * 1024 // ~515.6 KB now: whole-tree html+css+js
 	if html > htmlMax {
 		t.Errorf("html %d > %d", html, htmlMax)
 	}
@@ -210,8 +210,8 @@ func TestGzipSizeBudget(t *testing.T) {
 		t.Fatal("no text assets measured")
 	}
 	t.Logf("text assets: raw=%d gz=%d (%.0f%%)", total, gz, 100*float64(gz)/float64(total))
-	if gz > 172*1024 {
-		t.Errorf("gzipped text assets %d > 172 KB", gz)
+	if gz > 184*1024 {
+		t.Errorf("gzipped text assets %d > 184 KB", gz)
 	}
 }
 
@@ -240,8 +240,8 @@ func TestFirstPaintRequests(t *testing.T) {
 	})
 	total := 1 + css + scripts + fonts
 	t.Logf("first paint: html=1 css=%d scripts=%d fonts=%d total=%d", css, scripts, fonts, total)
-	if total > 24 {
-		t.Errorf("first paint asks %d requests, > 24", total)
+	if total > 20 {
+		t.Errorf("first paint asks %d requests, > 20", total)
 	}
 }
 
@@ -282,9 +282,9 @@ func TestFirstPaintPayload(t *testing.T) {
 	}
 	t.Logf("first paint: js=%d (%.1f KB) css=%d (%.1f KB) gzip=%d (%.1f KB)",
 		js, float64(js)/1024, css, float64(css)/1024, gz, float64(gz)/1024)
-	const jsMax = 112 * 1024 // 105.8 KB now: glossary.js loads when the disclosure opens, steps.js loads when a step is pressed, the docs of the other tabs sit in their own lazy sheets
+	const jsMax = 64 * 1024 // 49.5 KB now: every tab lazy-loads on first open via js/boot.js
 	const cssMax = 40 * 1024
-	const gzMax = 60 * 1024
+	const gzMax = 40 * 1024
 	if js > jsMax {
 		t.Errorf("first paint javascript %d > %d", js, jsMax)
 	}

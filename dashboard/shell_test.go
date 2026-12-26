@@ -7,28 +7,32 @@ import (
 	"testing"
 )
 
-// tabOrder is the order of the rail: Dashboard (the landing tab), Chat,
-// Benchmark, Quality, Topology, Fleet, Logs, Advanced and Setup.
-var tabOrder = []string{"dashboard", "chat", "benchmark", "quality", "topology", "fleet", "logs", "advanced", "setup"}
+// tabOrder is the order of the rail: Dashboard (the landing tab), Host Check,
+// Chat, Benchmarks and Recipes & Tuning.
+var tabOrder = []string{"dashboard", "check", "chat", "benchmark", "recipes"}
 
-// tabFiles are the files the manifest of js/boot.js names for the tabs that
-// are not the first paint.
+// tabFiles are key lazy-loaded assets referenced by the manifest in js/boot.js.
 var tabFiles = []string{
-	"views/chat/chat.js",
-	"views/chat/chat.css",
-	"views/fleet/fleet.js",
-	"views/quality/quality.js",
-	"views/topology/topology.js",
+	"views/dashboard/plx.js",
 	"views/topology/matrix.js",
 	"views/topology/links.js",
 	"views/topology/checklist.js",
 	"views/topology/advanced.js",
 	"views/topology/topology.css",
+	"views/fleet/fleet.js",
+	"views/check/check.js",
+	"views/chat/chat.js",
+	"views/chat/chat.css",
+	"views/benchmark/tools.js",
+	"views/benchmark/tools_viz.js",
+	"views/quality/quality.js",
+	"views/recipes/recipes_tab.js",
+	"views/logs/logs.js",
+	"views/advanced/power.js",
 }
 
-// The rail holds the nine tabs in the order of the design, and the page
-// holds one panel for each of them.
-func TestTheRailHoldsTheNineTabs(t *testing.T) {
+// The rail holds the five tabs in order, and the page holds one panel for each.
+func TestTheRailHoldsTheFiveTabs(t *testing.T) {
 	h := newServer(Options{Listen: "127.0.0.1:7860"}).handler()
 	w := do(t, h, "GET", "/", map[string]string{"Host": "127.0.0.1:7860"})
 	if w.Code != http.StatusOK {
@@ -51,9 +55,7 @@ func TestTheRailHoldsTheNineTabs(t *testing.T) {
 	}
 }
 
-// The manifest names the files of the tabs and the server serves them: a
-// file the manifest names and the server does not serve leaves the tab
-// empty.
+// The manifest names the files of the tabs and the server serves them.
 func TestTheShellServesTheFilesOfTheTabs(t *testing.T) {
 	h := newServer(Options{Listen: "127.0.0.1:7860"}).handler()
 	boot := do(t, h, "GET", "/js/boot.js", map[string]string{"Host": "127.0.0.1:7860"})
@@ -72,9 +74,7 @@ func TestTheShellServesTheFilesOfTheTabs(t *testing.T) {
 	}
 }
 
-// Every rail tab has a panel, a route, a script bundle and a row in the
-// README. A tab that misses one of them opens empty or disappears from the
-// documentation without a tab-by-tab smoke noticing.
+// Every rail tab has a panel, a route, a script bundle and a row in the README.
 func TestEveryRailTabHasItsContract(t *testing.T) {
 	h := newServer(Options{Listen: "127.0.0.1:7860"}).handler()
 	page := do(t, h, "GET", "/", map[string]string{"Host": "127.0.0.1:7860"})
@@ -84,14 +84,12 @@ func TestEveryRailTabHasItsContract(t *testing.T) {
 		t.Fatalf("read README.md: %v", err)
 	}
 	views := map[string]string{
-		"setup": "viewSetup", "dashboard": "viewDashboard", "chat": "viewChat",
-		"benchmark": "viewBenchmark", "quality": "viewQuality", "topology": "viewTopology", "fleet": "viewFleet",
-		"logs": "viewLogs", "advanced": "viewAdvanced",
+		"dashboard": "viewDashboard", "check": "viewCheck", "chat": "viewChat",
+		"benchmark": "viewBenchmark", "recipes": "viewRecipes",
 	}
 	labels := map[string]string{
-		"setup": "Setup", "dashboard": "Dashboard", "chat": "Chat",
-		"benchmark": "Benchmark", "quality": "Quality", "topology": "Topology", "fleet": "Fleet",
-		"logs": "Logs", "advanced": "Advanced",
+		"dashboard": "Dashboard", "check": "Host Check", "chat": "Chat",
+		"benchmark": "Benchmarks", "recipes": "Recipes & Tuning",
 	}
 	for _, tab := range tabOrder {
 		t.Run(tab, func(t *testing.T) {
@@ -111,41 +109,27 @@ func TestEveryRailTabHasItsContract(t *testing.T) {
 	}
 }
 
-// The old alias of the topology is gone: #topology opens the Topology tab.
-func TestTheTopologyAliasIsGone(t *testing.T) {
+// Legacy hashes route cleanly onto the five consolidated menus.
+func TestOldRoutesAliasToFiveTabs(t *testing.T) {
 	h := newServer(Options{Listen: "127.0.0.1:7860"}).handler()
 	boot := do(t, h, "GET", "/js/boot.js", map[string]string{"Host": "127.0.0.1:7860"})
 	body := boot.Body.String()
-	if !strings.Contains(body, `topology: "viewTopology"`) {
-		t.Error("the manifest does not name the view of the Topology tab")
-	}
-	if strings.Contains(body, `topology: ["dashboard", "topology"]`) {
-		t.Error("the old alias #topology still opens the Dashboard tab")
+	for _, want := range []string{
+		`topology: ["dashboard", "topology"]`,
+		`fleet: ["dashboard", "fleet"]`,
+		`setup: ["check", ""]`,
+		`quality: ["benchmark", "quality"]`,
+		`logs: ["recipes", "logs"]`,
+		`advanced: ["recipes", "tuning"]`,
+		`classic: ["recipes", "tuning"]`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("OLD_ROUTES missing %s", want)
+		}
 	}
 }
 
-// No tab is planned any more: the Chat tab and the Fleet tab both ship.
-func TestNoTabIsPlanned(t *testing.T) {
-	h := newServer(Options{Listen: "127.0.0.1:7860"}).handler()
-	w := do(t, h, "GET", "/", map[string]string{"Host": "127.0.0.1:7860"})
-	body := w.Body.String()
-	for _, tab := range []string{"chat", "fleet"} {
-		entry := railEntry(body, tab)
-		if entry == "" {
-			t.Fatalf("the rail has no %s tab", tab)
-		}
-		if strings.Contains(entry, "tab-planned") || strings.Contains(entry, "soon-note") {
-			t.Errorf("the %s tab is still marked as planned: %s", tab, entry)
-		}
-	}
-	if strings.Contains(body, "soon-note") {
-		t.Error("the rail still carries the planned note")
-	}
-}
-
-// The theme of the page is a three-state control in words: Auto (the page
-// follows the system), Dark and Light. The palette is set before the first
-// paint, so the page never shows the other one for a moment.
+// The theme of the page is a three-state control in words: Auto, Dark and Light.
 func TestTheThemeHasThreeChoicesInWords(t *testing.T) {
 	h := newServer(Options{Listen: "127.0.0.1:7860"}).handler()
 	w := do(t, h, "GET", "/", map[string]string{"Host": "127.0.0.1:7860"})
@@ -169,8 +153,6 @@ func TestTheThemeHasThreeChoicesInWords(t *testing.T) {
 	if !strings.Contains(page, `id="themeLive"`) || !strings.Contains(page, `aria-live="polite"`) {
 		t.Error("the theme choice is not announced")
 	}
-	// The palette is set before the first paint: the theme script is in the
-	// head, before the stylesheets.
 	end := strings.Index(page, "</head>")
 	if end < 0 {
 		t.Fatal("the page has no head")
@@ -192,17 +174,4 @@ func TestTheThemeHasThreeChoicesInWords(t *testing.T) {
 			t.Errorf("js/theme.js does not hold %q", want)
 		}
 	}
-}
-
-// railEntry returns the rail entry of one tab.
-func railEntry(body, tab string) string {
-	at := strings.Index(body, `data-tab="`+tab+`"`)
-	if at < 0 {
-		return ""
-	}
-	end := strings.Index(body[at:], "</a>")
-	if end < 0 {
-		return ""
-	}
-	return body[at : at+end]
 }

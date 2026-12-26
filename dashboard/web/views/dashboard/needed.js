@@ -13,7 +13,7 @@ function dashSetupNeeded() {
   const lede = h("p.lede");
   const list = h("div.needs-you-list");
   const recheck = h("button", { type: "button" }, "Re-check host");
-  el.append(sectionLabel("ROCm & host check"), lede, list, h("div.needs-you-foot", recheck, h("a", { href: "#setup" }, "Full setup page")));
+  el.append(sectionLabel("ROCm & host check"), lede, list, h("div.needs-you-foot", recheck, h("a", { href: "#check" }, "Full host check")));
   recheck.addEventListener("click", refresh);
 
   function update() {
@@ -24,7 +24,7 @@ function dashSetupNeeded() {
       el.hidden = false;
       lede.textContent = "The host ROCm checklist could not be read. Re-check the host.";
       put(list, h("div.needs-you-item", h("p.needs-you-summary", err)));
-      recheck.className = "primary";
+      recheck.className = "";
       return;
     }
     if (!missing.length) { el.hidden = true; return; }

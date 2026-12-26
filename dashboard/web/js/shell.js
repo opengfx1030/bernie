@@ -172,13 +172,11 @@ const SHORTCUT_KEY = "bernie.shortcuts";
 const SHORTCUTS = [
   ["Arrow keys", "move between the tabs"],
   ["Home and End", "the first and the last tab"],
-  ["g then s", "the Setup tab"],
   ["g then d", "the Dashboard tab"],
-  ["g then b", "the Benchmark tab"],
-  ["g then q", "the Quality tab"],
-  ["g then t", "the GPU links tab"],
-  ["g then l", "the Logs tab"],
-  ["g then c", "the Tools tab"],
+  ["g then h", "the Host Check tab"],
+  ["g then c", "the Chat tab"],
+  ["g then b", "the Benchmarks tab"],
+  ["g then r", "the Recipes & Tuning tab"],
 ];
 
 /** shortcutsOn says whether the letter shortcuts are on. They are off until
