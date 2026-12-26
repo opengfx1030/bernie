@@ -5,7 +5,9 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
+	"time"
 )
 
 func TestListWithUserOverrideAndCustomTool(t *testing.T) {
@@ -122,5 +124,188 @@ printf '{"specbench":{"coding":[{"server_decode_tok_s":88,"acceptance_rate":0.75
 	}
 	if runs, _ := ListRuns(); len(runs) != 0 {
 		t.Fatalf("expected empty list after delete, got %+v", runs)
+	}
+}
+
+func TestQualityBenchDefinition(t *testing.T) {
+	t.Setenv("BERNIE_CONFIG_DIR", t.TempDir())
+	oldLook := lookPath
+	t.Cleanup(func() { lookPath = oldLook })
+	lookPath = func(bin string) string {
+		if bin == "L80" {
+			return "/usr/local/bin/L80"
+		}
+		return ""
+	}
+	tool, err := GetTool(context.Background(), "qualitybench")
+	if err != nil {
+		t.Fatalf("GetTool(qualitybench): %v", err)
+	}
+	wantCmd := []string{"L80", "qualitybench", "--endpoint", "{url}", "--model", "{model}", "--out", "{out}", "--no-publish", "--yes"}
+	if !slices.Equal(tool.Command, wantCmd) {
+		t.Errorf("Command = %v, want %v", tool.Command, wantCmd)
+	}
+	if !slices.Equal(tool.QuickArgs, []string{"--quick"}) {
+		t.Errorf("QuickArgs = %v, want [--quick]", tool.QuickArgs)
+	}
+	if tool.OutputMode != "file" || tool.Parser != "qualitybench" || !tool.Available {
+		t.Errorf("qualitybench = %+v", tool)
+	}
+}
+
+func TestParseResultQualityBench(t *testing.T) {
+	t.Run("object tasks fractions", func(t *testing.T) {
+		doc := `{"qualitybench_version":"1.0","tasks":{"mmlu":{"accuracy":0.82,"passed":41,"total":50},"humaneval":{"pass_rate":0.6}}}`
+		s := ParseResult("", []byte(doc))
+		if s == nil || s.Format != "qualitybench" {
+			t.Fatalf("summary = %+v", s)
+		}
+		if s.AccuracyPct == nil || math.Abs(*s.AccuracyPct-71.0) > 1e-9 {
+			t.Fatalf("AccuracyPct = %v, want 71.0", s.AccuracyPct)
+		}
+		if len(s.Rows) != 2 || s.Rows[0].Group != "task/humaneval" || s.Rows[0].Extra != "60.0%" {
+			t.Errorf("row[0] = %+v", s.Rows)
+		}
+		if s.Rows[1].Group != "task/mmlu" || s.Rows[1].Extra != "41/50 (82.0%)" {
+			t.Errorf("row[1] = %+v", s.Rows[1])
+		}
+		if s.Headline != "71.0% accuracy" {
+			t.Errorf("Headline = %q", s.Headline)
+		}
+	})
+
+	t.Run("array tasks percents and top-level overall_accuracy", func(t *testing.T) {
+		doc := `{"overall_accuracy":88.5,"tasks":[{"name":"arc","score":90},{"task":"hellaswag","passed":17,"total":20}]}`
+		s := ParseResult("", []byte(doc))
+		if s == nil || s.Format != "qualitybench" {
+			t.Fatalf("summary = %+v", s)
+		}
+		if s.AccuracyPct == nil || math.Abs(*s.AccuracyPct-88.5) > 1e-9 {
+			t.Fatalf("AccuracyPct = %v, want 88.5", s.AccuracyPct)
+		}
+		if len(s.Rows) != 2 || s.Rows[0].Group != "task/arc" || s.Rows[0].Extra != "90.0%" {
+			t.Errorf("row[0] = %+v", s.Rows)
+		}
+		if s.Rows[1].Group != "task/hellaswag" || s.Rows[1].Extra != "17/20 (85.0%)" {
+			t.Errorf("row[1] = %+v", s.Rows[1])
+		}
+	})
+
+	t.Run("explicit parser top-level score fraction", func(t *testing.T) {
+		doc := `{"score":0.75}`
+		s := ParseResult("qualitybench", []byte(doc))
+		if s == nil || s.Format != "qualitybench" || s.AccuracyPct == nil || math.Abs(*s.AccuracyPct-75.0) > 1e-9 {
+			t.Fatalf("summary = %+v", s)
+		}
+	})
+
+	t.Run("empty payload falls back to generic", func(t *testing.T) {
+		s := ParseResult("qualitybench", []byte(`{"tasks":{}}`))
+		if s == nil || s.Format != "generic" {
+			t.Fatalf("expected generic fallback, got %+v", s)
+		}
+	})
+}
+
+func TestCompareRuns(t *testing.T) {
+	now := time.Now().UTC()
+	makeRun := func(id, tool, model string, s *Summary) *RunRecord {
+		return &RunRecord{ID: id, Tool: tool, Model: model, StartedAt: now, Summary: s}
+	}
+
+	if _, err := CompareRuns(nil, makeRun("b", "t", "m", &Summary{})); err == nil {
+		t.Fatal("expected error for nil base run")
+	}
+	if _, err := CompareRuns(makeRun("a", "t", "m", nil), makeRun("b", "t", "m", &Summary{})); err == nil {
+		t.Fatal("expected error for nil base summary")
+	}
+	if _, err := CompareRuns(makeRun("a", "t", "m", &Summary{}), makeRun("b", "t", "m", nil)); err == nil {
+		t.Fatal("expected error for nil cand summary")
+	}
+
+	a := makeRun("r1", "betterbench", "model-a", &Summary{
+		Headline:       "100.0 tok/s c=1",
+		DecodeC1TokS:   fptr(100.0),
+		PeakAggTokS:    fptr(100.0),
+		PrefillMaxTokS: fptr(1000.0),
+		TTFTP50MS:      fptr(200.0),
+		SpecAcceptPct:  fptr(50.0),
+		Rows: []MetricRow{
+			{Group: "decode/chat", DecodeTokS: fptr(100.0), TTFTMS: fptr(200.0)},
+			{Group: "decode/code", DecodeTokS: fptr(80.0)},
+		},
+	})
+	b := makeRun("r2", "betterbench", "model-a", &Summary{
+		Headline:       "102.0 tok/s c=1",
+		DecodeC1TokS:   fptr(102.0),  // +2.0% exact boundary -> better
+		PeakAggTokS:    fptr(101.99), // +1.99% inside noise band -> same
+		PrefillMaxTokS: fptr(980.0),  // -2.0% exact boundary -> worse
+		TTFTP50MS:      fptr(190.0),  // -5.0% lower is better -> better
+		AccuracyPct:    fptr(85.0),   // missing in base -> na
+		Rows: []MetricRow{
+			{Group: "decode/code", DecodeTokS: fptr(80.0)},
+			{Group: "decode/math", DecodeTokS: fptr(90.0)},
+			{Group: "decode/chat", DecodeTokS: fptr(110.0), TTFTMS: fptr(220.0)}, // +10% TTFT -> worse
+		},
+	})
+
+	cmp, err := CompareRuns(a, b)
+	if err != nil {
+		t.Fatalf("CompareRuns: %v", err)
+	}
+	if !cmp.SameTool || len(cmp.Warnings) != 0 {
+		t.Errorf("SameTool=%v Warnings=%v", cmp.SameTool, cmp.Warnings)
+	}
+	byKey := map[string]MetricDelta{}
+	for _, h := range cmp.Headlines {
+		byKey[h.Metric] = h
+	}
+	wantVerdict := map[string]string{
+		"decode_c1_tok_s":   "better",
+		"peak_agg_tok_s":    "same",
+		"prefill_max_tok_s": "worse",
+		"ttft_p50_ms":       "better",
+		"spec_accept_pct":   "na",
+		"accuracy_pct":      "na",
+	}
+	for k, want := range wantVerdict {
+		got, ok := byKey[k]
+		if !ok {
+			t.Errorf("missing headline %q", k)
+			continue
+		}
+		if got.Verdict != want {
+			t.Errorf("headline %s verdict = %q, want %q (pct=%v)", k, got.Verdict, want, got.PctChange)
+		}
+	}
+	// Deterministic row order: a's order then unseen from b.
+	wantOrder := []string{"decode/chat", "decode/code", "decode/math"}
+	if len(cmp.Rows) != len(wantOrder) {
+		t.Fatalf("rows len = %d, want %d", len(cmp.Rows), len(wantOrder))
+	}
+	for i, w := range wantOrder {
+		if cmp.Rows[i].Group != w {
+			t.Errorf("row[%d].Group = %q, want %q", i, cmp.Rows[i].Group, w)
+		}
+	}
+	if cmp.Rows[0].TTFT == nil || cmp.Rows[0].TTFT.Verdict != "worse" {
+		t.Errorf("chat TTFT = %+v, want worse", cmp.Rows[0].TTFT)
+	}
+	if cmp.Rows[2].Decode == nil || cmp.Rows[2].Decode.Verdict != "na" {
+		t.Errorf("math Decode = %+v, want na", cmp.Rows[2].Decode)
+	}
+
+	// Cross-tool and cross-model warnings.
+	c := makeRun("r3", "lil-bench", "model-b", &Summary{DecodeC1TokS: fptr(0.0)})
+	d := makeRun("r4", "specbench", "model-c", &Summary{DecodeC1TokS: fptr(10.0)})
+	wcmp, err := CompareRuns(c, d)
+	if err != nil {
+		t.Fatalf("CompareRuns cross: %v", err)
+	}
+	if wcmp.SameTool || len(wcmp.Warnings) != 2 {
+		t.Errorf("SameTool=%v Warnings=%v, want false and 2 warnings", wcmp.SameTool, wcmp.Warnings)
+	}
+	if wcmp.Headlines[0].Verdict != "better" || wcmp.Headlines[0].PctChange != nil {
+		t.Errorf("zero base delta = %+v, want better with nil pct_change", wcmp.Headlines[0])
 	}
 }

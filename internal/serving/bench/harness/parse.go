@@ -87,27 +87,27 @@ func ParseResult(parser string, data []byte) *Summary {
 			format = "specbench"
 		case probe["summary"] != nil && probe["cases"] != nil:
 			format = "broodbench"
+		case isQualityBench(probe):
+			format = "qualitybench"
 		default:
 			format = "generic"
 		}
 	}
+	var s *Summary
 	switch format {
 	case "betterbench":
-		if s := parseBetterBench(data); s != nil {
-			return s
-		}
+		s = parseBetterBench(data)
 	case "lil-bench":
-		if s := parseLILBench(data); s != nil {
-			return s
-		}
+		s = parseLILBench(data)
 	case "specbench":
-		if s := parseSpecBench(data); s != nil {
-			return s
-		}
+		s = parseSpecBench(data)
 	case "broodbench":
-		if s := parseBroodBench(data); s != nil {
-			return s
-		}
+		s = parseBroodBench(data)
+	case "qualitybench":
+		s = parseQualityBench(data)
+	}
+	if s != nil {
+		return s
 	}
 	return &Summary{Format: "generic", Headline: "JSON result saved"}
 }

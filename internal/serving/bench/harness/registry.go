@@ -30,7 +30,7 @@ type Tool struct {
 	OutputMode  string   `json:"output_mode,omitempty" yaml:"output_mode,omitempty"` // file or stdout
 	FallbackOut string   `json:"-" yaml:"fallback_output_mode,omitempty"`
 	InstallHint string   `json:"install_hint,omitempty" yaml:"install_hint,omitempty"`
-	Parser      string   `json:"parser,omitempty" yaml:"parser,omitempty"` // betterbench, lil-bench, specbench, broodbench, generic
+	Parser      string   `json:"parser,omitempty" yaml:"parser,omitempty"` // betterbench, lil-bench, specbench, broodbench, qualitybench, generic
 	Available   bool     `json:"available" yaml:"-"`
 	ResolvedBin string   `json:"resolved_bin,omitempty" yaml:"-"`
 	Source      string   `json:"source,omitempty" yaml:"-"` // builtin or user
@@ -97,11 +97,11 @@ func builtinTools() []Tool {
 			Name:        "QualityBench",
 			Kind:        "quality",
 			Description: "Paired quality evaluation via L80 qualitybench.",
-			Command:     []string{"L80", "qualitybench", "--endpoint", "{url}", "--model", "{model}", "--dry-run"},
+			Command:     []string{"L80", "qualitybench", "--endpoint", "{url}", "--model", "{model}", "--out", "{out}", "--no-publish", "--yes"},
 			QuickArgs:   []string{"--quick"},
-			OutputMode:  "stdout",
+			OutputMode:  "file",
 			InstallHint: "Install L80 (https://launch80.com)",
-			Parser:      "generic",
+			Parser:      "qualitybench",
 			Source:      "builtin",
 		},
 	}

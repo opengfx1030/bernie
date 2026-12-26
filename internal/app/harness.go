@@ -40,6 +40,22 @@ func HarnessDelete(id string) (string, error) {
 	return harness.Delete(id)
 }
 
+// HarnessCompare compares two stored benchmark harness runs.
+func HarnessCompare(aID, bID string) (*harness.Comparison, error) {
+	a, err := harness.GetRun(aID)
+	if err != nil {
+		return nil, err
+	}
+	b, err := harness.GetRun(bID)
+	if err != nil {
+		return nil, err
+	}
+	if a.ID == b.ID {
+		return nil, fmt.Errorf("cannot compare run %q with itself", a.ID)
+	}
+	return harness.CompareRuns(a, b)
+}
+
 // ErrHarnessUnavailable means the requested tool is known but not installed.
 type ErrHarnessUnavailable struct{ Tool harness.Tool }
 

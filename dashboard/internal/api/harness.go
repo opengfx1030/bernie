@@ -101,3 +101,27 @@ func (h *handler) deleteBenchRun(w http.ResponseWriter, r *http.Request) {
 	}
 	httpjson.Write(w, http.StatusOK, map[string]string{"deleted": id})
 }
+
+// GET /api/harness/compare?a=<id>&b=<id> — compare two stored harness runs.
+func (h *handler) getBenchCompareRuns(w http.ResponseWriter, r *http.Request) {
+	a := r.URL.Query().Get("a")
+	b := r.URL.Query().Get("b")
+	if a == "" || b == "" {
+		httpjson.Error(w, http.StatusBadRequest, "query params a and b are required")
+		return
+	}
+	if a == b {
+		httpjson.Error(w, http.StatusBadRequest, "query params a and b must differ")
+		return
+	}
+	cmp, err := app.HarnessCompare(a, b)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, harness.ErrRunNotFound) {
+			status = http.StatusNotFound
+		}
+		httpjson.Error(w, status, err.Error())
+		return
+	}
+	httpjson.Write(w, http.StatusOK, cmp)
+}

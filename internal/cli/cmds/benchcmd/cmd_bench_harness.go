@@ -77,7 +77,7 @@ func benchRunCommand() *cli.Command {
 func benchRunsCommand() *cli.Command {
 	cmd := &cli.Command{
 		Name:    "runs",
-		Summary: "List, inspect or delete stored external benchmark runs",
+		Summary: "List, inspect, compare or delete stored external benchmark runs",
 	}
 	cmd.Run = func(c *cli.Context, args []string) error {
 		if _, err := cli.Parse(c.Flags(cmd), args); err != nil {
@@ -161,8 +161,92 @@ func benchRunsCommand() *cli.Command {
 		})
 	}
 
-	cmd.Subs = []*cli.Command{show, logs, del}
+	compare := &cli.Command{Name: "compare", Summary: "Compare two stored harness runs", Usage: "<base-id> <cand-id>"}
+	compare.Run = func(c *cli.Context, args []string) error {
+		pos, err := cli.Parse(c.Flags(compare), args)
+		if err != nil {
+			return err
+		}
+		if len(pos) != 2 {
+			return cli.Usagef("bench runs compare needs two run ids: <base-id> <cand-id>")
+		}
+		cmp, err := app.HarnessCompare(pos[0], pos[1])
+		if err != nil {
+			return err
+		}
+		return c.Emit(cmp, func(w io.Writer) { printHarnessComparison(w, cmp) })
+	}
+
+	cmd.Subs = []*cli.Command{show, logs, del, compare}
 	return cmd
+}
+
+func printHarnessComparison(w io.Writer, cmp *harness.Comparison) {
+	fmt.Fprintf(w, "base     %s (%s", cmp.Base.ID, cmp.Base.Tool)
+	if cmp.Base.Model != "" {
+		fmt.Fprintf(w, ", %s", cmp.Base.Model)
+	}
+	fmt.Fprintln(w, ")")
+	fmt.Fprintf(w, "cand     %s (%s", cmp.Cand.ID, cmp.Cand.Tool)
+	if cmp.Cand.Model != "" {
+		fmt.Fprintf(w, ", %s", cmp.Cand.Model)
+	}
+	fmt.Fprintln(w, ")")
+	for _, warn := range cmp.Warnings {
+		fmt.Fprintf(w, "warning  %s\n", warn)
+	}
+	if len(cmp.Headlines) > 0 {
+		fmt.Fprintln(w)
+		tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(tw, "METRIC\tBASE\tCAND\tDELTA\tPCT\tVERDICT")
+		for _, h := range cmp.Headlines {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
+				h.Label, fmtOpt(h.Base, "%.1f"), fmtOpt(h.Cand, "%.1f"),
+				fmtSignedOpt(h.Delta, "%.1f"), fmtPctOpt(h.PctChange), h.Verdict)
+		}
+		tw.Flush()
+	}
+	if len(cmp.Rows) > 0 {
+		fmt.Fprintln(w)
+		tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(tw, "GROUP\tDECODE\tAGG\tPREFILL\tTTFT_MS\tACCEPT%")
+		for _, row := range cmp.Rows {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
+				row.Group, fmtRowDelta(row.Decode, "%.1f"), fmtRowDelta(row.Agg, "%.1f"),
+				fmtRowDelta(row.Prefill, "%.0f"), fmtRowDelta(row.TTFT, "%.1f"), fmtRowDelta(row.Accept, "%.1f"))
+		}
+		tw.Flush()
+	}
+}
+
+func fmtSignedOpt(p *float64, format string) string {
+	if p == nil {
+		return "-"
+	}
+	if *p > 0 {
+		return "+" + fmt.Sprintf(format, *p)
+	}
+	return fmt.Sprintf(format, *p)
+}
+
+func fmtPctOpt(p *float64) string {
+	if p == nil {
+		return "-"
+	}
+	return fmt.Sprintf("%+.1f%%", *p)
+}
+
+func fmtRowDelta(d *harness.MetricDelta, format string) string {
+	if d == nil {
+		return "-"
+	}
+	if d.Base == nil || d.Cand == nil {
+		return fmt.Sprintf("%s->%s", fmtOpt(d.Base, format), fmtOpt(d.Cand, format))
+	}
+	if d.PctChange != nil {
+		return fmt.Sprintf("%s->%s (%+.1f%% %s)", fmtOpt(d.Base, format), fmtOpt(d.Cand, format), *d.PctChange, d.Verdict)
+	}
+	return fmt.Sprintf("%s->%s (%s)", fmtOpt(d.Base, format), fmtOpt(d.Cand, format), d.Verdict)
 }
 
 func printHarnessRecord(w io.Writer, r *harness.RunRecord) {

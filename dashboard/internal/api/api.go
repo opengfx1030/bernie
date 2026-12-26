@@ -82,6 +82,7 @@ var routes = []struct {
 	{"GET /api/bench/compare", (*handler).getBenchCompare},
 	{"GET /api/bench/csv", (*handler).getBenchCSV},
 	{"GET /api/harness/tools", (*handler).getBenchTools},
+	{"GET /api/harness/compare", (*handler).getBenchCompareRuns},
 	{"GET /api/harness/runs", (*handler).getBenchRuns},
 	{"POST /api/harness/runs", (*handler).postBenchRuns},
 	{"GET /api/harness/runs/{id}", (*handler).getBenchRun},
