@@ -350,25 +350,25 @@ for the first time (the manifest of `web/js/boot.js`).
 
 | Budget | Target | Now | Check |
 |---|---|---|---|
-| HTML + CSS + JS, uncompressed (the whole tree) | ≤ 524 KB | 515.6 KB | **[budget]** |
+| HTML + CSS + JS, uncompressed (the whole tree) | ≤ 428 KB | 419.9 KB | **[budget]** |
 | HTML file | ≤ 12 KB | 5.4 KB | **[budget]** |
 | CSS total | ≤ 84 KB | 79.7 KB | **[budget]** |
-| JavaScript total (all lazy modules) | ≤ 436 KB | 430.5 KB | **[budget]** |
-| JavaScript on the first paint | ≤ 64 KB | 49.5 KB | **[budget]** |
+| JavaScript total (all lazy modules) | ≤ 342 KB | 334.8 KB | **[budget]** |
+| JavaScript on the first paint | ≤ 64 KB | 49.7 KB | **[budget]** |
 | CSS on the first paint | ≤ 40 KB | 37.7 KB | **[budget]** |
 | Fonts | ≤ 130 KB, ≤ 4 files, woff2, `font-display:swap`, `unicode-range` | 128.4 KB, 4 files, swap, range ✓ | **[budget]** |
 | Requests on the first paint | ≤ 20 | 17 | **[budget]** |
-| Transferred text on the first paint (gzip) | ≤ 40 KB | 30.9 KB | **[budget]** |
-| Text of the whole tree (gzip) | ≤ 184 KB | 178.5 KB | **[budget]** |
+| Transferred text on the first paint (gzip) | ≤ 40 KB | 31.0 KB | **[budget]** |
+| Text of the whole tree (gzip) | ≤ 154 KB | 147.6 KB | **[budget]** |
 | Points drawn per chart | ≤ 240 | unbounded | **[review]** |
-| Pollers | 1 | 1 poller + 1 extra 1 Hz timer | **[review]** |
+| Pollers | 1 | 1 poller | **[review]** |
 | Live streams | 1 SSE at 1 Hz | 1 SSE | **[review]** |
 | Pointer target | ≥ 24×24 px (SC 2.5.8 AA) | 18×18 (info button), ≈11 px (JSON link), 20×20 (radio) | **[review]** |
 | CSP | strict, no `'unsafe-inline'` | strict, but inline styles are still used | **[lint]** |
 
 The JavaScript of the page is plain, hand-written and unminified: the whole
-tree holds 430.5 KB across lazy modules, of which only 49.5 KB arrive with
-the first paint (17 requests, 30.9 KB gzip). Each of the five menus loads its
+tree holds 334.8 KB across lazy modules, of which only 49.7 KB arrive with
+the first paint (17 requests, 31.0 KB gzip). Each of the five menus loads its
 own bundle on first open. The whole tree is the line that keeps the binary
 and the review honest.
 

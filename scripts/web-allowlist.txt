@@ -7,7 +7,6 @@ dashboard/web/js/boot.js	the router clears the pending keyboard-shortcut hint af
 dashboard/web/js/shell.js	the shell owns the one UI timer for the copy-button feedback
 dashboard/web/views/logs/tail.js	the Logs tail owns the timers that clear a search highlight and release a downloaded file
 dashboard/web/views/chat/chat.js	the Chat tab owns the one streaming request of the answer: it reads the reply as it comes
-dashboard/web/views/setup/steps.js	the setup ticker is the 1 Hz refresh of the elapsed time of a long-running install step (causal-conv1d, vllm) so the page does not freeze between events
 
 # Oversized-file allowlist.
 #

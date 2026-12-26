@@ -73,8 +73,8 @@ the readiness callback.
 | `web/js/shell.js` | The page-wide controls: the toast, the copy handler, the Advanced panels, the run status pill and the tab counts |
 | `web/js/data.js` | The only place that fetches: `api()`, `apiText()`, the shared state, the SSE streams and the one poller |
 | `web/js/boot.js` | The router, the old-hash aliases, the keyboard shortcuts and the manifest of the files of a tab. Loaded last. |
-| `web/components/` | The shared widgets: cards, command block, charts, metrics, comparison, step timeline |
-| `web/views/<tab>/` | One file per concern of a tab: `viewSetup`, `viewDashboard`, `viewChat`, `viewBenchmark`, `viewQuality`, `viewTopology`, `viewFleet`, `viewLogs`, `viewAdvanced` |
+| `web/components/` | The shared widgets: cards, command block, charts, metrics, comparison, GPU table |
+| `web/views/<tab>/` | One file per concern of a tab: `viewDashboard`, `viewCheck`, `viewChat`, `viewBenchmark`, `viewRecipes` |
 | `web/views/topology/topology.css` | The Topology tab only: the matrix, the legend, the tree and the checklist |
 | `web/views/chat/chat.css` | The Chat tab only: the prompt box, the answer and the numbers of the answer |
 | `web/views/fleet/fleet.css` | The Fleet tab only: the rows of the other hosts and the form that adds one |
@@ -83,7 +83,7 @@ the readiness callback.
 | `web/css/layout.css` | The shell, the rail, the grids and the state headline |
 | `web/css/components.css` | The buttons, the pills, the cards, the tables, the meters, the tiles and the states every card can be in |
 | `web/css/overlays.css` | The toast, the tooltip and the spinner: the parts of the page that come and go |
-| `web/css/views.css` | The parts that belong to one tab: the step timeline, the recipes, the doctor, the logs, the tiles and the rings |
+| `web/css/views.css` | The parts that belong to one tab: the recipes, the doctor, the logs, the tiles and the rings |
 | `web/css/bench.css` | The Benchmark tab only |
 | `web/css/advanced.css` | The Advanced tab only: the doctor report of the console and the raw documents |
 | `dashboard_test.go` | API, auth and stream tests |
@@ -104,7 +104,6 @@ Regenerate the table rows with `scripts/check-web.sh --print-globals`.
 | `dashboard/web/components/compare.js` | `NO_VERDICT`, `svgEl`, `compareCellName`, `compareSpread`, `compareBandText`, `compareSpreadText`, `compareChipText`, `compareChipWidth`, `compareChip`, `compareBlock`, `compareScale`, `compareTable`, `compareChart` |
 | `dashboard/web/components/gputable.js` | `gpuValueTable` |
 | `dashboard/web/components/metrics.js` | `METRIC_HELP`, `VERDICTS`, `COMPARE_METRICS`, `benchNum`, `benchDigits`, `SPREAD_STEADY`, `cellFlags`, `verdictChip` |
-| `dashboard/web/components/timeline.js` | `TIMELINE_STATE_WORD`, `TIMELINE_MARK`, `TIMELINE_PILL`, `stepTimeline`, `stepCurrentID`, `stepRow`, `stepPill`, `stepMark`, `stepSummary`, `stepActionLabel`, `stepAction`, `stepProgressNode`, `stepBar`, `stepProblem`, `stepToggleLog` |
 | `dashboard/web/js/boot.js` | `VIEWS`, `OLD_ROUTES`, `TAB_SCRIPTS`, `TAB_CSS`, `tabReady`, `tabLoading`, `loadedScripts`, `loadScript`, `loadedStyles`, `loadStyle`, `openTab`, `parseHash`, `route`, `preparePanel`, `focusSection`, `tabsKey`, `pendingG`, `shortcutsKey`, `boot` |
 | `dashboard/web/js/core.js` | `h`, `add`, `put`, `$`, `GiB`, `bytes`, `num`, `ago`, `badge`, `sh`, `SVG_NS`, `chartSvg` |
 | `dashboard/web/js/data.js` | `HISTORY`, `RUN_POLL_MS`, `MAX_POLL_MS`, `STALE_MS`, `state`, `request`, `api`, `loadHW`, `runsOf`, `runURL`, `pushHist`, `slowAgeNote`, `openTelemetry`, `openRunLogs`, `openJobEvents`, `openBenchEvents`, `JOB_POLL_MS`, `watchBenchJob`, `apiText`, `frameJobs`, `frameHandle`, `frameFallback`, `FRAME_FALLBACK_MS`, `runFrameJobs`, `onFrame`, `frameSubs`, `onTabFrame`, `telemetryStream`, `pollTimer`, `pollDelay`, `pollCycle`, `presentTelemetry`, `setLivePaused`, `startTelemetry`, `pollRuns`, `pollCounts`, `schedulePoll`, `startPolling`, `refreshHost` |
@@ -140,18 +139,6 @@ Regenerate the table rows with `scripts/check-web.sh --print-globals`.
 | `dashboard/web/views/logs/picker.js` | `logRunState`, `logRunPicker` |
 | `dashboard/web/views/logs/tail.js` | `LOG_MAX_LINES`, `LOG_FILTER_LEVELS`, `logCount`, `logTail` |
 | `dashboard/web/views/recipes/recipes_tab.js` | `viewRecipes` |
-| `dashboard/web/views/setup/advanced.js` | `setupAdvancedPanel`, `loadSetupAdvanced`, `setupDownloadLimit`, `setupAdvancedDocument` |
-| `dashboard/web/views/setup/chooser.js` | `setupRecipeCard`, `setupPaintRecipeList`, `setupSelectRecipe`, `setupPaintRecipeSelection` |
-| `dashboard/web/views/setup/facts.js` | `paintSetupFacts`, `setupFactList`, `setupFact`, `setupFactsFromHost`, `setupMemoryWhy`, `setupPlanSentence`, `setupModeBusy`, `paintSetupMode`, `setupLoadHW`, `setupLoadDoctorReport` |
-| `dashboard/web/views/setup/glossary.js` | `paintSetupGlossary` |
-| `dashboard/web/views/setup/headline.js` | `setupHeadline`, `setupServerEndpoint`, `setupHeadActions`, `setupCurrentStep`, `setupStartStep`, `setupExplainWait`, `setupWaitSentence`, `pathSteps`, `setupRootCommand`, `setupCopyNextCommand`, `setupCopyText`, `startSetupServer`, `focusSetupStep`, `focusSetupDoctor`, `focusSetupVerify`, `setupShowDetails` |
-| `dashboard/web/views/setup/launch-disclosure.js` | `setupPlanLaunchDisclosure` |
-| `dashboard/web/views/setup/needs-you.js` | `paintSetupNeedsYouRender`, `setupNeedsYouItem` |
-| `dashboard/web/views/setup/path.js` | `setupPathLoaded`, `setupRunPath`, `setupStopPath`, `setupAttachPath`, `setupRunRows`, `setupRunRow`, `setupRunRowDuration`, `setupRunStepStart`, `setupPaintRunRows`, `setupPaintPath`, `setupPythonEnv`, `setupVerifyAgain` |
-| `dashboard/web/views/setup/plan-adjust.js` | `setupPlanAdjustBody`, `setupPlanGPUSelector`, `setupPlanGPUSelected`, `setupApplyGPUSelection`, `setupClearGPUSelection`, `setupSaveDefaultNote`, `setupSaveDefaultMode` |
-| `dashboard/web/views/setup/recipes.js` | `loadSetupRecipes`, `setupRecipeOrder`, `setupRecipeError`, `setupRecommendedCard`, `setupRecommendedRecipe`, `setupFitStatus`, `setupFitLine`, `loadSetupPlan`, `setupEnsurePrefs`, `setupRecipe`, `setupPlanView`, `setupPlanLaunchBox`, `setupPlanCommand`, `setupQuote`, `setupPlanSettings`, `setupPlanAdjustments`, `setupPlanOverrides`, `setupPlanCommonOverrides`, `setupSetValue`, `setupApplyOverrides`, `setupPlanAdjust`, `setupPlanSaveDefaultButton`, `setupPlanSaveDefaultClick`, `setupSwitchMode`, `startSetupRecipe`, `paintSetupRecipeHint`, `setupRecommendationWhy`, `setupRecipeNote`, `setupRecipeLabel` |
-| `dashboard/web/views/setup/setup.js` | `SETUP_EXTRA_STEPS`, `SETUP_SMOKE_ENABLED`, `setupProgress`, `setupLogs`, `setupStreams`, `setupJobRead`, `setupState`, `viewSetup`, `setupEnsureModule`, `setupStartPath`, `loadSetupDocument`, `paintSetupHead`, `paintSetupStale`, `paintSetupError`, `paintSetupTimeline`, `paintSetupNeedsYou`, `setupStepLink`, `setupStepNote`, `setupEstimateNote`, `loadSetupDoctor`, `setupDoctorFinding`, `setupVerifyBox`, `setupServerRunning`, `setupServerServing`, `setupAskServer` |
-| `dashboard/web/views/setup/steps.js` | `runSetupStep`, `followSetupJob`, `loadSetupJobProgress`, `setupJobStart`, `setupApplyJob`, `setupApplyJobProgress`, `setupProgressPercent`, `setupProgressSentence`, `setupProgressDetail`, `setupElapsed`, `setupElapsedText`, `setupLiveDetail`, `setupRate`, `setupDuration`, `setupStartTicker`, `setupStopTicker`, `setupTick`, `setupTicker`, `attachSetupJobs`, `attachSetupJob`, `paintSetupProgress`, `setupPaintLog`, `setupLastOutput`, `setupStopJob`, `setupRefreshRun`, `setupStopStreams` |
 | `dashboard/web/views/topology/advanced.js` | `topoBandwidth`, `topoAdvanced` |
 | `dashboard/web/views/topology/checklist.js` | `topoChecklist` |
 | `dashboard/web/views/topology/links.js` | `topoLegend`, `topoTree` |
