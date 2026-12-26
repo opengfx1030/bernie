@@ -1061,7 +1061,9 @@ description: One paragraph. What, why, validated where.
 status: validated               # validated | experimental | reference
 priority: 30                    # higher wins among recipes that fit (used by `up`); default 0
 tags: [qwen, moe, mtp]
-entrypoint: cli                 # cli = `vllm serve` (default); api = openai.api_server (as validated by the fork)
+entrypoint: cli                 # cli = `vllm serve` (default); api = openai.api_server; command = run `command` directly
+engine: hix2                    # optional: vllm | hix2 | radiance | llama.cpp (native non-vLLM recipes)
+command: [hix2, serve]          # optional: command prefix; when set, no Python venv is required and args render without a positional model prefix
 
 model:
   source: wtdcode/Qwen3.8-Flash-Next-AWQ-W4A16   # HF repo id or absolute path
@@ -2585,6 +2587,10 @@ window, because nothing can be measured across a restart.
 | `speculation` | true/false | the server publishes the counters of the speculative decoding |
 | `spec_mean_accept_len` | tokens | the mean tokens written per draft step |
 | `ttft`, `itl`, `e2e`, `queue` | seconds | the latencies the server measured: `ttft` is the time to the first token, `itl` the time between two tokens, `e2e` the time of the whole request, `queue` the wait in the queue |
+| `kfd_evicted_ms` | ms | `hix2` cumulative KFD eviction time (`hix2_kfd_evicted_ms`) |
+| `moe_offload_vram_mb` | MiB | `hix2` MoE offload VRAM footprint (`hix2_moe_offload_vram_mb`) |
+| `moe_offload_hits_total`, `moe_offload_misses_total` | count | `hix2` MoE offload cache hits and misses |
+| `spec_suffix_hit_rate` | fraction (0..1) | `hix2` suffix speculative decoding hit rate (`hix2_spec_suffix_hit_rate`) |
 
 A latency holds `p50`, `p95`, `mean` and `count`, the number of
 observations behind the numbers. A percentile is the upper bound of the
@@ -2733,11 +2739,15 @@ Secrets are redacted ([§13.7](#137-untrusted-content)).
 | `recipe_show` | `recipe show` | `id` |
 | `recipe_plan` | `recipe plan` | the launch flags: `id`, `set`, `mode`, `name`, `venv`, `engine`, `device_access`, `profile`, `no_tunableop`, `tuning` |
 | `ps` | `ps` | none |
+| `discover` | `attach --scan` | none |
 | `logs` | none (text) | `name`, `tail` (1 to 10000, default 100) |
 | `bench_list` | `bench list` | none |
 | `bench_show` | `bench show` | `id` |
 | `bench_suites` | `bench suites` | none |
 | `bench_compare` | `bench compare` | `a`, `b` (two saved result ids) |
+| `harness_tools` | `bench tools` | none |
+| `harness_runs` | `bench runs` | none |
+| `harness_compare` | `bench runs compare` | `a`, `b` (two stored harness run ids) |
 | `tunableop_status` | `tune tunableop status` | `venv` |
 | `power_status` | `tune power service status` | none |
 | `onboarding_status` | `status --steps` (the `onboarding` field of `status --json`) | `venv` |

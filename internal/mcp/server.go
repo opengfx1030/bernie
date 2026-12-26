@@ -72,6 +72,7 @@ func New(o Options) *Server {
 	s := &Server{o: o, tokens: tokenStore{dir: filepath.Join(dir, "tokens")}, audit: &auditLog{path: filepath.Join(dir, "audit.jsonl")}, benchJobs: job.NewStore()}
 	s.srv = sdk.NewServer(&sdk.Implementation{Name: "bernie", Version: o.Version}, &sdk.ServerOptions{Instructions: instructions})
 	registerRead(s)
+	registerHarnessRead(s)
 	registerWrite(s)
 	registerDashTools(s)
 	registerSetupTools(s)
