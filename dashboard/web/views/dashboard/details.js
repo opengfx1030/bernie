@@ -53,6 +53,7 @@ function dashDetailsWindow() {
   const note = h("p.small.muted");
   const chart = areaChart([], { title: "Average GPU activity", unit: "%", windowMinutes: 5,
     hint: "Load history needs measured GPU samples; missing readings stay gaps." });
+  const runsBox = h("div.dash-details-runs", { hidden: true });
   let win = "5m";
   const buttons = {};
   for (const w of DASH_DETAIL_WINDOWS) {
@@ -73,6 +74,7 @@ function dashDetailsWindow() {
     } catch (e) {
       put(note, "The history could not be read: " + (e.message || e));
       chart.update([], dashWindowMinutes(win));
+      runsBox.hidden = true;
       return;
     }
     const series = (doc && doc.series) || [];
@@ -86,9 +88,35 @@ function dashDetailsWindow() {
     chart.update(dashGroup(mean, doc && doc.interval_s), minutes);
     put(note, mean.some((v) => v != null)
       ? "Last " + ((doc && doc.window) || win) + ", sampled every " + ((doc && doc.interval_s) || "–") + " s. Average activity across GPUs."
-      : "No GPU activity readings are available for this window. Check Setup if no GPU is visible.");
+      : "No GPU activity readings are available for this window. Check Host Check if no GPU is visible.");
+    const runHistory = doc && Array.isArray(doc.runs) ? doc.runs.filter(Boolean) : [];
+    runsBox.hidden = !runHistory.length;
+    if (runHistory.length) {
+      const rows = runHistory.map((r) => {
+        const eng = typeof dashEngineLabel === "function" ? dashEngineLabel(r.engine || "") : (r.engine || "Inference engine");
+        const src = r.discovered ? (r.source || "auto-detected") : (r.source || "managed");
+        const vals = Array.isArray(r.gen_tok_s) ? r.gen_tok_s.filter((v) => v != null && isFinite(v)) : [];
+        const lastTok = vals.length ? num(vals[vals.length - 1]) + " tok/s" : "–";
+        const peakTok = vals.length ? num(Math.max(...vals)) + " tok/s" : "–";
+        return h("tr", h("td", eng), h("td", r.name || "–"), h("td", src),
+          h("td.num", lastTok), h("td.num", peakTok));
+      });
+      const charts = runHistory.map((r) => {
+        const eng = typeof dashEngineLabel === "function" ? dashEngineLabel(r.engine || "") : (r.engine || "Inference engine");
+        const c = areaChart([], { title: (r.name || eng) + " · " + eng + " · tok/s", unit: "tok/s", windowMinutes: minutes,
+          hint: "Missing readings stay gaps before the run started." });
+        c.update(dashGroup(Array.isArray(r.gen_tok_s) ? r.gen_tok_s : [], doc && doc.interval_s), minutes);
+        return c;
+      });
+      put(runsBox,
+        h("div.scroll", h("table",
+          tableCaption("Per-engine throughput · last " + ((doc && doc.window) || win)),
+          tableHead(["Engine", "Run", "Source", { label: "Last", num: true }, { label: "Peak", num: true }]),
+          h("tbody", rows))),
+        h("div.dash-details-runs-charts", charts));
+    }
   };
-  put(card, cardHead("GPU activity history", "/api/gpus/history"), seg, note, chart);
+  put(card, cardHead("GPU activity history", "/api/gpus/history"), seg, note, chart, runsBox);
   paint();
   return card;
 }

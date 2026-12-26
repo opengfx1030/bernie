@@ -169,14 +169,15 @@ why:
 A recipe can launch a non-vLLM inference server directly using `engine`,
 `entrypoint: command`, and `command`:
 
-- `engine` accepts `vllm`, `hix2`, `radiance`, or `llama.cpp`.
+- `engine` accepts `vllm`, `hix2`, `radiance`, `strata`, `tensorfold`, or
+  `llama.cpp`.
 - `command` is a non-empty list of strings (executable and fixed prefix
   arguments). `${NAME}` interpolation works inside `command` entries.
 - When `command` is set, `entrypoint` defaults to `command`. Setting
   `entrypoint` to `cli` or `api` with `command` fails validation.
 - Setting `entrypoint: command` without `command` also fails validation.
 
-Built-in starter recipes live under `recipes/engines/`. All three declare
+Built-in starter recipes live under `recipes/engines/`. All five declare
 `status: reference`, `requires.arch: [gfx1030, gfx1100]`, `gpus: 1`,
 `vram_gib: 16`, `ram_gib: 16`, and a required path input `MODEL_PATH`:
 
@@ -184,6 +185,8 @@ Built-in starter recipes live under `recipes/engines/`. All three declare
 |---|---|---|---|
 | `hix2-serve` | `engines/hix2-serve.yaml` | `hix2` | `["hix2", "serve"]` |
 | `radiance-serve` | `engines/radiance-serve.yaml` | `radiance` | `["radiance-server"]` |
+| `strata-serve` | `engines/strata-serve.yaml` | `strata` | `["strata"]` |
+| `tensorfold-serve` | `engines/tensorfold-serve.yaml` | `tensorfold` | `["tensorfold", "serve"]` |
 | `llamacpp-serve` | `engines/llamacpp-serve.yaml` | `llama.cpp` | `["llama-server"]` |
 
 Example:

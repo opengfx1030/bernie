@@ -8,8 +8,10 @@ function dashSimpleHero() {
   const technical = h("span.dash-muted");
   const statusBadge = h("span.dash-engine-status", { role: "status" });
   const config = dashEngineConfig();
+  const strip = dashLiveEnginesStrip();
   let lastStatus = "";
   const stop = h("button", { type: "button" }, "Stop server");
+  const attachOne = h("button", { type: "button", hidden: true }, "Attach server");
   const start = h("a.btn.primary", { href: "#recipes" }, "Start a model");
   const chat = h("a.btn.primary", { href: "#chat" }, "Test in Chat");
   const connect = h("a.btn", { href: "#dashboard/connect" }, "Connect an app");
@@ -28,6 +30,19 @@ function dashSimpleHero() {
     stop.disabled = true;
     try { await dashStopRun(shown); } finally { stop.disabled = false; }
   });
+  attachOne.addEventListener("click", async () => {
+    if (!shown) return;
+    attachOne.disabled = true;
+    let port = shown.port;
+    if (!port && shown.url) { try { port = Number(new URL(shown.url).port) || 0; } catch (e) { /* keep 0 */ } }
+    const name = serverSlug(port ? Object.assign({}, shown, { port }) : shown);
+    try {
+      const res = await api("/api/attach", { method: "POST", body: { url: shown.url, name: name } });
+      toast((res && res.note) || ("Attached " + name + "."), true);
+      dashPickRun(name);
+      await dashLoad();
+    } catch (e) { toast("Attach failed: " + ((e && e.message) || e)); } finally { attachOne.disabled = false; }
+  });
   scan.addEventListener("click", async () => {
     scan.disabled = true;
     scan.textContent = "Scanning…";
@@ -44,7 +59,7 @@ function dashSimpleHero() {
   const eyebrow = h("span.eyebrow", "Inference engine");
   left.append(h("div.dash-simple-top", h("span.dash-pick-row", eyebrow, pick), statusBadge), word,
     h("div.dash-engine-identity", layout, technical), lede,
-    h("div.dash-simple-actions", start, chat, connect, logs, scan, stop), quick, attach, scope,
+    h("div.dash-simple-actions", start, chat, attachOne, connect, logs, scan, stop), quick, attach, scope,
     h("div.dash-simple-endpoint", endpointLabel, endpointCode, endpointCopy, endpointNone), metricsNote);
   const amount = h("span", "–");
   const unit = h("small.dash-hero-unit", "tokens/s");
@@ -52,20 +67,20 @@ function dashSimpleHero() {
   const chart = spark([], null, "Output speed of the shown server", { unit: "tok/s" });
   right.append(h("div.eyebrow", "Output speed"), h("div.dash-hero-num", amount, unit),
     note, h("div.dash-hero-spark", chart));
-  el.append(h("div.dash-simple-hero-grid", left, right), config.el);
+  el.append(strip.el, h("div.dash-simple-hero-grid", left, right), config.el);
   const view = {
     el: el,
     update: () => {
       const run = dashLiveRun();
       shown = run;
+      const discovered = !!(run && run.discovered);
       const status = dashRunStatus(run);
       const tele = status.tele;
-      const eng = (tele && (tele.engine || (tele.stats && tele.stats.engine))) || (run && run.server_engine) || "";
-      const engLabel = { hix2: "hix2", radiance: "radiance", vllm: "vLLM", "llama.cpp": "llama.cpp" }[eng] || "Inference engine";
+      const eng = (tele && (tele.engine || (tele.stats && tele.stats.engine))) || (run && (run.engine || run.server_engine)) || "";
+      const engLabel = dashEngineLabel(eng);
       if (eyebrow.textContent !== engLabel) eyebrow.textContent = engLabel;
       layout.textContent = run ? "Server · " + run.name : "No server on this host";
-      technical.textContent = run ? (run.foreign ? "Attached server" + (runRemote(run) ? " on " + run.host : "") : run.mode === "container"
-        ? (run.engine || "Container") + " deployment" : run.mode === "host" ? "Host process" : "Deployment not recorded") : "";
+      technical.textContent = dashRunSourceLabel(run);
       const title = run ? (run.plan && (run.plan.served_name || run.plan.model)) || run.model || run.name : status.label;
       if (word.textContent !== title) word.textContent = title;
       const statusKey = status.kind + status.label;
@@ -74,7 +89,7 @@ function dashSimpleHero() {
         lastStatus = statusKey;
       }
       el.dataset.state = status.kind;
-      lede.textContent = status.ready ? "OpenAI-compatible API · health check passed." : status.message;
+      lede.textContent = status.ready && !discovered ? "OpenAI-compatible API · health check passed." : status.message;
       const last = dash.samples[dash.samples.length - 1];
       const agg = status.ready && tele && tele.stats && last && last.aggs ? last.aggs[run.name] || null : null;
       config.update(run, eng, agg);
@@ -82,6 +97,7 @@ function dashSimpleHero() {
       const live = state.tele || dash.tele;
       const runs = !status.unknown && live && Array.isArray(live.runs) ? live.runs : runsOf(state.runs);
       const active = runs.filter((r) => r.state !== "exited");
+      strip.update(active, run ? run.name : "");
       const ready = active.filter((r) => r.state === "running" && r.answering !== false).length;
       scope.textContent = active.length > 1 ? active.length + " servers are active"
         + (status.unknown ? "; live status is unavailable. " : ", " + ready + " ready. ")
@@ -100,14 +116,15 @@ function dashSimpleHero() {
       endpointCopy.setAttribute("data-copy", endpoint.url);
       endpointNone.hidden = !!endpoint.url;
       endpointNone.textContent = status.active ? "No model API address was reported." : "Start a model to get an app connection URL.";
-      stop.hidden = !status.active;
+      stop.hidden = !status.active || discovered;
       stop.textContent = run && run.foreign ? "Detach server" : "Stop server";
-      stop.title = status.active ? (run.foreign ? "Forget attached server " : "Stop ") + run.name : "";
+      stop.title = status.active && !discovered ? (run.foreign ? "Forget attached server " : "Stop ") + run.name : "";
+      attachOne.hidden = !discovered || status.unknown;
       start.hidden = status.active || status.unknown;
       attach.hidden = status.unknown;
-      chat.hidden = !status.ready;
+      chat.hidden = !status.ready || discovered;
       connect.hidden = !status.active;
-      logs.hidden = !run && !status.unknown;
+      logs.hidden = (!run && !status.unknown) || discovered;
       metricsNote.textContent = tele && tele.error ? "Live metrics unavailable: " + tele.error
         : status.ready && !(tele && tele.stats) ? "The server is ready, but live speed and request metrics are not available yet." : "";
       metricsNote.hidden = !metricsNote.textContent;
@@ -128,54 +145,6 @@ function dashSimpleHero() {
   };
   view.update();
   return view;
-}
-
-// These are recorded launch settings, never inferred from GPU count or model name.
-function dashEngineConfig() {
-  const el = h("div.dash-engine-config");
-  const source = h("p.dash-engine-source");
-  const facts = h("dl.dash-engine-facts");
-  const labels = ["Parallelism", "Context limit", "Precision", "Quantization"].map((label) => {
-    const row = factRow(label, "–");
-    facts.append(row);
-    return { dt: row.querySelector("dt"), dd: row.querySelector("dd") };
-  });
-  el.append(source, facts);
-  return { el, update: (run, eng, agg) => {
-    el.hidden = !run;
-    const plan = run && run.plan;
-    const live = !plan ? dashLiveFacts(eng, agg) : null;
-    facts.hidden = !plan && !live;
-    if (live) {
-      source.textContent = live.source;
-      labels.forEach((l, i) => {
-        if (l.dt.textContent !== live.labels[i]) l.dt.textContent = live.labels[i];
-        if (l.dd.textContent !== live.values[i]) l.dd.textContent = live.values[i];
-      });
-      return;
-    }
-    const defs = ["Parallelism", "Context limit", "Precision", "Quantization"];
-    source.textContent = plan && plan.model ? "Model source · " + plan.model
-      : "Model source and launch configuration were not recorded for this server.";
-    const args = plan && Array.isArray(plan.args) ? plan.args : [];
-    const option = (name) => {
-      const flag = "--" + name;
-      for (let i = 0; i < args.length; i++) {
-        if (args[i] === flag && args[i + 1] && !args[i + 1].startsWith("--")) return args[i + 1];
-        if (args[i].startsWith(flag + "=")) return args[i].slice(flag.length + 1);
-      }
-      return null;
-    };
-    const tp = option("tensor-parallel-size"), pp = option("pipeline-parallel-size"), context = option("max-model-len");
-    const readings = [[tp ? "TP " + tp : "", pp ? "PP " + pp : ""].filter(Boolean).join(" · "),
-      context && Number.isFinite(Number(context)) ? num(Number(context), 0) + " tokens" : context,
-      option("dtype"), option("quantization")];
-    readings.forEach((reading, i) => {
-      const value = reading || "Not recorded";
-      if (labels[i].dt.textContent !== defs[i]) labels[i].dt.textContent = defs[i];
-      if (labels[i].dd.textContent !== value) labels[i].dd.textContent = value;
-    });
-  } };
 }
 
 // Stop only the named server shown above; attached servers are only forgotten.
@@ -280,9 +249,9 @@ function dashSimpleTiles() {
 
 function dashSimpleCharts(section) {
   const grid = h("div.dash-simple-chart-grid");
-  const hint = "Rates include all model servers. No live metrics means a gap, not zero.";
-  const output = areaChart([], { title: "All servers · output tokens/s · last 5 min", unit: "tok/s", hint: hint, windowMinutes: 5 });
-  const prompt = areaChart([], { title: "All servers · input tokens/s · last 5 min", unit: "tok/s", hint: hint, windowMinutes: 5 });
+  const hint = "Shows the selected server when recorded, else all servers. No live metrics means a gap, not zero.";
+  const output = areaChart([], { title: "Output tokens/s · last 5 min", unit: "tok/s", hint: hint, windowMinutes: 5 });
+  const prompt = areaChart([], { title: "Input tokens/s · last 5 min", unit: "tok/s", hint: hint, windowMinutes: 5 });
   grid.append(output, prompt);
   const seg = h("div.segmented-control", { role: "group", "aria-label": "Seconds per point of the charts" });
   const paint = () => {
@@ -336,7 +305,7 @@ function dashBuildSimple(root) {
   const tiles = dashSimpleTiles();
   const engine = dashSection("Engine metrics", "engine");
   engine.append(tiles);
-  const minutes = dashSection("Host-wide throughput history", "simple-minutes");
+  const minutes = dashSection("Throughput history", "simple-minutes");
   minutes.classList.add("advanced-only");
   const gpus = dashSection("GPU overview", "gpus");
   gpus.id = "dashboard-gpus";

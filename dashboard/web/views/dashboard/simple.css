@@ -1,6 +1,16 @@
 /* Engine overview and live metrics, using the shared theme tokens. */
 
 .dash-simple-hero { margin: 0 0 24px; padding: 24px; max-width: none; background: var(--surface); border: 1px solid var(--border); border-top: 3px solid var(--key); border-radius: var(--radius-card); }
+.dash-engines-strip { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 16px; }
+.dash-engine-chip { display: inline-flex; align-items: center; gap: 8px; min-height: 36px; padding: 6px 12px; border: 1px solid var(--border-strong); border-radius: var(--radius-pill); background: var(--surface-2); color: var(--text); font: 500 var(--small)/1.2 var(--font-body); cursor: pointer; max-width: 100%; }
+.dash-engine-chip:hover { background: var(--surface-3); }
+.dash-engine-chip[aria-pressed="true"] { border-color: var(--key); background: var(--surface-3); box-shadow: inset 0 0 0 1px var(--key); }
+.dash-engine-chip-eng { font-weight: 700; color: var(--text); white-space: nowrap; }
+.dash-engine-chip-name { color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 24ch; }
+.dash-engine-chip-tag { padding: 2px 8px; border-radius: var(--radius-pill); border: 1px solid var(--border); background: var(--surface); color: var(--muted); font: 600 var(--small)/1.2 var(--font-mono); white-space: nowrap; }
+.dash-engine-chip-rate { font: 600 var(--small)/1.2 var(--font-mono); color: var(--key); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.dash-details-runs { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--border); }
+.dash-details-runs-charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 12px; margin-top: 12px; }
 .dash-simple-hero-grid { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(260px, .75fr); gap: 24px; align-items: stretch; }
 .dash-simple-hero .eyebrow { margin: 0 0 8px; letter-spacing: .08em; color: var(--text-2); }
 .dash-simple-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; }
@@ -71,6 +81,8 @@ dl.dash-machine-facts { margin: 0; grid-template-columns: minmax(0, 1fr); }
 }
 
 @media (max-width: 480px) {
+  .dash-engine-chip { flex: 1 1 100%; justify-content: flex-start; flex-wrap: wrap; }
+  .dash-engine-chip-name { max-width: 100%; }
   .dash-simple-tiles { grid-template-columns: minmax(0, 1fr); }
   .dash-simple-hero .display { font-size: 28px; }
 }

@@ -1473,23 +1473,31 @@ attach --scan` and `GET /api/discover` find running servers; `bernie attach`
 - **Processes.** Every `<root>/proc/*/cmdline` of `vllm serve`,
   `python -m vllm.entrypoints.openai.api_server`,
   `python -m vllm.entrypoints.cli.main serve`, `hix2 serve`, `radiance` /
-  `rad-server`, or `llama-server`. Ports come from `--port`/`-p` (default 8000
-  for vLLM/radiance, 8080 for hix2/llama.cpp); models come from
-  `--served-model-name`/`--alias`/`-a`, else `--model`/`-m`, else the
-  argument after `serve`.
+  `rad-server`, `strata` / `strata-server` (or `strata.py` / `serve/server.py`
+  with `--engine strata`), `tensorfold serve` / `tensorfold-native serve` (or
+  `python -m tensorfold serve`), or `llama-server` / `llama_server`. Ports come
+  from `--port`/`-p` (default 8000 for vLLM/radiance, 8080 for
+  hix2/tensorfold/llama.cpp, 18220 for strata); models come from
+  `--served-model-name`/`--alias`/`-a` (or `--name` for tensorfold), else
+  `--model`/`-m`, else the argument after `serve`.
 - **Containers.** `docker ps` and `podman ps`, five seconds each: a
-  container whose image or command names `vllm`, `radiance`, `hix2`,
-  `llama-server`, or `llama.cpp`. A published port maps to the host port; a
+  container whose image or command names `vllm`, `radiance`, `hix2`, `strata`,
+  `tensorfold`, `llama-server`, `llama_server`, or `llama.cpp`. A published
+  port matching the command port maps to the host port; when no exact match
+  exists, the first published TCP port is used (for env-driven entrypoints). A
   container on the host network listens on the port of its command. A
   container's server is listed once, as the container.
 - **Port probes.** Listening loopback ports from `<root>/proc/net/tcp*` and
-  known defaults (`8000`, `8001`, `8080`, `18081`, `18094`) not matched above
-  are probed over HTTP. A port is reported with `source: "port"` only when
-  both `/health` and `/v1/models` (with at least one model) answer.
+  known defaults (`8000`, `8001`, `8080`, `8081`, `8090`, `8191`, `18081`,
+  `18094`, `18220`) not matched above are probed over HTTP. A port is reported
+  with `source: "port"` only when both `/health` and `/v1/models` (with at
+  least one model) answer.
 - Every server is checked on `http://127.0.0.1:PORT/health`, `/v1/models`,
-  and best-effort `/metrics` to report `healthy`, `metrics`, and `engine`
-  (`hix2`, `radiance`, `vllm`, `llama.cpp`, or `openai`). A server that a run
-  already records names that run.
+  and best-effort `/metrics` (with `Accept: text/plain; version=0.0.4,
+  */*;q=0.1` so Strata returns Prometheus text) to report `healthy`, `metrics`,
+  and `engine` (`hix2`, `radiance`, `strata`, `tensorfold`, `vllm`,
+  `llama.cpp`, or `openai`). A server that a run already records names that
+  run.
 - The scan only reads: it starts, stops and records nothing.
 
 `GET /api/discover` answers `{"servers": [{"url", "port", "model", "engine",
@@ -1498,12 +1506,16 @@ attach --scan` and `GET /api/discover` find running servers; `bernie attach`
 server that is already running" panel opens and offers an Attach button for
 every healthy server that no run records.
 
-Prometheus scraping (`internal/serving/vllm`) prioritizes `hix2_` and
-`radiance:` metric prefixes before `vllm:`, and also reads `llamacpp:`. The
+Prometheus scraping (`internal/serving/vllm`) sends `Accept: text/plain;
+version=0.0.4, */*;q=0.1` and prioritizes `hix2_`, `radiance:`, `strata:`, and
+`tensorfold:` metric prefixes before `vllm:`, and also reads `llamacpp:`. The
 telemetry stream reports `engine` on each run and uses engine-native rates
 (`radiance:decode_tokens_per_second`, `radiance:prefill_tokens_per_second`,
+`strata:live_tok_s`, `strata:live_prefill_tok_s_mean`,
 `llamacpp:predicted_tokens_seconds`, `llamacpp:prompt_tokens_seconds`) when
-available.
+available. `Stats` includes optional `expert_cache_hit_rate` (Strata) and
+`device_memory_bytes`, `device_memory_peak_bytes`, and
+`client_disconnections_total` (TensorFold).
 
 ## 9. Tuning
 
@@ -2445,8 +2457,8 @@ The sparklines of the last minute keep every sample.
 | GET | `/api/runs/{name}/logs?tail=N` | Server-sent events, one line per event (`tail` default 200). Ends with an `end` or `error` event. |
 | GET | `/api/runs/{name}/log?tail=2000&level=all&info&warn&error&q=text` | the tail of the log of a run: `{name, state, total_lines, truncated, lines: [{no, level, text}]}`. Every line carries its number in the log and its level. `level` is `all` (the default), `info`, `warn` or `error`; `q` is a case-insensitive substring; `tail` is 2000 lines by default. The levels are the rules of the log doctor: a line with `ERROR`, `Traceback`, `RuntimeError`, `CUDA error` or `Error:` is an error, a line with `WARNING` or `WARN` is a warning, every other line is info. A line that a finding points at is an error. |
 | GET | `/api/runs/{name}/findings` | the known failures in the log of a run: `{name, matches: [{id, severity, cause, fix, doc, line, line_no}]}`. It is the scan of `doctor --run`, with the same rules. |
-| GET | `/api/telemetry` | Server-sent events, 1 Hz: `{time, slow_age_s, slow_interval_s, gpus: [Sample], runs: [{name, url, state, stats, window, gen_tok_s, prompt_tok_s, error}]}`. The sampler reads the cards of the host in two tiers: the fast fields every second, the slow fields every `slow_interval_s` seconds. `slow_age_s` is the age in seconds of the slow fields of this event. `stats` holds the numbers of the server of the run since it started, `window` what it did in the last minute (below). |
-| GET | `/api/gpus/history?window=5m\|15m\|1h` | the samples of the last minutes, one series per card: `{window, interval_s, points, series: [{hip_index, busy_pct, power_w, vram_used, tokens_per_s, prompt_tok_s, temp_c, sclk_mhz, mclk_mhz}]}`. The window is 15 m when the request names none; another window answers 400. The slow fields of a card (`temp_c`, `sclk_mhz`, `mclk_mhz`) are null at the points that hold no slow measurement: the ring never carries a slow value forward, and a gap is a gap. The ring buffer of the telemetry hub keeps 30 minutes at one point every 2 s; the hub samples the host only while a page watches `/api/telemetry`, so the buffer fills while the dashboard is open and the answer is empty (`points: 0`, no series) before the first sample; a window is downsampled so that no series holds more than 240 points: a window that fits the cap keeps every point of the ring (`points` is then the number of points of a series, 5 m: one point every 2 s), and a longer window is split into buckets of `interval_s` seconds; every bucket keeps its lowest and its highest value (MinMax) in the order of the window, so a peak that lasted one sample is never lost (15 m: every 8 s, 1 h: every 15 s). `tokens_per_s` and `prompt_tok_s` are the output and prefill rates of the live run, read from the hub's vLLM metrics sample; the rate is a property of the server, so every card carries the same number, and the values are zero (the fields absent from a sample without a scrape) when no run serves. The answer is cached for 2 s. |
+| GET | `/api/telemetry` | Server-sent events, 1 Hz: `{time, slow_age_s, slow_interval_s, gpus: [Sample], runs: [{name, url, state, engine, model, source, container, pid, discovered, stats, window, gen_tok_s, prompt_tok_s, error}]}`. The sampler reads the cards of the host in two tiers: the fast fields every second, the slow fields every `slow_interval_s` seconds, and periodically runs read-only engine discovery (every 10 s, 2 s timeout) to scrape unrecorded healthy engines on the fly (`discovered: true`) without writing to `<state>/runs/`. `slow_age_s` is the age in seconds of the slow fields of this event. `stats` holds the numbers of the server of the run since it started, `window` what it did in the last minute (below). |
+| GET | `/api/gpus/history?window=5m\|15m\|1h` | the samples of the last minutes, one series per card plus optional per-engine run series: `{window, interval_s, points, series: [{hip_index, busy_pct, power_w, vram_used, tokens_per_s, prompt_tok_s, temp_c, sclk_mhz, mclk_mhz}], runs: [{name, engine, model, source, discovered, gen_tok_s, prompt_tok_s, requests_running, requests_waiting, kv_cache_usage}]}`. Per-run series entries are nullable arrays aligned to `points` so gaps before a run started stay `null`. The window is 15 m when the request names none; another window answers 400. The slow fields of a card (`temp_c`, `sclk_mhz`, `mclk_mhz`) are null at the points that hold no slow measurement: the ring never carries a slow value forward, and a gap is a gap. The ring buffer of the telemetry hub keeps 30 minutes at one point every 2 s; the hub samples the host only while a page watches `/api/telemetry`, so the buffer fills while the dashboard is open and the answer is empty (`points: 0`, no series) before the first sample; a window is downsampled so that no series holds more than 240 points: a window that fits the cap keeps every point of the ring (`points` is then the number of points of a series, 5 m: one point every 2 s), and a longer window is split into buckets of `interval_s` seconds; every bucket keeps its lowest and its highest value (MinMax) in the order of the window, so a peak that lasted one sample is never lost (15 m: every 8 s, 1 h: every 15 s). `tokens_per_s` and `prompt_tok_s` are the output and prefill rates of the live fleet, read from the hub's metrics samples; the answer is cached for 2 s. |
 | POST | `/api/smoke` | one chat prompt to a run of this host: `{"prompt": "", "run": "", "model": ""}` → `{url, model, health, reply, ttft_ms, output_tokens, tok_s, ok, check}`. The target is the run that serves, or the run named by `run`; a name that does not serve answers 404. The prompt is empty by default (then the prompt is `What is 2+2? Answer with one number.` and `check` says `ok: contains 4` when the answer has the digit, `answered` otherwise). The target is always a server of this host; a server that does not answer answers 502 with the reason. |
 | POST | `/api/chat` | one prompt to the run that serves: `{"prompt": "", "run": ""}` → a stream of server-sent events. The events are `delta` (`{"text": ""}`) with the text of the answer, `reasoning` (`{"text": ""}`) with the reasoning of the model when it sends one, `done` (`{"ttft_ms": 0, "output_tokens": 0, "tok_s": 0}`) with the numbers of the answer and `error` (`{"error": ""}`). The target is the run named by `run` (the server the Dashboard shows) when it serves, else the first run that serves; a target that is neither a server of this host nor an attached server answers 400. Nothing serves answers 503, an empty prompt or a prompt of more than 8192 bytes answers 400, an answer that is already running answers 409, and a server that does not answer answers 502 with the reason. The request to the server ends when the page goes away. The stream ends with the `done` event and the terminator of the chunked body, in that order: a reader that reads the body to the end sees the final event and no error. The `Stop` control of the page aborts the request on purpose; that abort is the reader's own doing and is not an error of the answer. |
 | GET | `/api/power` | `tune power service status` JSON |

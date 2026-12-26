@@ -93,6 +93,10 @@ function dashAgg(live) {
     moeOffloadVRAMMB: stats.moe_offload_vram_mb,
     moeOffloadHits: stats.moe_offload_hits_total,
     moeOffloadMisses: stats.moe_offload_misses_total,
+    expertCacheHitRate: stats.expert_cache_hit_rate,
+    deviceMemoryBytes: stats.device_memory_bytes,
+    deviceMemoryPeakBytes: stats.device_memory_peak_bytes,
+    clientDisconnects: stats.client_disconnections_total,
     specSuffixHitRate: stats.spec_suffix_hit_rate,
     decodeStepBestMS: stats.decode_step_best_ms, decodeStepRecentMS: stats.decode_step_recent_ms,
     linearPrefixHitRate: stats.linear_prefix_hit_rate,
@@ -136,6 +140,7 @@ function dashLiveRun() {
 function dashRunStatus(run) {
   const tele = run && dash.tele && (dash.tele.runs || []).find((r) => r.name === run.name);
   const active = !!run && run.state !== "exited";
+  const discovered = !!(run && run.discovered);
   const phase = run && run.phase ? run.phase.id : "";
   const latest = state.tele || dash.tele;
   const unknown = !!(latest && (latest.error || (latest.time && Date.now() - latest.time > STALE_MS)))
@@ -144,12 +149,15 @@ function dashRunStatus(run) {
   const unresponsive = active && (run.answering === false || run.state === "unresponsive"
     || (run.state === "starting" && (run.foreign || phase === "ready")));
   const ready = !unknown && active && !failed && !unresponsive && run.state === "running";
+  const engName = discovered && typeof dashEngineLabel === "function"
+    ? dashEngineLabel(run.engine || (tele && tele.engine) || "") : "";
   const label = unknown ? "Status unavailable" : failed ? "Server failed" : unresponsive ? "Not responding"
     : ready ? "Ready" : active ? "Starting" : run ? "Stopped" : "No model running";
-  const message = unknown ? "Live status could not be confirmed. Check the connection or open Logs."
-    : failed ? "The server reported a startup failure. Open Logs before trying again."
-      : unresponsive ? "The server is recorded, but its health check is not answering. Open Logs to investigate."
-        : ready ? (run.name || "The model") + " passed its health check. Try a prompt in Chat or connect an app."
+  const message = unknown ? "Live status could not be confirmed. Check the connection" + (discovered ? "." : " or open Logs.")
+    : failed ? (discovered ? "The auto-detected " + engName + " server reported a failure." : "The server reported a startup failure. Open Logs before trying again.")
+      : unresponsive ? (discovered ? "The auto-detected " + engName + " server is not answering its health check." : "The server is recorded, but its health check is not answering. Open Logs to investigate.")
+        : ready ? (discovered ? "Auto-detected " + engName + " server. Attach to use it in Chat & Benchmarks."
+          : (run.name || "The model") + " passed its health check. Try a prompt in Chat or connect an app.")
           : active ? dashPhase(run) : run ? "The last model server stopped. Open Logs for details, or start a model."
             : "Start a model in Recipes & Tuning, then return here to monitor it.";
   return { tele, active, ready, unknown, label, message,
@@ -228,11 +236,21 @@ async function dashHistory() {
   if (dash.live.simple) dash.live.simple.charts.update();
 }
 
-// History contains host-wide rates, not the rates of the displayed run.
+// Prefer the selected run's per-engine history, falling back to host-wide rates.
 function dashWindowSeries(key) {
-  if (dash.historyOK && dash.history && dash.history.series && dash.history.series.length) {
-    const field = key === "prompt" ? "prompt_tok_s" : "tokens_per_s";
-    return dashGroup(dash.history.series[0][field] || [], dash.history.interval_s);
+  if (dash.historyOK && dash.history) {
+    const run = dashLiveRun();
+    if (run && Array.isArray(dash.history.runs) && dash.history.runs.length) {
+      const hr = dash.history.runs.find((r) => r && r.name === run.name);
+      const runField = key === "prompt" ? "prompt_tok_s" : "gen_tok_s";
+      if (hr && Array.isArray(hr[runField])) {
+        return dashGroup(hr[runField], dash.history.interval_s);
+      }
+    }
+    if (dash.history.series && dash.history.series.length) {
+      const field = key === "prompt" ? "prompt_tok_s" : "tokens_per_s";
+      return dashGroup(dash.history.series[0][field] || [], dash.history.interval_s);
+    }
   }
   // The live samples come about once a second.
   return dashGroup(dash.samples.slice(-300).map((s) => s.fleet ? s.fleet[key] : null), 1);

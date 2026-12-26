@@ -87,7 +87,7 @@ async function viewRecipes(root) {
     } else if (!free.length) {
       put(enginesBox, cardHead("Auto-detected engines", "/api/discover"),
         emptyState("No unattached healthy engines found.",
-          "Start a server from a recipe below, or attach a remote hix2, radiance, vllm-rdna or llama.cpp endpoint.",
+          "Start a server from a recipe below, or attach a remote hix2, radiance, strata, tensorfold, vLLM or llama.cpp endpoint.",
           "bernie attach http://127.0.0.1:8000"));
     } else {
       const rows = free.map((srv) => {
