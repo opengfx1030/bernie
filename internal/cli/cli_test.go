@@ -232,3 +232,35 @@ func TestFlagValueJSONInEnvelope(t *testing.T) {
 		t.Errorf("exit %d stdout %q", code, out)
 	}
 }
+
+func TestTakeValueFlagAndTakeHost(t *testing.T) {
+	rest, val, err := takeVenv([]string{"--venv=/opt/v", "sub"})
+	if err != nil || val != "/opt/v" || !reflect.DeepEqual(rest, []string{"sub"}) {
+		t.Errorf("takeVenv(=) = %v, %q, %v", rest, val, err)
+	}
+	if _, _, err := takeVenv([]string{"--venv="}); err == nil || !strings.Contains(err.Error(), "--venv needs a directory") {
+		t.Errorf("takeVenv(empty=) err = %v", err)
+	}
+	if _, _, err := takeRoot([]string{"--root", ""}); err == nil || !strings.Contains(err.Error(), "--root needs a directory") {
+		t.Errorf("takeRoot(empty) err = %v", err)
+	}
+	if _, _, err := takeRoot([]string{"--root="}); err == nil || !strings.Contains(err.Error(), "--root needs a directory") {
+		t.Errorf("takeRoot(empty=) err = %v", err)
+	}
+	rest, val, err = takeRoot([]string{"other"})
+	if err != nil || val != "" || !reflect.DeepEqual(rest, []string{"other"}) {
+		t.Errorf("takeRoot(unrelated) = %v, %q, %v", rest, val, err)
+	}
+	if rest, host, err := takeHost([]string{"--host=true", "dash"}); err != nil || !host || !reflect.DeepEqual(rest, []string{"dash"}) {
+		t.Errorf("takeHost(true) = %v, %v, %v", rest, host, err)
+	}
+	if _, _, err := takeHost([]string{"--host=maybe"}); err == nil || !strings.Contains(err.Error(), `--host must be true or false, not "maybe"`) {
+		t.Errorf("takeHost(invalid) err = %v", err)
+	}
+	var mf MultiFlag
+	_ = mf.Set("A=1")
+	_ = mf.Set("B=2")
+	if mf.String() != "A=1,B=2" {
+		t.Errorf("MultiFlag.String() = %q", mf.String())
+	}
+}

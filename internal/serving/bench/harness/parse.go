@@ -3,7 +3,6 @@ package harness
 import (
 	"encoding/json"
 	"fmt"
-	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -34,37 +33,6 @@ type MetricRow struct {
 	Extra      string   `json:"extra,omitempty"`
 }
 
-func fptr(v float64) *float64 {
-	if math.IsNaN(v) || math.IsInf(v, 0) {
-		return nil
-	}
-	return &v
-}
-
-func median(vals []float64) (float64, bool) {
-	if len(vals) == 0 {
-		return 0, false
-	}
-	cp := append([]float64(nil), vals...)
-	sort.Float64s(cp)
-	n := len(cp)
-	if n%2 == 1 {
-		return cp[n/2], true
-	}
-	return (cp[n/2-1] + cp[n/2]) / 2, true
-}
-
-func mean(vals []float64) (float64, bool) {
-	if len(vals) == 0 {
-		return 0, false
-	}
-	s := 0.0
-	for _, v := range vals {
-		s += v
-	}
-	return s / float64(len(vals)), true
-}
-
 // ParseResult parses raw JSON output from a benchmark harness into a Summary.
 // It auto-detects the format when parser is empty or "generic" and falls back
 // gracefully without returning an error.
@@ -73,10 +41,10 @@ func ParseResult(parser string, data []byte) *Summary {
 		return nil
 	}
 	var probe map[string]json.RawMessage
-	if err := json.Unmarshal(data, &probe); err != nil {
+	if err := json.Unmarshal(data, &probe); err != nil || probe == nil {
 		return nil
 	}
-	format := parser
+	format := strings.TrimSpace(strings.ToLower(parser))
 	if format == "" || format == "generic" {
 		switch {
 		case probe["betterbench_version"] != nil || probe["single_stream"] != nil:
@@ -136,22 +104,17 @@ func parseBetterBench(data []byte) *Summary {
 	}
 	s := &Summary{Format: "betterbench"}
 	var allDec, allTTFT []float64
-	cats := make([]string, 0, len(doc.SingleStream))
-	for k := range doc.SingleStream {
-		cats = append(cats, k)
-	}
-	sort.Strings(cats)
-	for _, cat := range cats {
+	for _, cat := range sortedKeys(doc.SingleStream) {
 		var decs, ttfts []float64
 		for _, item := range doc.SingleStream[cat] {
 			if !item.OK {
 				continue
 			}
-			if item.DecodeTPS > 0 {
+			if isFinite(item.DecodeTPS) && item.DecodeTPS > 0 {
 				decs = append(decs, item.DecodeTPS)
 				allDec = append(allDec, item.DecodeTPS)
 			}
-			if item.TTFTMS > 0 {
+			if isFinite(item.TTFTMS) && item.TTFTMS > 0 {
 				ttfts = append(ttfts, item.TTFTMS)
 				allTTFT = append(allTTFT, item.TTFTMS)
 			}
@@ -171,9 +134,7 @@ func parseBetterBench(data []byte) *Summary {
 		s.TTFTP50MS = fptr(t)
 	}
 	for _, c := range doc.Concurrency {
-		if s.PeakAggTokS == nil || c.AggregateTPS > *s.PeakAggTokS {
-			s.PeakAggTokS = fptr(c.AggregateTPS)
-		}
+		updateMax(&s.PeakAggTokS, c.AggregateTPS)
 		row := MetricRow{Group: fmt.Sprintf("concurrency/c=%d", c.Level), AggTokS: fptr(c.AggregateTPS)}
 		if m, ok := median(c.DecodeTPS); ok {
 			row.DecodeTokS = fptr(m)
@@ -188,14 +149,15 @@ func parseBetterBench(data []byte) *Summary {
 		if !ok {
 			continue
 		}
-		if s.PrefillMaxTokS == nil || m > *s.PrefillMaxTokS {
-			s.PrefillMaxTokS = fptr(m)
-		}
+		updateMax(&s.PrefillMaxTokS, m)
 		row := MetricRow{Group: fmt.Sprintf("prefill/%s", shortCtx(p.TargetDepth)), PrefillTPS: fptr(m)}
 		if t, ok := median(p.TTFTMS); ok {
 			row.TTFTMS = fptr(t)
 		}
 		s.Rows = append(s.Rows, row)
+	}
+	if !hasMetrics(s) {
+		return nil
 	}
 	s.Headline = buildHeadline(s)
 	return s
@@ -230,7 +192,7 @@ func parseLILBench(data []byte) *Summary {
 			AggTokS:    fptr(d.TokS),
 			TTFTMS:     fptr(d.TTFTP50 * 1000),
 		}
-		if d.SpecAcceptLength != nil {
+		if d.SpecAcceptLength != nil && isFinite(*d.SpecAcceptLength) {
 			row.Extra = fmt.Sprintf("accept len %.2f", *d.SpecAcceptLength)
 		}
 		s.Rows = append(s.Rows, row)
@@ -238,14 +200,9 @@ func parseLILBench(data []byte) *Summary {
 			s.DecodeC1TokS = fptr(d.PerUserTokS)
 			s.TTFTP50MS = fptr(d.TTFTP50 * 1000)
 		}
-		if s.PeakAggTokS == nil || d.TokS > *s.PeakAggTokS {
-			s.PeakAggTokS = fptr(d.TokS)
-		}
+		updateMax(&s.PeakAggTokS, d.TokS)
 	}
-	keys := make([]string, 0, len(doc.Summary.Prefill))
-	for k := range doc.Summary.Prefill {
-		keys = append(keys, k)
-	}
+	keys := sortedKeys(doc.Summary.Prefill)
 	sort.Slice(keys, func(i, j int) bool {
 		a, _ := strconv.Atoi(keys[i])
 		b, _ := strconv.Atoi(keys[j])
@@ -253,15 +210,16 @@ func parseLILBench(data []byte) *Summary {
 	})
 	for _, k := range keys {
 		p := doc.Summary.Prefill[k]
-		if s.PrefillMaxTokS == nil || p.TokPerSec > *s.PrefillMaxTokS {
-			s.PrefillMaxTokS = fptr(p.TokPerSec)
-		}
+		updateMax(&s.PrefillMaxTokS, p.TokPerSec)
 		n, _ := strconv.Atoi(k)
 		s.Rows = append(s.Rows, MetricRow{
 			Group:      "prefill/" + shortCtx(n),
 			PrefillTPS: fptr(p.TokPerSec),
 			TTFTMS:     fptr(p.TTFTSeconds * 1000),
 		})
+	}
+	if !hasMetrics(s) {
+		return nil
 	}
 	s.Headline = buildHeadline(s)
 	return s
@@ -280,32 +238,31 @@ func parseSpecBench(data []byte) *Summary {
 		return nil
 	}
 	s := &Summary{Format: "specbench"}
-	suites := make([]string, 0, len(doc.Specbench))
-	for k := range doc.Specbench {
-		suites = append(suites, k)
-	}
-	sort.Strings(suites)
 	var allDec, allAcc, allTTFT []float64
-	for _, name := range suites {
+	for _, name := range sortedKeys(doc.Specbench) {
 		var decs, accs, ttfts []float64
 		for _, item := range doc.Specbench[name] {
 			tps := item.ServerDecodeTokS
-			if tps == 0 {
+			if !isFinite(tps) || tps <= 0 {
 				tps = item.ClientDecodeTokS
 			}
-			if tps > 0 {
+			if isFinite(tps) && tps > 0 {
 				decs = append(decs, tps)
 				allDec = append(allDec, tps)
 			}
-			if item.AcceptanceRate > 0 {
+			if isFinite(item.AcceptanceRate) && item.AcceptanceRate > 0 {
 				pct := item.AcceptanceRate * 100
-				accs = append(accs, pct)
-				allAcc = append(allAcc, pct)
+				if isFinite(pct) {
+					accs = append(accs, pct)
+					allAcc = append(allAcc, pct)
+				}
 			}
-			if item.TTFTS > 0 {
+			if isFinite(item.TTFTS) && item.TTFTS > 0 {
 				ms := item.TTFTS * 1000
-				ttfts = append(ttfts, ms)
-				allTTFT = append(allTTFT, ms)
+				if isFinite(ms) {
+					ttfts = append(ttfts, ms)
+					allTTFT = append(allTTFT, ms)
+				}
 			}
 		}
 		row := MetricRow{Group: "specbench/" + name}
@@ -348,49 +305,22 @@ func parseBroodBench(data []byte) *Summary {
 	s := &Summary{Format: "broodbench"}
 	var accs []float64
 	for _, m := range doc.Summary {
-		pct := m.Accuracy * 100
-		accs = append(accs, pct)
+		extra := fmt.Sprintf("%d/%d", m.Passed, m.Graded)
+		if pct := m.Accuracy * 100; isFinite(pct) {
+			accs = append(accs, pct)
+			extra = fmt.Sprintf("%d/%d (%.1f%%)", m.Passed, m.Graded, pct)
+		}
 		s.Rows = append(s.Rows, MetricRow{
 			Group: "model/" + m.Model,
-			Extra: fmt.Sprintf("%d/%d (%.1f%%)", m.Passed, m.Graded, pct),
+			Extra: extra,
 		})
 	}
 	if a, ok := mean(accs); ok {
 		s.AccuracyPct = fptr(a)
 	}
+	if !hasMetrics(s) {
+		return nil
+	}
 	s.Headline = buildHeadline(s)
 	return s
-}
-
-func shortCtx(n int) string {
-	switch {
-	case n <= 0:
-		return "0K"
-	case n >= 1024 && n%1024 == 0:
-		return fmt.Sprintf("%dK", n/1024)
-	case n >= 1000 && n%1000 == 0:
-		return fmt.Sprintf("%dK", n/1000)
-	default:
-		return strconv.Itoa(n)
-	}
-}
-
-func buildHeadline(s *Summary) string {
-	var parts []string
-	if s.DecodeC1TokS != nil {
-		parts = append(parts, fmt.Sprintf("%.1f tok/s c=1", *s.DecodeC1TokS))
-	}
-	if s.PeakAggTokS != nil {
-		parts = append(parts, fmt.Sprintf("%.1f tok/s peak agg", *s.PeakAggTokS))
-	}
-	if s.PrefillMaxTokS != nil {
-		parts = append(parts, fmt.Sprintf("%.0f tok/s prefill", *s.PrefillMaxTokS))
-	}
-	if s.SpecAcceptPct != nil {
-		parts = append(parts, fmt.Sprintf("%.1f%% spec accept", *s.SpecAcceptPct))
-	}
-	if s.AccuracyPct != nil {
-		parts = append(parts, fmt.Sprintf("%.1f%% accuracy", *s.AccuracyPct))
-	}
-	return strings.Join(parts, " · ")
 }

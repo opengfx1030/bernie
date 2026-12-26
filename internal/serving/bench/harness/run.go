@@ -142,11 +142,15 @@ func Run(ctx context.Context, t Tool, o RunOptions) (*RunRecord, error) {
 		o.OnStart(&cp)
 	}
 
-	lf, err := os.Create(logFile)
-	if err != nil {
+	fail := func(err error) (*RunRecord, error) {
 		rec.Status, rec.Error, rec.FinishedAt = StatusFailed, err.Error(), time.Now().UTC()
 		_ = saveRecord(rec)
 		return rec, err
+	}
+
+	lf, err := os.Create(logFile)
+	if err != nil {
+		return fail(err)
 	}
 	defer lf.Close()
 
@@ -162,20 +166,14 @@ func Run(ctx context.Context, t Tool, o RunOptions) (*RunRecord, error) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		rec.Status, rec.Error, rec.FinishedAt = StatusFailed, err.Error(), time.Now().UTC()
-		_ = saveRecord(rec)
-		return rec, err
+		return fail(err)
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
-		rec.Status, rec.Error, rec.FinishedAt = StatusFailed, err.Error(), time.Now().UTC()
-		_ = saveRecord(rec)
-		return rec, err
+		return fail(err)
 	}
 	if err := cmd.Start(); err != nil {
-		rec.Status, rec.Error, rec.FinishedAt = StatusFailed, err.Error(), time.Now().UTC()
-		_ = saveRecord(rec)
-		return rec, err
+		return fail(err)
 	}
 
 	done := make(chan struct{})

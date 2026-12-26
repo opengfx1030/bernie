@@ -76,8 +76,14 @@ func (h *handler) postBenchAB(w http.ResponseWriter, r *http.Request) {
 	if !httpjson.Decode(w, r, &req) {
 		return
 	}
+	req.Base = strings.TrimSpace(req.Base)
+	req.Cand = strings.TrimSpace(req.Cand)
 	if req.Base == "" || req.Cand == "" {
 		httpjson.Error(w, http.StatusBadRequest, "base and cand must name the two arms of the run")
+		return
+	}
+	if req.NumPrompts < 0 {
+		httpjson.Error(w, http.StatusBadRequest, "num_prompts must not be negative")
 		return
 	}
 	for _, arm := range []string{req.Base, req.Cand} {
@@ -100,16 +106,27 @@ func (h *handler) postBenchAB(w http.ResponseWriter, r *http.Request) {
 	httpjson.Write(w, http.StatusAccepted, map[string]string{"id": j.ID()})
 }
 
+func (h *handler) benchJobOrNotFound(w http.ResponseWriter, r *http.Request) (string, *job.Job, bool) {
+	id, ok := requireRunID(w, r)
+	if !ok {
+		return "", nil, false
+	}
+	j, ok := h.bench.Get(id)
+	if !ok {
+		httpjson.Error(w, http.StatusNotFound, "no benchmark run named "+strconv.Quote(id))
+		return "", nil, false
+	}
+	return id, j, true
+}
+
 // POST /api/bench/{id}/cancel — stop the running benchmark of this id.
 // A job that already finished answers with `cancelled=false`; a job of
 // another process answers 404. The cancelled run ends as failed and is
 // marked incomplete: the partial result, when one was saved, stays for
 // the record (R30).
 func (h *handler) postBenchCancel(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	j, ok := h.bench.Get(id)
+	id, j, ok := h.benchJobOrNotFound(w, r)
 	if !ok {
-		httpjson.Error(w, http.StatusNotFound, "no benchmark run named "+strconv.Quote(id))
 		return
 	}
 	cancelled := h.bench.Cancel(id)
@@ -121,15 +138,20 @@ func (h *handler) postBenchCancel(w http.ResponseWriter, r *http.Request) {
 // reader to confirm; the body is `{"confirm": true}` to make a stray
 // click harmless (R30).
 func (h *handler) deleteBench(w http.ResponseWriter, r *http.Request) {
+	id, ok := requireRunID(w, r)
+	if !ok {
+		return
+	}
 	var body struct {
 		Confirm bool `json:"confirm"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
+	if !httpjson.Decode(w, r, &body) {
+		return
+	}
 	if !body.Confirm {
 		httpjson.Error(w, http.StatusBadRequest, "pass {\"confirm\": true} to delete a saved result")
 		return
 	}
-	id := r.PathValue("id")
 	deleted, err := app.BenchDelete(id)
 	if err != nil {
 		status := http.StatusBadRequest
@@ -144,9 +166,8 @@ func (h *handler) deleteBench(w http.ResponseWriter, r *http.Request) {
 
 // GET /api/bench/{id} — the state of a benchmark run.
 func (h *handler) getBenchJob(w http.ResponseWriter, r *http.Request) {
-	j, ok := h.bench.Get(r.PathValue("id"))
+	_, j, ok := h.benchJobOrNotFound(w, r)
 	if !ok {
-		httpjson.Error(w, http.StatusNotFound, "no benchmark run named "+strconv.Quote(r.PathValue("id")))
 		return
 	}
 	httpjson.Write(w, http.StatusOK, j.Doc())
@@ -157,9 +178,8 @@ func (h *handler) getBenchJob(w http.ResponseWriter, r *http.Request) {
 // event of the run) and a last "done" or "failed" event with the job
 // document.
 func (h *handler) getBenchEvents(w http.ResponseWriter, r *http.Request) {
-	j, ok := h.bench.Get(r.PathValue("id"))
+	_, j, ok := h.benchJobOrNotFound(w, r)
 	if !ok {
-		httpjson.Error(w, http.StatusNotFound, "no benchmark run named "+strconv.Quote(r.PathValue("id")))
 		return
 	}
 	ctx, cancel := context.WithCancel(r.Context())

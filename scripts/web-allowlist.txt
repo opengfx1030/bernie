@@ -13,7 +13,6 @@ dashboard/web/views/chat/chat.js	the Chat tab owns the one streaming request of 
 # One path, its current line count and an owner note per line. The path, the
 # line count and the note are separated by tabs.
 dashboard/web/components/charts.js	411	dashboard charts owner: sparklines and single-series history with keyboard readouts and data tables
-internal/cli/cli.go	478	open: every command of every subpackage grew since the cap; split next round
 internal/onboarding/steps.go	448	onboarding owner: host and container steps, commands and fixes; the 1024 line cap holds
 dashboard/web/js/data.js	418	the shared data path: requests, streams, pause state and frame dispatch; the 1024 line cap holds
 internal/onboarding/jobs.go	459	onboarding owner: the jobs, their state machine and the progress of the work; the 1024 line cap holds

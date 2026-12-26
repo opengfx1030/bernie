@@ -71,6 +71,8 @@ func runRef(r *RunRecord) RunRef {
 }
 
 func computeDelta(metric, label, unit string, higherIsBetter bool, base, cand *float64) MetricDelta {
+	base = finitePtr(base)
+	cand = finitePtr(cand)
 	d := MetricDelta{
 		Metric:         metric,
 		Label:          label,
@@ -80,7 +82,7 @@ func computeDelta(metric, label, unit string, higherIsBetter bool, base, cand *f
 		Cand:           cand,
 		Verdict:        "na",
 	}
-	if base == nil || cand == nil || math.IsNaN(*base) || math.IsInf(*base, 0) || math.IsNaN(*cand) || math.IsInf(*cand, 0) {
+	if base == nil || cand == nil {
 		return d
 	}
 	delta := *cand - *base
@@ -118,10 +120,30 @@ func optDelta(unit string, higherIsBetter bool, base, cand *float64) *MetricDelt
 	return &d
 }
 
+func indexRows(rows []MetricRow, seen map[string]bool, order *[]string) map[string]MetricRow {
+	byGroup := make(map[string]MetricRow, len(rows))
+	for _, row := range rows {
+		if !seen[row.Group] {
+			seen[row.Group] = true
+			*order = append(*order, row.Group)
+		}
+		if _, ok := byGroup[row.Group]; !ok {
+			byGroup[row.Group] = row
+		}
+	}
+	return byGroup
+}
+
 // CompareRuns compares two stored harness runs and returns headline and row deltas.
 func CompareRuns(a, b *RunRecord) (*Comparison, error) {
 	if a == nil || b == nil {
 		return nil, errors.New("both runs are required for comparison")
+	}
+	if a.ID == "" || b.ID == "" {
+		return nil, errors.New("both runs must have an id")
+	}
+	if a.ID == b.ID {
+		return nil, fmt.Errorf("cannot compare run %q with itself", a.ID)
 	}
 	if a.Summary == nil {
 		return nil, fmt.Errorf("base run %q has no parsed summary", a.ID)
@@ -162,26 +184,10 @@ func CompareRuns(a, b *RunRecord) (*Comparison, error) {
 		cmp.Headlines = append(cmp.Headlines, computeDelta(h.key, h.label, h.unit, h.higherIsBetter, h.base, h.cand))
 	}
 
-	aByGroup := make(map[string]MetricRow, len(a.Summary.Rows))
-	bByGroup := make(map[string]MetricRow, len(b.Summary.Rows))
 	var order []string
 	seen := make(map[string]bool, len(a.Summary.Rows)+len(b.Summary.Rows))
-	for _, row := range a.Summary.Rows {
-		if !seen[row.Group] {
-			seen[row.Group] = true
-			order = append(order, row.Group)
-			aByGroup[row.Group] = row
-		}
-	}
-	for _, row := range b.Summary.Rows {
-		if !seen[row.Group] {
-			seen[row.Group] = true
-			order = append(order, row.Group)
-		}
-		if _, ok := bByGroup[row.Group]; !ok {
-			bByGroup[row.Group] = row
-		}
-	}
+	aByGroup := indexRows(a.Summary.Rows, seen, &order)
+	bByGroup := indexRows(b.Summary.Rows, seen, &order)
 	for _, group := range order {
 		ar := aByGroup[group]
 		br := bByGroup[group]

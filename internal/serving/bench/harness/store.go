@@ -18,10 +18,19 @@ func RunsDir() string { return filepath.Join(paths.State(), "bench", "runs") }
 func runDir(id string) string { return filepath.Join(RunsDir(), id) }
 
 func safeRunID(id string) bool {
-	return id != "" && !strings.ContainsAny(id, `/\`) && !strings.Contains(id, "..")
+	if id == "" || id == "." || id == ".." || strings.TrimSpace(id) != id {
+		return false
+	}
+	if strings.ContainsAny(id, `/\`) || strings.Contains(id, "..") || strings.ContainsRune(id, 0) {
+		return false
+	}
+	return filepath.Base(id) == id
 }
 
 func saveRecord(r *RunRecord) error {
+	if !safeRunID(r.ID) {
+		return fmt.Errorf("invalid run id %q", r.ID)
+	}
 	dir, err := paths.Ensure(runDir(r.ID))
 	if err != nil {
 		return err
@@ -74,10 +83,13 @@ func resolveRunID(id string) (string, error) {
 	if !safeRunID(id) {
 		return "", fmt.Errorf("invalid run id %q", id)
 	}
-	if _, err := os.Stat(filepath.Join(runDir(id), "run.json")); err == nil {
+	if st, err := os.Stat(filepath.Join(runDir(id), "run.json")); err == nil && !st.IsDir() {
 		return id, nil
 	}
-	runs, _ := ListRuns()
+	runs, err := ListRuns()
+	if err != nil {
+		return "", err
+	}
 	var matches []string
 	for _, r := range runs {
 		if strings.HasPrefix(r.ID, id) {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -66,6 +67,7 @@ func (h *handler) postChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer chatBusy.Store(false)
+	req.Run = strings.TrimSpace(req.Run)
 	target, err := app.ChatTarget(r.Context(), req.Run)
 	if err != nil {
 		chatError(w, err)
@@ -93,7 +95,7 @@ func (h *handler) postChat(w http.ResponseWriter, r *http.Request) {
 	go sse.Heartbeat(ctx, out, cancel)
 	sent := 0
 	res, err := stream.Read(func(d app.ChatDelta) error {
-		sent += len(d.Text)
+		sent += len(d.Text) + len(d.Reasoning)
 		if sent > maxChatReplyBytes {
 			return errChatTooLong
 		}
@@ -117,11 +119,14 @@ func (h *handler) postChat(w http.ResponseWriter, r *http.Request) {
 		_ = out.Event("error", chatEvent(map[string]string{"error": msg}))
 		return
 	}
-	_ = out.Event("done", chatEvent(map[string]any{
+	done := map[string]any{
 		"ttft_ms":       res.TTFT.Milliseconds(),
 		"output_tokens": res.Tokens,
-		"tok_s":         res.TokS,
-	}))
+	}
+	if !math.IsNaN(res.TokS) && !math.IsInf(res.TokS, 0) {
+		done["tok_s"] = res.TokS
+	}
+	_ = out.Event("done", chatEvent(done))
 }
 
 // chatEvent writes the payload of one event: a JSON object on one line.
