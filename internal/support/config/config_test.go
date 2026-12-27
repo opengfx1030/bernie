@@ -261,3 +261,24 @@ func TestFleetMapHidesURLAndToken(t *testing.T) {
 		t.Errorf("Map: no fleet row")
 	}
 }
+
+func TestRecipesSourceConfig(t *testing.T) {
+	var c Config
+	for _, val := range []string{"", "https://example.com/recipes.tar.gz", "http://127.0.0.1:8080/r.tar.gz", "/opt/recipes"} {
+		if err := c.SetKey("recipes_source", val); err != nil {
+			t.Errorf("SetKey(recipes_source, %q): %v", val, err)
+		}
+	}
+	if err := c.SetKey("recipes_source", "ftp://example.com/r.tar.gz"); err == nil || !strings.Contains(err.Error(), "http, https or a local path") {
+		t.Errorf("expected bad scheme error, got %v", err)
+	}
+	c.RecipesSource = "https://example.com/recipes.tar.gz"
+	p := filepath.Join(t.TempDir(), "config.yaml")
+	if err := SaveFile(p, c); err != nil {
+		t.Fatal(err)
+	}
+	back, err := LoadFile(p)
+	if err != nil || back.RecipesSource != c.RecipesSource {
+		t.Fatalf("round trip: %+v err=%v", back, err)
+	}
+}

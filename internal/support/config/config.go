@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -37,6 +38,8 @@ type Config struct {
 	// asks for it.
 	DownloadLimit int64    `json:"download_limit" yaml:"download_limit,omitempty"`
 	Set           []string `json:"set" yaml:"set,omitempty"` // applied before --set
+	// RecipesSource overrides the opengfx1030/recipes sync URL or local path.
+	RecipesSource string `json:"recipes_source" yaml:"recipes_source,omitempty"`
 	// Fleet is the list of other bernie hosts the Fleet tab watches.
 	// The Token stays in the file (mode 0600); it never reaches the browser
 	// (spec §11). Name is unique within the list; URL is http or https.
@@ -44,7 +47,7 @@ type Config struct {
 }
 
 // Keys are the settable keys, in file order.
-var Keys = []string{"venv", "mode", "engine", "auto_yes", "device_access", "hf_home", "download_limit", "set", "fleet"}
+var Keys = []string{"venv", "mode", "engine", "auto_yes", "device_access", "hf_home", "download_limit", "recipes_source", "set", "fleet"}
 
 // Path is <config>/config.yaml.
 func Path() string { return filepath.Join(paths.Config(), "config.yaml") }
@@ -88,6 +91,18 @@ func (c Config) validate() error {
 	}
 	if c.DownloadLimit < 0 {
 		return fmt.Errorf("config download_limit must not be negative, got %d", c.DownloadLimit)
+	}
+	if strings.Contains(c.RecipesSource, "://") {
+		u, err := url.Parse(c.RecipesSource)
+		if err != nil {
+			return fmt.Errorf("config recipes_source: %w", err)
+		}
+		if u.Scheme != "http" && u.Scheme != "https" {
+			return fmt.Errorf("config recipes_source must be http, https or a local path, not %q", u.Scheme)
+		}
+		if u.Host == "" {
+			return fmt.Errorf("config recipes_source URL must name a host")
+		}
 	}
 	for _, s := range c.Set {
 		if k, _, ok := strings.Cut(s, "="); !ok || k == "" {
@@ -170,6 +185,8 @@ func (c *Config) SetKey(key, value string) error {
 			return fmt.Errorf("config download_limit: %w", err)
 		}
 		c.DownloadLimit = n
+	case "recipes_source":
+		c.RecipesSource = strings.TrimSpace(value)
 	case "set":
 		c.Set = setOverride(c.Set, value)
 	case "fleet":
@@ -317,6 +334,7 @@ func (c Config) Map() [][2]string {
 		{"auto_yes", strconv.FormatBool(c.AutoYes)},
 		{"device_access", c.DeviceAccess},
 		{"hf_home", c.HFHome}, {"download_limit", limit},
+		{"recipes_source", c.RecipesSource},
 		{"set", strings.Join(c.Set, " ")},
 		{"fleet", strings.Join(names, " ")},
 	}

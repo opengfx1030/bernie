@@ -107,15 +107,26 @@ type Set struct {
 	Errors  []LoadError        `json:"errors"`
 }
 
-// Load reads recipes in spec §7.1 order: embedded built-ins, then
-// <config>/recipes, then each directory of $BERNIE_RECIPES, then extra
-// (directories or files). Directories are walked recursively. A later file
-// with the same id replaces an earlier one, except inside one directory tree,
-// where a duplicate id is an error naming both paths. Files that fail are
-// collected in Set.Errors.
+// Load reads recipes in spec §7.1 order: embedded built-ins (or only
+// engines/*.yaml starters when a synced opengfx1030/recipes catalog is active
+// and BERNIE_BUILTIN_RECIPES!=1), then SyncDir(), then <config>/recipes, then
+// each directory of $BERNIE_RECIPES, then extra (directories or files).
+// Directories are walked recursively. A later file with the same id replaces
+// an earlier one, except inside one directory tree, where a duplicate id is an
+// error naming both paths. Files that fail are collected in Set.Errors.
 func Load(extra ...string) Set {
 	s := Set{Recipes: map[string]*Recipe{}, Errors: []LoadError{}}
-	s.loadFS(recipes.FS, "builtin:")
+	if hasSyncedCatalog() && os.Getenv("BERNIE_BUILTIN_RECIPES") != "1" {
+		s.loadFSFiltered(recipes.FS, "builtin:", func(p string) bool {
+			return strings.HasPrefix(p, "engines/")
+		})
+		s.loadCommunityDir(SyncDir())
+	} else {
+		s.loadFS(recipes.FS, "builtin:")
+		if dir := SyncDir(); isDir(filepath.Join(dir, "recipes")) {
+			s.loadCommunityDir(dir)
+		}
+	}
 	s.loadPath(filepath.Join(paths.Config(), "recipes"), true)
 	for _, d := range filepath.SplitList(os.Getenv("BERNIE_RECIPES")) {
 		if d != "" {
@@ -140,13 +151,17 @@ func (s *Set) newLayer() *layer { return &layer{s: s, seen: map[string]string{}}
 
 // loadFS walks fsys recursively and loads every *.yaml file.
 func (s *Set) loadFS(fsys fs.FS, prefix string) {
+	s.loadFSFiltered(fsys, prefix, nil)
+}
+
+func (s *Set) loadFSFiltered(fsys fs.FS, prefix string, keep func(string) bool) {
 	l := s.newLayer()
 	_ = fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			s.Errors = append(s.Errors, LoadError{Source: prefix + p, Err: err.Error()})
 			return nil
 		}
-		if d.IsDir() || !isRecipeFile(p) {
+		if d.IsDir() || !isRecipeFile(p) || (keep != nil && !keep(p)) {
 			return nil
 		}
 		b, err := fs.ReadFile(fsys, p)
