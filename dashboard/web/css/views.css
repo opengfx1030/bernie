@@ -27,6 +27,8 @@
 .recipes-plan-field-grow { flex: 1 1 240px; }
 .recipes-plan-field-grow input[type="text"] { width: 100%; min-width: 0; }
 .recipes-row { cursor: pointer; }
+.recipes-table-wrap { max-height: 520px; overflow: auto; }
+.recipes-table-wrap thead th { position: sticky; top: 0; background: var(--surface); z-index: 1; }
 .recipes-row:not(.recipes-selected):hover { background: var(--surface-2); }
 .recipes-selected { background: color-mix(in srgb, var(--key) 9%, transparent); }
 .recipes-selected > td:first-child { box-shadow: inset 3px 0 0 var(--key); }

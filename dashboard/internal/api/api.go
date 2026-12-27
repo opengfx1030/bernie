@@ -62,6 +62,8 @@ var routes = []struct {
 	{"PUT /api/prefs", (*handler).putPrefs},
 	{"GET /api/report", (*handler).getReport},
 	{"GET /api/recipes", (*handler).getRecipes},
+	{"GET /api/recipes/sync", (*handler).getRecipesSync},
+	{"POST /api/recipes/sync", (*handler).postRecipesSync},
 	{"GET /api/recipes/{id}/plan", (*handler).getPlan},
 	{"GET /api/runs", (*handler).getRuns},
 	{"POST /api/runs", (*handler).postRun},

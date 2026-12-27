@@ -1,7 +1,9 @@
 package app
 
 import (
+	"context"
 	"os"
+	"strings"
 
 	"github.com/opengfx1030/bernie/internal/machine/gpu"
 	"github.com/opengfx1030/bernie/internal/machine/host"
@@ -9,6 +11,29 @@ import (
 	"github.com/opengfx1030/bernie/internal/setup"
 	"github.com/opengfx1030/bernie/internal/support/config"
 )
+
+// RecipeSyncStatus returns the current state of the synced community recipe catalog.
+func RecipeSyncStatus() recipe.SyncStatus {
+	return recipe.ReadSyncStatus()
+}
+
+// RecipeSync fetches and activates a community recipe catalog, resolving the
+// source from the explicit argument, BERNIE_RECIPES_URL, config recipes_source,
+// or recipe.DefaultSyncURL.
+func RecipeSync(ctx context.Context, source string) (recipe.SyncStatus, error) {
+	resolved := strings.TrimSpace(source)
+	if resolved == "" {
+		resolved = strings.TrimSpace(os.Getenv("BERNIE_RECIPES_URL"))
+	}
+	if resolved == "" {
+		cfg, _ := config.Load()
+		resolved = strings.TrimSpace(cfg.RecipesSource)
+	}
+	if resolved == "" {
+		resolved = recipe.DefaultSyncURL
+	}
+	return recipe.Sync(ctx, resolved)
+}
 
 // RecipeList is the `recipe list --json` document: every loaded recipe with
 // its fit to this host. all includes the recipes that do not fit. Only the

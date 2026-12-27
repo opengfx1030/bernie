@@ -3,12 +3,23 @@
 async function viewRecipes(root) {
   if (typeof adv === "undefined") window.adv = { errors: {} };
   const st = {
-    discovered: null, runs: [], recipes: [], recipeErrors: [],
+    discovered: null, runs: [], recipes: [], recipeErrors: [], sync: null,
     selectedId: "", filter: "all", mode: "container", overrideText: "",
     plan: null, planKey: "", planError: "",
     tuning: null, doctor: null, jobs: [], errors: {},
   };
   const refreshBtn = h("button.primary", { type: "button" }, "Refresh engines & recipes");
+  const syncBtn = h("button.small", { type: "button" }, "Sync recipes");
+  syncBtn.addEventListener("click", async () => {
+    syncBtn.disabled = true; syncBtn.textContent = "Syncing…";
+    try {
+      const res = await api("/api/recipes/sync", { method: "POST", body: {} });
+      const n = (res && res.recipe_count) || 0;
+      toast("Synced " + n + (n === 1 ? " community recipe." : " community recipes."), true);
+      await load(false);
+    } catch (e) { toast("Sync failed: " + ((e && e.message) || e), false); }
+    finally { syncBtn.disabled = false; syncBtn.textContent = "Sync recipes"; }
+  });
   const head = stateHead("Recipes & Tuning", refreshBtn);
   const enginesBox = h("div.card", loading("Scanning running engines…"));
   const runsBox = h("div.card", loading("Reading active runs…"));
@@ -138,9 +149,22 @@ async function viewRecipes(root) {
       h("div.scroll", h("table", tableHead(["State", "Name", "Engine", "Model", "URL", "Actions"]), h("tbody", runRows))));
   }
 
+  const syncNote = () => {
+    if (st.errors["/api/recipes/sync"]) {
+      return h("p.small.err", "Sync status unavailable: " + st.errors["/api/recipes/sync"]);
+    }
+    const s = st.sync;
+    if (s && s.active) {
+      const sha = s.sha256 ? " (" + s.sha256.slice(0, 12) + ")" : "";
+      const n = s.recipe_count || 0;
+      return h("p.small.muted", "Community catalog: " + n + (n === 1 ? " recipe" : " recipes") + sha + " · synced");
+    }
+    return h("p.small.muted", "Using built-in recipes. Click Sync recipes to pull opengfx1030/recipes.");
+  };
+
   function paintRecipes() {
     if (st.errors["/api/recipes"]) {
-      put(recipeListBox, cardHead("Recipes", "/api/recipes"),
+      put(recipeListBox, cardHead("Recipes", "/api/recipes", syncBtn), syncNote(),
         h("p.err", "Recipes could not be read: " + st.errors["/api/recipes"]),
         emptyState("Recipe catalog is unavailable.",
           "Press Refresh engines & recipes or inspect recipes from a terminal.", "bernie recipe list --all"));
@@ -148,7 +172,7 @@ async function viewRecipes(root) {
       return;
     }
     if (!st.recipes.length) {
-      put(recipeListBox, cardHead("Recipes", "/api/recipes"),
+      put(recipeListBox, cardHead("Recipes", "/api/recipes", syncBtn), syncNote(),
         emptyState("No recipes returned.", "Add or inspect recipes before launching a server.", "bernie recipe list --all"));
       paintPlanControls();
       return;
@@ -184,9 +208,9 @@ async function viewRecipes(root) {
       return tr;
     });
     const body = shown.length
-      ? h("div.scroll", h("table", tableHead(["Fit", "Recipe", "Engine", "Arch", "Description", "Action"]), h("tbody", rows)))
+      ? h("div.scroll.recipes-table-wrap", h("table", tableHead(["Fit", "Recipe", "Engine", "Arch", "Description", "Action"]), h("tbody", rows)))
       : h("p.small.muted", "No recipes match the selected filter.");
-    put(recipeListBox, cardHead("Recipes", "/api/recipes"),
+    put(recipeListBox, cardHead("Recipes", "/api/recipes", syncBtn), syncNote(),
       st.recipeErrors.length ? h("p.small.muted", st.recipeErrors.length + " recipe file(s) had load errors.") : null,
       filters, body);
     paintPlanControls();
@@ -261,9 +285,13 @@ async function viewRecipes(root) {
             ? "Preview the plan for " + st.selectedId + " (" + st.mode + ") before starting the server."
             : "Select a recipe above, then preview its plan.");
 
+    const exportHint = st.selectedId
+      ? cmdBlock("bernie recipe export " + sh(st.selectedId) + " --format env", "Copy export command")
+      : null;
+
     put(planBox, cardHead("Launch plan", st.selectedId ? "/api/recipes/" + encodeURIComponent(st.selectedId) + "/plan" : ""),
       selLine,
-      h("div.recipes-plan-controls", modeField, overrideField, previewBtn, startBtn), detail);
+      h("div.recipes-plan-controls", modeField, overrideField, previewBtn, startBtn), detail, exportHint);
   }
 
   function paintTuning() {
@@ -303,14 +331,15 @@ async function viewRecipes(root) {
     const read = async (path) => {
       try { return await api(path); } catch (e) { st.errors[path] = (e && e.message) || String(e); return null; }
     };
-    const [disc, runsDoc, recipesDoc, tuningDoc, doctorDoc, jobsDoc] = await Promise.all([
-      read("/api/discover"), read("/api/runs"), read("/api/recipes"),
+    const [disc, runsDoc, recipesDoc, syncDoc, tuningDoc, doctorDoc, jobsDoc] = await Promise.all([
+      read("/api/discover"), read("/api/runs"), read("/api/recipes"), read("/api/recipes/sync"),
       read("/api/tuning"), read("/api/doctor"), read("/api/jobs"),
     ]);
     st.discovered = disc;
     st.runs = runsDoc ? runsOf(runsDoc) : [];
     st.recipes = recipesDoc && Array.isArray(recipesDoc.recipes) ? recipesDoc.recipes : (Array.isArray(recipesDoc) ? recipesDoc : []);
     st.recipeErrors = (recipesDoc && Array.isArray(recipesDoc.errors)) ? recipesDoc.errors : [];
+    st.sync = syncDoc;
     if (!st.selectedId && st.recipes.length) {
       const best = st.recipes.find((r) => fitStatus(r) === "fits") || st.recipes[0];
       st.selectedId = best.id;

@@ -19,7 +19,7 @@ import (
 )
 
 func init() {
-	cmd := &cli.Command{Name: "recipe", Summary: "List, show, validate and plan recipes"}
+	cmd := &cli.Command{Name: "recipe", Summary: "List, show, validate, plan, sync and export recipes"}
 
 	list := &cli.Command{Name: "list", Summary: "Recipes with their fit to this host", Usage: "[--all]"}
 	list.Run = func(c *cli.Context, args []string) error {
@@ -111,7 +111,7 @@ func init() {
 		return c.Emit(p, func(w io.Writer) { printPlan(w, p) })
 	}
 
-	cmd.Subs = []*cli.Command{list, show, validate, plan}
+	cmd.Subs = []*cli.Command{list, show, validate, plan, newRecipeSyncCmd(), newRecipeExportCmd()}
 	cli.Register(cmd)
 }
 
