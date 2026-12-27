@@ -274,6 +274,8 @@ other file, script or compose file is required.
 | `bernie recipe show <id>` | no | The merged recipe (after `extends`). |
 | `bernie recipe validate [FILE]...` | no | Validate files, or all loaded recipes. |
 | `bernie recipe plan <id> [--set K=V]... [--mode M] [--name N] [--venv DIR] [--engine E] [--device-access A] [--profile P] [--no-tunableop] [--tuning]` | no | The plan, as an exact command and environment. |
+| `bernie recipe sync [--source URL\|PATH] [--json]` | yes (writes `<data>/recipes`) | Sync the community recipe catalog (`opengfx1030/recipes` tarball URL, local `.tar.gz`, or local checkout) into `<data>/recipes/`. |
+| `bernie recipe export <id> [--format yaml\|env] [--out DIR] [--json]` | no* | Export a resolved recipe as schema-1 YAML or an `opengfx1030/recipes` `.env` + `.yaml`/`.args` pair (*writes `DIR` only). |
 | `bernie serve <id> [--set K=V]... [--mode M] [--name N] [--venv DIR] [--engine E] [--device-access A] [--profile P] [--no-tunableop] [--tuning] [--foreground] [--no-pull] [--wait D] [--dash[=ADDR]] [--dry-run]` | yes | Start a run. |
 | `bernie ps` | no | Runs, with state and health. For an exited run: the known failures in its log. |
 | `bernie smoke [--url URL] [--model NAME]` | no | Check that the running server answers: `/health`, then one chat completion of `What is 2+2? Answer with one number.` so the model applies its chat template. The answer carries the time to the first token, the number of tokens and the output speed under `--json`; the human output prints the server, the model, the answer, the verdict of the check (`ok: contains 4` or `answered`), the TTFT and the tok/s. `--url` picks the server (default: the running run). |
@@ -1026,13 +1028,29 @@ reads the record with the `setup_report` tool ([§13.4](#134-tools)).
 
 ### 7.1 Files and lookup
 
-A recipe is one YAML file. The file name stem is the recipe id. bernie loads
+A recipe is one YAML file (or a native `opengfx1030/recipes` `<name>.env` +
+`<name>.yaml`/`.args` pair). The file name stem is the recipe id. bernie loads
 recipes in layers, in this order:
 
-1. Built-in recipes (embedded from `recipes/`).
-2. `<config>/recipes/`.
-3. Each directory in `$BERNIE_RECIPES` (`:`-separated).
-4. The files and directories given to `recipe validate`.
+1. Built-in recipes (embedded from `recipes/`; once `<data>/recipes/` holds a
+   valid `sync.json` and `BERNIE_BUILTIN_RECIPES` is not `1`, only embedded
+   `engines/*.yaml` starters are loaded from the binary).
+2. Synced community catalog (`<data>/recipes/`, populated by
+   `bernie recipe sync` from `opengfx1030/recipes`).
+3. `<config>/recipes/`.
+4. Each directory in `$BERNIE_RECIPES` (`:`-separated).
+5. The files and directories given to `recipe validate`.
+
+`bernie recipe sync` resolves its source from `--source`,
+`$BERNIE_RECIPES_URL`, `config.yaml` (`recipes_source`), or the default
+`https://github.com/opengfx1030/recipes/archive/refs/heads/main.tar.gz`.
+It extracts only `engines.lock` and `recipes/**`, validates that at least one
+recipe loads, rejects unsafe tar entries (symlinks, `..`, absolute paths,
+files > 2 MiB), and atomically swaps `<data>/recipes/` with `sync.json`.
+
+`bernie recipe export <id> [--format yaml|env] [--out DIR]` exports a merged
+recipe as schema-1 YAML or as an `opengfx1030/recipes` `.env` + sidecar pair
+ready for a pull request.
 
 Rules:
 
@@ -1058,7 +1076,7 @@ status: validated               # validated | experimental | reference
 priority: 30                    # higher wins among recipes that fit (used by `up`); default 0
 tags: [qwen, moe, mtp]
 entrypoint: cli                 # cli = `vllm serve` (default); api = openai.api_server; command = run `command` directly
-engine: hix2                    # optional: vllm | hix2 | radiance | llama.cpp (native non-vLLM recipes)
+engine: hix2                    # optional: vllm | hix2 | radiance | strata | tensorfold | llama.cpp (native non-vLLM recipes)
 command: [hix2, serve]          # optional: command prefix; when set, no Python venv is required and args render without a positional model prefix
 
 model:
@@ -2448,6 +2466,8 @@ The sparklines of the last minute keep every sample.
 | GET | `/api/doctor` | `doctor` JSON (query `category`, repeatable; `venv`) |
 | GET | `/api/glossary` | the words bernie uses that a reader who has never run vLLM may not know: `{"words": [{"term": "HIP", "meaning": "The number a program uses to name a GPU."}]}`. The page lists the words that stand on the tab it is on. |
 | GET | `/api/recipes` | `recipe list --all` JSON |
+| GET | `/api/recipes/sync` | community recipe catalog sync status: `{active, source, default_source, synced_at, sha256, recipe_count, engines, errors}` |
+| POST | `/api/recipes/sync` | sync community recipes (`{"source": ""}` optional body) → updated `SyncStatus` (`400` invalid local path, `502` fetch/extract failure) |
 | GET | `/api/recipes/{id}/plan` | `recipe plan` JSON (query `set=K=V`, repeatable; `mode`; `name`). A container plan with an image also carries `compose`: the generated `compose.yml` (ia.md §5 R42). |
 | GET | `/api/runs` | `ps` JSON. An exited run has `findings` ([§8.3](#83-run-record)); the inline logs section in Recipes & Tuning (`#recipes/logs`) shows them next to its log. A live run has `phase` ([§5.4](#54-log-phase)); Dashboard and inline logs show the sentence under its state badge. |
 | POST | `/api/runs` | `{"recipe": "", "set": ["K=V"], "mode": "", "name": ""}` → run record. A name that is already running answers 409 Conflict. |
@@ -2650,6 +2670,7 @@ mode: host                              # host | container
 engine: podman                          # docker | podman (auto when empty)
 device_access: auto                     # classic | cdi | auto (auto when empty)
 hf_home: /data/hf                       # Hugging Face cache root
+recipes_source: ""                      # community recipe archive URL or path (optional)
 set: ["env.GPU_MAX_HW_QUEUES=2"]        # default overrides, applied before --set
 ```
 

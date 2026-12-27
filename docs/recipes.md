@@ -26,10 +26,22 @@ hardware it needs, the environment and the `vllm serve` flags.
 bernie loads recipes in this order. A later file with the same id replaces
 an earlier one.
 
-1. The built-in recipes (embedded from `recipes/` in the source tree).
-2. `<config>/recipes/` (default `~/.config/bernie/recipes/`).
-3. Each directory in `$BERNIE_RECIPES` (`:`-separated).
-4. The files given to `bernie recipe validate FILE...`.
+1. Built-in recipes (embedded from `recipes/`; after `bernie recipe sync`,
+   only embedded `engines/*.yaml` starters stay active unless
+   `BERNIE_BUILTIN_RECIPES=1`).
+2. Synced community catalog (`<data>/recipes/`, default `~/.local/share/bernie/recipes/`),
+   populated from `opengfx1030/recipes` by `bernie recipe sync`.
+3. `<config>/recipes/` (default `~/.config/bernie/recipes/`).
+4. Each directory in `$BERNIE_RECIPES` (`:`-separated).
+5. The files given to `bernie recipe validate FILE...`.
+
+To pull the latest community recipes or export one for a PR:
+
+```sh
+bernie recipe sync                              # pull opengfx1030/recipes
+bernie recipe sync --source https://.../bundle.tar.gz
+bernie recipe export my-recipe --format env --out ./out
+```
 
 Directories are read recursively: every `*.yaml` and `*.yml` file below them
 is a recipe. Group your own recipes in sub-directories as you like. Inside one

@@ -207,7 +207,14 @@ checked.
 
 ```go
 type Set struct { Recipes map[string]*Recipe; Errors []LoadError }
-func Load(extraDirs ...string) Set                 // layers: embedded, config, $BERNIE_RECIPES, extra
+func Load(extraDirs ...string) Set                 // layers: embedded (starters only once synced), synced catalog, config, $BERNIE_RECIPES, extra
+const DefaultSyncURL string                        // upstream opengfx1030/recipes archive URL
+func SyncDir() string                              // <data>/recipes
+type SyncStatus struct { Active bool; Source, DefaultSource, SyncedAt, SHA256 string; RecipeCount int; Engines, Errors []string }
+func ReadSyncStatus() SyncStatus
+func Sync(ctx context.Context, source string) (SyncStatus, error)
+func ExportYAML(r *Recipe) ([]byte, error)
+func ExportEnvBundle(r *Recipe) (envText, sidecarExt, sidecarText string)
 func (s Set) Resolve(id string) (*Recipe, error)   // extends merged
 func Validate(r *Recipe) []string
 type Fit struct { Status string; Reasons, Modes []string }   // fits|tight|no|unknown
@@ -324,6 +331,8 @@ func SetupRun(id string) (*setup.Run, error)
 func SetupLatestRun() (*setup.Run, error)
 func SetupStepLog(runID, stepID string) ([]byte, error)
 func Plan(ctx context.Context, o runner.PrepareOptions) (*recipe.Plan, error)
+func RecipeSyncStatus() recipe.SyncStatus
+func RecipeSync(ctx context.Context, source string) (recipe.SyncStatus, error)
 func Serve(ctx context.Context, o ServeOptions) (*runner.Record, error) // ErrPrepare, ErrRunActive
 func Bench(ctx context.Context, o bench.Options, progress io.Writer) (*bench.Result, string, error) // ErrAllFailed, *SaveError
 func BenchSuite(ctx context.Context, name string, o bench.Options, progress io.Writer) (*bench.Result, string, error)

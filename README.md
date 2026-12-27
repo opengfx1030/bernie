@@ -98,7 +98,9 @@ bernie doctor                        # problems, each with the fix for your dist
 bernie hw && bernie topo            # GPUs, PCIe switches, P2P
 bernie setup apply --mode container  # install what is missing (root steps are printed)
 bernie setup report                  # what the last setup did: every step, its time and its log
+bernie recipe sync                    # pull community recipes from opengfx1030/recipes
 bernie recipe list                   # recipes that fit this host (vllm, hix2, radiance, strata, tensorfold, llama.cpp)
+bernie recipe export 27b-awq --format env  # export as .env + .yaml/.args for a PR
 bernie recipe plan 27b-awq           # exact env + command, nothing runs
 bernie serve 27b-awq                 # start it
 bernie attach --scan                 # discover running servers without recording
