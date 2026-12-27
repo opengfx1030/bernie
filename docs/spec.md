@@ -273,10 +273,10 @@ other file, script or compose file is required.
 | `bernie recipe list [--all]` | no | Recipes, with fit to this host. `--all` includes recipes that do not fit. |
 | `bernie recipe show <id>` | no | The merged recipe (after `extends`). |
 | `bernie recipe validate [FILE]...` | no | Validate files, or all loaded recipes. |
-| `bernie recipe plan <id> [--set K=V]... [--mode M] [--name N] [--venv DIR] [--engine E] [--device-access A] [--profile P] [--no-tunableop] [--tuning]` | no | The plan, as an exact command and environment. |
-| `bernie recipe sync [--source URL\|PATH] [--json]` | yes (writes `<data>/recipes`) | Sync the community recipe catalog (`opengfx1030/recipes` tarball URL, local `.tar.gz`, or local checkout) into `<data>/recipes/`. |
-| `bernie recipe export <id> [--format yaml\|env] [--out DIR] [--json]` | no* | Export a resolved recipe as schema-1 YAML or an `opengfx1030/recipes` `.env` + `.yaml`/`.args` pair (*writes `DIR` only). |
-| `bernie serve <id> [--set K=V]... [--mode M] [--name N] [--venv DIR] [--engine E] [--device-access A] [--profile P] [--no-tunableop] [--tuning] [--foreground] [--no-pull] [--wait D] [--dash[=ADDR]] [--dry-run]` | yes | Start a run. |
+| `bernie recipe plan <id> [--set K=V]... [--mode M] [--variant V] [--latest] [--name N] [--venv DIR] [--engine E] [--device-access A] [--profile P] [--no-tunableop] [--tuning]` | no | The plan, as an exact command and environment. |
+| `bernie recipe sync [--source URL\|PATH] [--json]` | yes (writes `<data>/recipes`) | Sync the community recipe catalog (`DefaultSyncURL` Worker bundle with GitHub `FallbackSyncURL` fallback and `If-None-Match` 304 caching) into `<data>/recipes/`. |
+| `bernie recipe export <id> [--format yaml\|env\|v2] [--from-run NAME] [--bench ID] [--out DIR] [--json]` | no* | Export a resolved recipe as schema-1 YAML, an `opengfx1030/recipes` `.env` + `.yaml`/`.args` pair, or schema-2 YAML with run/bench receipts (*writes `DIR` only). |
+| `bernie serve <id> [--set K=V]... [--mode M] [--variant V] [--latest] [--name N] [--venv DIR] [--engine E] [--device-access A] [--profile P] [--no-tunableop] [--tuning] [--foreground] [--no-pull] [--wait D] [--dash[=ADDR]] [--dry-run]` | yes | Start a run. |
 | `bernie ps` | no | Runs, with state and health. For an exited run: the known failures in its log. |
 | `bernie smoke [--url URL] [--model NAME]` | no | Check that the running server answers: `/health`, then one chat completion of `What is 2+2? Answer with one number.` so the model applies its chat template. The answer carries the time to the first token, the number of tokens and the output speed under `--json`; the human output prints the server, the model, the answer, the verdict of the check (`ok: contains 4` or `answered`), the TTFT and the tok/s. `--url` picks the server (default: the running run). |
 | `bernie chat [--run NAME] [--max-tokens N] "PROMPT"` | no | Send one prompt to the run (default: the run that serves) and stream the answer to stdout as it comes. The reasoning of a model that sends one goes to stderr, and so does the last line: the run, the model, the time to the first token, the tokens and the tok/s. `--json` streams nothing and prints `{"run", "model", "reply", "reasoning", "ttft_ms", "output_tokens", "tok_s"}`. A run that is not `running` ([§8.3](#83-run-record)) is refused and the exit code is not 0. |
@@ -285,7 +285,7 @@ other file, script or compose file is required.
 | `bernie attach --scan` | no | List the inference servers that run on this host (vLLM, radiance, hix2, llama.cpp or generic OpenAI-compatible servers), with the command that attaches each one ([§8.5](#85-servers-found-on-this-host)). |
 | `bernie stop [NAME]` | yes | Stop a run (the only run if NAME is absent). An attached run is only forgotten. |
 | `bernie logs [NAME] [-f] [--tail N]` | no | Show the log of a run. |
-| `bernie compose <id> [--set K=V]... [--mode M] [--name N] [--venv DIR] [--engine E] [--device-access A] [--profile P] [--no-tunableop] [--tuning] [-o FILE]` | no* | Write a `compose.yml` for the plan (*writes FILE only). |
+| `bernie compose <id> [--set K=V]... [--mode M] [--variant V] [--latest] [--name N] [--venv DIR] [--engine E] [--device-access A] [--profile P] [--no-tunableop] [--tuning] [-o FILE]` | no* | Write a `compose.yml` for the plan (*writes FILE only). |
 | `bernie tune tunableop list` | no | Registered TunableOp profiles. |
 | `bernie tune tunableop status [--venv DIR]` | no | Loaded rocBLAS build, matching profile. |
 | `bernie tune tunableop env [--venv DIR] [--profile P] [--tuning]` | no* | `export` lines for TunableOp (*materializes rows). |
@@ -319,9 +319,11 @@ other file, script or compose file is required.
 A `no*` command writes only its generated files under the state directory.
 
 `recipe plan`, `serve` and `compose` share the launch flags: `--set`,
-`--mode`, `--name`, `--venv`, `--engine`, `--device-access` (`classic`,
-`cdi` or `auto`), `--profile` (force a TunableOp
-profile), `--no-tunableop` and `--tuning`. `serve` adds `--foreground`,
+`--mode`, `--variant`, `--latest`, `--name`, `--venv`, `--engine`,
+`--device-access` (`classic`, `cdi` or `auto`), `--profile` (force a TunableOp
+profile), `--no-tunableop` and `--tuning`. `--variant` selects a named variant
+override from a schema-2 recipe. `--latest` pulls or uses the mutable latest
+image tag instead of a pinned digest. `serve` adds `--foreground`,
 `--no-pull`, `--wait D`, `--dash[=ADDR]` and `--dry-run` (same output as
 `recipe plan`). `serve --wait D` waits up to `D` until the run is
 `running`, like `up`; a run that exits first is reported like in `up`. While it waits,
@@ -1042,15 +1044,26 @@ recipes in layers, in this order:
 5. The files and directories given to `recipe validate`.
 
 `bernie recipe sync` resolves its source from `--source`,
-`$BERNIE_RECIPES_URL`, `config.yaml` (`recipes_source`), or the default
-`https://github.com/opengfx1030/recipes/archive/refs/heads/main.tar.gz`.
+`$BERNIE_RECIPES_URL`, `config.yaml` (`recipes_source`), or `DefaultSyncURL`
+(`https://opengfx1030-recipes.kev29lt.workers.dev/v1/bundle.tar.gz`).
+When `DefaultSyncURL` fails and no custom source is set, sync retries
+`FallbackSyncURL`
+(`https://github.com/opengfx1030/recipes/archive/refs/heads/main.tar.gz`).
+Sync sends `If-None-Match` with the saved `etag`.
+A `304 Not Modified` response keeps the active catalog and returns
+`not_modified: true`.
 It extracts only `engines.lock` and `recipes/**`, validates that at least one
 recipe loads, rejects unsafe tar entries (symlinks, `..`, absolute paths,
 files > 2 MiB), and atomically swaps `<data>/recipes/` with `sync.json`.
 
-`bernie recipe export <id> [--format yaml|env] [--out DIR]` exports a merged
-recipe as schema-1 YAML or as an `opengfx1030/recipes` `.env` + sidecar pair
-ready for a pull request.
+`bernie recipe export <id> [--format yaml|env|v2] [--from-run NAME] [--bench ID] [--out DIR]`
+exports a merged recipe as schema-1 YAML, an `opengfx1030/recipes` `.env` +
+sidecar pair, or schema-2 YAML.
+With `--format v2`, `--from-run` populates engine and runtime metadata from a
+recorded run and `--bench` attaches a benchmark receipt.
+
+The `radiance` engine refers to `opengfx1030/radiance`, the `gfx1030` fork of
+`StillDeadcode/radiance`.
 
 Rules:
 
@@ -1121,6 +1134,33 @@ why:                            # optional; one short reason per setting
   args.max-num-seqs: Eight slots match the validated serving profile.
   tuning.tunableop_profile: The solver rows match this rocBLAS build.
 ```
+
+#### Schema v2 and qualification tiers
+
+Schema v2 (`schema: 2`) extends schema v1 with reproducible hardware, engine,
+variant and receipt blocks:
+
+| Block | Purpose |
+|---|---|
+| `hardware` | Target GPU class, arch, VRAM per GPU, power cap and host topology notes. |
+| `engine` | Engine name, repository, pinned commit and image digest (for example `opengfx1030/radiance`, the `gfx1030` fork of `StillDeadcode/radiance`). |
+| `runtime` | Serving mode, entrypoint, environment, flags and container settings. |
+| `variants` | Named configuration overrides selectable with `--variant <name>`. |
+| `receipts` | Benchmark and stability receipts (`stage`, `max_seq_len`, throughput, power cap and `kfd_evicted_ms_delta`). |
+
+Qualification tiers follow the `hix2` standard:
+
+| Status | Qualification rule |
+|---|---|
+| `validated` | Requires a Stage B (`stage: "B"`) receipt passing all gates: `engine_commit`, `image_digest` (for docker), `envelope.max_seqs >= 4`, `kfd_evicted_ms_delta == 0`, `cached_tokens_cold == 0`, `zero_nans == true`, `needle_all_pass == true`, `cold_prefill` `>= 200K` with `needle: pass`, `decode_c1` (`math512` + `code512`), `concurrent` (`c >= 4`), and `mixed.stalls_250ms`. |
+| `experimental` | Runs on target hardware, but lacks a qualifying Stage B receipt. |
+| `reference` | Starter or baseline configuration without hardware qualification receipts. |
+
+`recipe list` exposes derived fields when available: `schema`, `max_seq_len`,
+`context_tier` (`262K+`, `200K`, `128K`, `64K`), `variants`, `engine_commit`,
+`image_digest` and `perf` (`decode_c1_tok_s`, `peak_agg_tok_s`,
+`prefill_tok_s`, `power_cap_w`, `vram_per_gpu_gib`, `mode`, `stage`,
+`host_gpu`, `receipt_count`).
 
 ### 7.3 Merge rules
 
@@ -2465,12 +2505,12 @@ The sparklines of the last minute keep every sample.
 | GET | `/api/topo/check` | `topo --check` JSON (query `recipe`) |
 | GET | `/api/doctor` | `doctor` JSON (query `category`, repeatable; `venv`) |
 | GET | `/api/glossary` | the words bernie uses that a reader who has never run vLLM may not know: `{"words": [{"term": "HIP", "meaning": "The number a program uses to name a GPU."}]}`. The page lists the words that stand on the tab it is on. |
-| GET | `/api/recipes` | `recipe list --all` JSON |
-| GET | `/api/recipes/sync` | community recipe catalog sync status: `{active, source, default_source, synced_at, sha256, recipe_count, engines, errors}` |
-| POST | `/api/recipes/sync` | sync community recipes (`{"source": ""}` optional body) → updated `SyncStatus` (`400` invalid local path, `502` fetch/extract failure) |
-| GET | `/api/recipes/{id}/plan` | `recipe plan` JSON (query `set=K=V`, repeatable; `mode`; `name`). A container plan with an image also carries `compose`: the generated `compose.yml` (ia.md §5 R42). |
+| GET | `/api/recipes` | `recipe list --all` JSON. Items add optional `schema`, `max_seq_len`, `context_tier`, `variants`, `engine_commit`, `image_digest` and `perf`. |
+| GET | `/api/recipes/sync` | community recipe catalog sync status: `{active, source, default_source, synced_at, sha256, etag, not_modified, recipe_count, engines, errors}` |
+| POST | `/api/recipes/sync` | sync community recipes (`{"source": ""}` optional body) → updated `SyncStatus` with optional `etag` and `not_modified` (`400` invalid local path, `502` fetch/extract failure) |
+| GET | `/api/recipes/{id}/plan` | `recipe plan` JSON (query `set=K=V`, repeatable; `mode`; `name`; `variant`; `latest=1\|true`). A container plan with an image also carries `compose`: the generated `compose.yml` (ia.md §5 R42). |
 | GET | `/api/runs` | `ps` JSON. An exited run has `findings` ([§8.3](#83-run-record)); the inline logs section in Recipes & Tuning (`#recipes/logs`) shows them next to its log. A live run has `phase` ([§5.4](#54-log-phase)); Dashboard and inline logs show the sentence under its state badge. |
-| POST | `/api/runs` | `{"recipe": "", "set": ["K=V"], "mode": "", "name": ""}` → run record. A name that is already running answers 409 Conflict. |
+| POST | `/api/runs` | `{"recipe": "", "set": ["K=V"], "mode": "", "name": "", "variant": "", "latest": false}` → run record. A name that is already running answers 409 Conflict. |
 | DELETE | `/api/runs/{name}` | stop (an attached run is only forgotten) |
 | GET | `/api/discover` | the inference servers of this host ([§8.5](#85-servers-found-on-this-host)). Read-only. |
 | POST | `/api/attach` | `{"url", "name", "recipe"}` → `{"run", "note"}`: attach a running server ([§8.4](#84-attached-servers)). An empty url answers 400; a server that fails a check answers 502 with the reason. |

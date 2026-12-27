@@ -4,7 +4,7 @@ async function viewRecipes(root) {
   if (typeof adv === "undefined") window.adv = { errors: {} };
   const st = {
     discovered: null, runs: [], recipes: [], recipeErrors: [], sync: null,
-    selectedId: "", filter: "all", mode: "container", overrideText: "",
+    selectedId: "", filter: "all", mode: "container", variant: "", overrideText: "",
     plan: null, planKey: "", planError: "",
     tuning: null, doctor: null, jobs: [], errors: {},
   };
@@ -15,7 +15,8 @@ async function viewRecipes(root) {
     try {
       const res = await api("/api/recipes/sync", { method: "POST", body: {} });
       const n = (res && res.recipe_count) || 0;
-      toast("Synced " + n + (n === 1 ? " community recipe." : " community recipes."), true);
+      toast(res && res.not_modified ? "Community catalog already up to date (304)."
+        : "Synced " + n + (n === 1 ? " community recipe." : " community recipes."), true);
       await load(false);
     } catch (e) { toast("Sync failed: " + ((e && e.message) || e), false); }
     finally { syncBtn.disabled = false; syncBtn.textContent = "Sync recipes"; }
@@ -46,12 +47,32 @@ async function viewRecipes(root) {
     section("tuning", "Engine & GPU tuning", powerCard.el, tuningBox, toolsCard.el, extraTuning));
 
   const parseSets = (raw) => String(raw || "").split(/[\s,]+/).map((s) => s.trim()).filter((s) => s.includes("="));
-  const currentPlanKey = () => [st.selectedId, st.mode, parseSets(st.overrideText).join(",")].join("|");
+  const currentPlanKey = () => [st.selectedId, st.mode, st.variant, parseSets(st.overrideText).join(",")].join("|");
   const fitStatus = (r) => (r && r.fit && r.fit.status) || "unknown";
   const isFitting = (r) => fitStatus(r) === "fits" || fitStatus(r) === "tight";
   const engineOf = (r) => (r && r.engine) || (r && r.entrypoint === "command" ? "command" : "vllm");
   const fitPill = (s) => statePill({ fits: "ok", tight: "warn", no: "fail" }[s] || "skip",
     { fits: "Fits", tight: "Tight", no: "No fit" }[s] || "Unknown");
+  const statusTierPill = (r) => {
+    const raw = String((r && r.status) || "").toLowerCase();
+    const lbl = { validated: "Val", experimental: "Exp", reference: "Ref" }[raw] || "";
+    const tier = (r && r.context_tier) ? String(r.context_tier) : "";
+    const text = [lbl, tier].filter(Boolean).join(" · ");
+    if (!text) return "–";
+    const cls = { validated: "ok", experimental: "warn", reference: "info" }[raw] || "skip";
+    return h("span.pill.recipe-tier-pill." + cls, { title: [raw, tier].filter(Boolean).join(" · ") }, text);
+  };
+  const perfText = (r) => {
+    const p = r && r.perf;
+    if (!p) return "–";
+    const rate = p.decode_c1_tok_s > 0 ? Number(p.decode_c1_tok_s).toFixed(1) + " c=1"
+      : p.peak_agg_tok_s > 0 ? Number(p.peak_agg_tok_s).toFixed(0) + " peak"
+        : p.prefill_tok_s > 0 ? Number(p.prefill_tok_s).toFixed(0) + " pf" : "";
+    const text = [rate, p.power_cap_w > 0 ? Math.round(p.power_cap_w) + "W" : ""].filter(Boolean).join(" · ");
+    if (!text) return "–";
+    const tip = [p.mode, p.stage ? "Stage " + p.stage : "", p.host_gpu, p.receipt_count ? p.receipt_count + " receipt(s)" : ""].filter(Boolean).join(" · ");
+    return h("span.recipe-perf", { title: tip || null }, text);
+  };
   const runPill = (w) => statePill(
     w === "running" ? "ok" : w === "starting" ? "running" : (w === "exited" || w === "stopped") ? "fail" : "skip",
     { running: "Running", starting: "Starting" }[w] || w || "Unknown");
@@ -157,7 +178,9 @@ async function viewRecipes(root) {
     if (s && s.active) {
       const sha = s.sha256 ? " (" + s.sha256.slice(0, 12) + ")" : "";
       const n = s.recipe_count || 0;
-      return h("p.small.muted", "Community catalog: " + n + (n === 1 ? " recipe" : " recipes") + sha + " · synced");
+      const errNote = Array.isArray(s.errors) && s.errors.length ? " · " + s.errors.length + " error(s)" : "";
+      const state = s.not_modified ? " · up to date" : " · synced";
+      return h("p.small.muted", "Community catalog: " + n + (n === 1 ? " recipe" : " recipes") + sha + state + errNote);
     }
     return h("p.small.muted", "Using built-in recipes. Click Sync recipes to pull opengfx1030/recipes.");
   };
@@ -192,15 +215,17 @@ async function viewRecipes(root) {
     const shown = st.recipes.filter((r) => st.filter === "all" ? true
       : st.filter === "fits" ? isFitting(r) : engineOf(r) === st.filter);
     const selectRecipe = (id) => {
+      if (st.selectedId !== id) st.variant = "";
       st.selectedId = id; st.plan = null; st.planKey = ""; st.planError = ""; paintRecipes();
     };
     const rows = shown.map((r) => {
       const selected = r.id === st.selectedId;
       const btn = h("button.small", { type: "button", "aria-pressed": String(selected) }, selected ? "Selected" : "Select");
       btn.addEventListener("click", () => selectRecipe(r.id));
-      const tr = h("tr", { class: selected ? "recipes-row recipes-selected" : "recipes-row" }, h("td", fitPill(fitStatus(r))),
+      const tr = h("tr", { class: selected ? "recipes-row recipes-selected" : "recipes-row" },
+        h("td", fitPill(fitStatus(r))), h("td", statusTierPill(r)),
         h("td", h("b", r.name || r.id), r.name && r.name !== r.id ? h("div.small.muted", r.id) : null),
-        h("td", engineOf(r)), h("td", archLabel(r)), h("td", r.description || "–"), h("td", btn));
+        h("td", engineOf(r)), h("td", archLabel(r)), h("td", perfText(r)), h("td", r.description || "–"), h("td", btn));
       tr.addEventListener("click", (e) => {
         if (e.target && e.target.closest("button, a, input, select")) return;
         selectRecipe(r.id);
@@ -208,7 +233,7 @@ async function viewRecipes(root) {
       return tr;
     });
     const body = shown.length
-      ? h("div.scroll.recipes-table-wrap", h("table", tableHead(["Fit", "Recipe", "Engine", "Arch", "Description", "Action"]), h("tbody", rows)))
+      ? h("div.scroll.recipes-table-wrap", h("table", tableHead(["Fit", "Status / Tier", "Recipe", "Engine", "Arch", "Perf", "Description", "Action"]), h("tbody", rows)))
       : h("p.small.muted", "No recipes match the selected filter.");
     put(recipeListBox, cardHead("Recipes", "/api/recipes", syncBtn), syncNote(),
       st.recipeErrors.length ? h("p.small.muted", st.recipeErrors.length + " recipe file(s) had load errors.") : null,
@@ -220,6 +245,7 @@ async function viewRecipes(root) {
     if (!st.selectedId) { toast("Select a recipe first.", false); return; }
     const key = currentPlanKey();
     const qs = new URLSearchParams({ mode: st.mode });
+    if (st.variant) qs.set("variant", st.variant);
     for (const s of parseSets(st.overrideText)) qs.append("set", s);
     previewBtn.disabled = true; startBtn.disabled = true; st.planError = "";
     try {
@@ -245,6 +271,12 @@ async function viewRecipes(root) {
       placeholder: "args.port=8000 args.max-model-len=32768",
     });
     const modeField = h("div.recipes-plan-field", h("label", { for: "recipes-plan-mode" }, "Mode"), modeSel);
+    const variants = selRecipe && Array.isArray(selRecipe.variants) ? selRecipe.variants : [];
+    if (st.variant && !variants.includes(st.variant)) st.variant = "";
+    const variantSel = variants.length ? h("select.recipes-plan-variant", { id: "recipes-plan-variant" },
+      h("option", { value: "", selected: !st.variant }, "Default"),
+      variants.map((v) => h("option", { value: v, selected: st.variant === v }, v))) : null;
+    const variantField = variantSel ? h("div.recipes-plan-field", h("label", { for: "recipes-plan-variant" }, "Variant"), variantSel) : null;
     const overrideField = h("div.recipes-plan-field.recipes-plan-field-grow",
       h("label", { for: "recipes-plan-overrides" }, "Overrides"), overrideInput);
     const previewBtn = h("button", { type: "button", disabled: !st.selectedId }, "Preview plan");
@@ -253,15 +285,16 @@ async function viewRecipes(root) {
     const invalidate = () => { st.plan = null; st.planKey = ""; startBtn.disabled = true; };
 
     modeSel.addEventListener("change", () => { st.mode = modeSel.value; invalidate(); });
+    if (variantSel) variantSel.addEventListener("change", () => { st.variant = variantSel.value; invalidate(); });
     overrideInput.addEventListener("input", () => { st.overrideText = overrideInput.value; invalidate(); });
     previewBtn.addEventListener("click", () => previewPlan(previewBtn, startBtn));
     startBtn.addEventListener("click", async () => {
       if (!st.plan || st.planKey !== currentPlanKey()) return;
       startBtn.disabled = true;
       try {
-        const res = await api("/api/runs", {
-          method: "POST", body: { recipe: st.selectedId, mode: st.mode, set: parseSets(st.overrideText) },
-        });
+        const res = await api("/api/runs", { method: "POST", body: {
+          recipe: st.selectedId, mode: st.mode, set: parseSets(st.overrideText), ...(st.variant ? { variant: st.variant } : {}),
+        } });
         toast("Started " + ((res && res.name) || st.selectedId) + ".", true);
         await load(false);
       } catch (e) { toast("Start failed: " + ((e && e.message) || e), false); startBtn.disabled = false; }
@@ -286,12 +319,12 @@ async function viewRecipes(root) {
             : "Select a recipe above, then preview its plan.");
 
     const exportHint = st.selectedId
-      ? cmdBlock("bernie recipe export " + sh(st.selectedId) + " --format env", "Copy export command")
+      ? cmdBlock("bernie recipe export " + sh(st.selectedId) + " --format v2", "Copy export command")
       : null;
 
     put(planBox, cardHead("Launch plan", st.selectedId ? "/api/recipes/" + encodeURIComponent(st.selectedId) + "/plan" : ""),
       selLine,
-      h("div.recipes-plan-controls", modeField, overrideField, previewBtn, startBtn), detail, exportHint);
+      h("div.recipes-plan-controls", modeField, variantField, overrideField, previewBtn, startBtn), detail, exportHint);
   }
 
   function paintTuning() {
@@ -342,9 +375,9 @@ async function viewRecipes(root) {
     st.sync = syncDoc;
     if (!st.selectedId && st.recipes.length) {
       const best = st.recipes.find((r) => fitStatus(r) === "fits") || st.recipes[0];
-      st.selectedId = best.id;
+      st.selectedId = best.id; st.variant = "";
     } else if (st.selectedId && !st.recipes.some((r) => r.id === st.selectedId)) {
-      st.selectedId = st.recipes[0] ? st.recipes[0].id : ""; st.plan = null; st.planKey = "";
+      st.selectedId = st.recipes[0] ? st.recipes[0].id : ""; st.variant = ""; st.plan = null; st.planKey = "";
     }
     st.tuning = tuningDoc; st.doctor = doctorDoc; st.jobs = Array.isArray(jobsDoc) ? jobsDoc : [];
     if (typeof adv === "object" && adv) {

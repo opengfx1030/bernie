@@ -3,12 +3,11 @@ package serving
 import (
 	"fmt"
 	"io"
-	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/opengfx1030/bernie/internal/app"
 	"github.com/opengfx1030/bernie/internal/cli"
+	"github.com/opengfx1030/bernie/internal/serving/bench"
 	"github.com/opengfx1030/bernie/internal/serving/recipe"
 )
 
@@ -56,7 +55,11 @@ func printRecipeSync(w io.Writer, st recipe.SyncStatus) {
 	} else if st.SHA256 != "" {
 		sha = st.SHA256
 	}
-	fmt.Fprintf(w, "source:  %s\n", cli.OrDash(st.Source))
+	note := ""
+	if st.NotModified {
+		note = " (up to date)"
+	}
+	fmt.Fprintf(w, "source:  %s%s\n", cli.OrDash(st.Source), note)
 	fmt.Fprintf(w, "recipes: %d\n", st.RecipeCount)
 	fmt.Fprintf(w, "engines: %s\n", engines)
 	fmt.Fprintf(w, "sha256:  %s\n", sha)
@@ -74,30 +77,42 @@ func printRecipeSync(w io.Writer, st recipe.SyncStatus) {
 func newRecipeExportCmd() *cli.Command {
 	exportCmd := &cli.Command{
 		Name:    "export",
-		Summary: "Export a resolved recipe as schema-1 YAML or an env bundle",
-		Usage:   "<id> [--format yaml|env] [--out DIR]",
+		Summary: "Export a resolved recipe as schema-2 YAML, schema-1 YAML, or an env bundle",
+		Usage:   "[<id>] [--from-run NAME] [--bench ID] [--format v2|yaml|env] [--out DIR]",
 	}
 	exportCmd.Run = func(c *cli.Context, args []string) error {
 		fs := c.Flags(exportCmd)
-		format := fs.String("format", "yaml", "export format: yaml or env")
+		format := fs.String("format", "yaml", "export format: v2, yaml or env")
+		fromRun := fs.String("from-run", "", "build recipe from a recorded run (env vars are scrubbed)")
+		benchID := fs.String("bench", "", "attach a partial receipt from a saved benchmark id")
 		outDir := fs.String("out", "", "write exported files into DIR instead of stdout")
 		pos, err := cli.Parse(fs, args)
 		if err != nil {
 			return err
 		}
-		if len(pos) != 1 {
-			return cli.Usagef("recipe export needs exactly one recipe id")
-		}
 		fmtName := strings.ToLower(strings.TrimSpace(*format))
-		if fmtName != "yaml" && fmtName != "env" {
-			return cli.Usagef("export format must be yaml or env, not %q", *format)
+		if fmtName != "yaml" && fmtName != "v2" && fmtName != "env" {
+			return cli.Usagef("export format must be v2, yaml or env, not %q", *format)
 		}
-		r, err := recipe.Load().Resolve(pos[0])
+		r, rec, err := loadExportRecipe(pos, *fromRun)
 		if err != nil {
 			return err
 		}
+		if *benchID != "" {
+			br, err := bench.Get(*benchID)
+			if err != nil {
+				return err
+			}
+			r.Receipts = append(r.Receipts, receiptFromBench(br, rec))
+		}
 		var files []exportFile
 		switch fmtName {
+		case "v2":
+			b, err := recipe.ExportV2YAML(r)
+			if err != nil {
+				return err
+			}
+			files = []exportFile{{Name: r.ID + ".recipe.yaml", Content: string(b)}}
 		case "yaml":
 			b, err := recipe.ExportYAML(r)
 			if err != nil {
@@ -124,7 +139,7 @@ func newRecipeExportCmd() *cli.Command {
 				}
 				return
 			}
-			if fmtName == "yaml" {
+			if fmtName == "yaml" || fmtName == "v2" {
 				_, _ = io.WriteString(w, files[0].Content)
 				return
 			}
@@ -140,21 +155,4 @@ func newRecipeExportCmd() *cli.Command {
 		})
 	}
 	return exportCmd
-}
-
-func writeExportFiles(outDir, id string, files []exportFile) error {
-	if filepath.Base(id) != id || id == "." || id == ".." {
-		return fmt.Errorf("recipe id %q is not a safe filename", id)
-	}
-	if err := os.MkdirAll(outDir, 0o755); err != nil {
-		return err
-	}
-	for i := range files {
-		p := filepath.Join(outDir, files[i].Name)
-		if err := os.WriteFile(p, []byte(files[i].Content), 0o644); err != nil {
-			return err
-		}
-		files[i].Path = p
-	}
-	return nil
 }

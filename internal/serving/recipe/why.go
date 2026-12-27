@@ -97,6 +97,7 @@ func validateWhy(r *Recipe) []string {
 				errs = append(errs, fmt.Sprintf("why.%s: recipe has no args.%s setting", key, name))
 			}
 		case key == "tuning.tunableop_profile":
+		case r.Schema == 2 && (strings.HasPrefix(key, "hardware.") || strings.HasPrefix(key, "runtime.")):
 		default:
 			errs = append(errs, fmt.Sprintf("why.%s: want env.NAME, args.FLAG or tuning.tunableop_profile", key))
 		}

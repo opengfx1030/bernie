@@ -1,29 +1,34 @@
 package recipe
 
 import (
-	"archive/tar"
 	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
-	"io/fs"
 	"net/http"
 	"os"
-	"path"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/opengfx1030/bernie/internal/support/paths"
 )
 
-// DefaultSyncURL is the upstream opengfx1030/recipes archive fetched by Sync.
-const DefaultSyncURL = "https://github.com/opengfx1030/recipes/archive/refs/heads/main.tar.gz"
+// DefaultSyncURL is the primary opengfx1030/recipes bundle fetched by Sync.
+// FallbackSyncURL is the GitHub archive used when DefaultSyncURL fails with
+// a transport error or HTTP 5xx.
+const (
+	DefaultSyncURL  = "https://opengfx1030-recipes.kev29lt.workers.dev/v1/bundle.tar.gz"
+	FallbackSyncURL = "https://github.com/opengfx1030/recipes/archive/refs/heads/main.tar.gz"
+)
+
+var (
+	fallbackSyncURL = FallbackSyncURL
+	syncTransport   http.RoundTripper
+)
 
 const (
 	syncManifestName    = "sync.json"
@@ -44,6 +49,8 @@ type SyncStatus struct {
 	DefaultSource string   `json:"default_source"`
 	SyncedAt      string   `json:"synced_at,omitempty"`
 	SHA256        string   `json:"sha256,omitempty"`
+	ETag          string   `json:"etag,omitempty"`
+	NotModified   bool     `json:"not_modified,omitempty"`
 	RecipeCount   int      `json:"recipe_count"`
 	Engines       []string `json:"engines,omitempty"`
 	Errors        []string `json:"errors,omitempty"`
@@ -81,6 +88,7 @@ func Sync(ctx context.Context, source string) (SyncStatus, error) {
 		ctx = context.Background()
 	}
 	target := SyncDir()
+	prev := ReadSyncStatus()
 	parent := filepath.Dir(target)
 	if _, err := paths.Ensure(parent); err != nil {
 		return SyncStatus{}, err
@@ -93,24 +101,38 @@ func Sync(ctx context.Context, source string) (SyncStatus, error) {
 	if err := os.Chmod(stage, 0o755); err != nil {
 		return SyncStatus{}, err
 	}
-	sum, err := populateStage(ctx, source, stage)
+	res, err := populateStage(ctx, source, stage, prev)
 	if err != nil {
 		return SyncStatus{}, err
 	}
+	if res.notModified {
+		prev.DefaultSource = DefaultSyncURL
+		prev.Source = res.source
+		prev.SyncedAt = time.Now().UTC().Format(time.RFC3339)
+		prev.NotModified = true
+		if res.etag != "" {
+			prev.ETag = res.etag
+		}
+		if err := writeSyncManifest(target, prev); err != nil {
+			return SyncStatus{}, err
+		}
+		return prev, nil
+	}
 	if !isDir(filepath.Join(stage, "recipes")) {
-		return SyncStatus{}, fmt.Errorf("sync source %q contains no recipes/ directory", source)
+		return SyncStatus{}, fmt.Errorf("sync source %q contains no recipes/ directory", res.source)
 	}
 	set := Set{Recipes: map[string]*Recipe{}, Errors: []LoadError{}}
 	set.loadCommunityDir(stage)
-	if len(set.Recipes) == 0 {
+	ids := set.IDs(false)
+	if len(ids) == 0 {
 		if len(set.Errors) > 0 {
-			return SyncStatus{}, fmt.Errorf("sync source %q yielded 0 valid recipes (%s: %s)", source, set.Errors[0].Source, set.Errors[0].Err)
+			return SyncStatus{}, fmt.Errorf("sync source %q yielded 0 valid recipes (%s: %s)", res.source, set.Errors[0].Source, set.Errors[0].Err)
 		}
-		return SyncStatus{}, fmt.Errorf("sync source %q yielded 0 recipes", source)
+		return SyncStatus{}, fmt.Errorf("sync source %q yielded 0 recipes", res.source)
 	}
 	engines := map[string]bool{}
-	for _, r := range set.Recipes {
-		if r.Engine != "" {
+	for _, id := range ids {
+		if r := set.Recipes[id]; r != nil && r.Engine != "" {
 			engines[r.Engine] = true
 		}
 	}
@@ -121,51 +143,104 @@ func Sync(ctx context.Context, source string) (SyncStatus, error) {
 		errMsgs = append(errMsgs, fmt.Sprintf("%s: %s", src, e.Err))
 	}
 	st := SyncStatus{
-		Active: true, Source: source, DefaultSource: DefaultSyncURL,
-		SyncedAt: time.Now().UTC().Format(time.RFC3339), SHA256: sum,
-		RecipeCount: len(set.Recipes), Engines: sortedKeys(engines), Errors: errMsgs,
+		Active: true, Source: res.source, DefaultSource: DefaultSyncURL,
+		SyncedAt: time.Now().UTC().Format(time.RFC3339), SHA256: res.sum,
+		ETag: res.etag, NotModified: false,
+		RecipeCount: len(ids), Engines: sortedKeys(engines), Errors: errMsgs,
 	}
-	mb, err := json.MarshalIndent(st, "", "  ")
-	if err != nil {
-		return SyncStatus{}, err
-	}
-	if err := os.WriteFile(filepath.Join(stage, syncManifestName), append(mb, '\n'), 0o644); err != nil {
+	if err := writeSyncManifest(stage, st); err != nil {
 		return SyncStatus{}, err
 	}
 	return st, swapDir(stage, target)
 }
 
-func populateStage(ctx context.Context, source, stage string) (string, error) {
-	var data []byte
-	if strings.HasPrefix(source, "http://") || strings.HasPrefix(source, "https://") {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
+type stageResult struct {
+	source      string
+	sum         string
+	etag        string
+	notModified bool
+}
+
+func writeSyncManifest(dir string, st SyncStatus) error {
+	mb, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return err
+	}
+	dst := filepath.Join(dir, syncManifestName)
+	tmp := dst + ".tmp"
+	if err := os.WriteFile(tmp, append(mb, '\n'), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, dst)
+}
+
+func populateStage(ctx context.Context, source, stage string, prev SyncStatus) (stageResult, error) {
+	if isHTTPURL(source) {
+		res, data, retryFallback, err := fetchSyncHTTP(ctx, source, prev)
+		if err != nil && retryFallback && source == DefaultSyncURL && fallbackSyncURL != "" && fallbackSyncURL != source {
+			res, data, _, err = fetchSyncHTTP(ctx, fallbackSyncURL, prev)
+		}
 		if err != nil {
-			return "", err
+			return stageResult{}, err
 		}
-		resp, err := (&http.Client{Timeout: syncTimeout}).Do(req)
-		if err != nil {
-			return "", err
+		if res.notModified {
+			return res, nil
 		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			return "", fmt.Errorf("fetch %s: HTTP %d", source, resp.StatusCode)
-		}
-		data, err = readLimited(resp.Body, maxTarballBytes, "fetch "+source+": archive")
-		if err != nil {
-			return "", err
-		}
-	} else if info, err := os.Stat(source); err != nil {
-		return "", err
-	} else if info.IsDir() {
-		return copyCommunityDir(source, stage)
-	} else {
-		var err error
-		if data, err = readLimitedFile(source, maxTarballBytes); err != nil {
-			return "", err
-		}
+		h := sha256.Sum256(data)
+		res.sum = hex.EncodeToString(h[:])
+		return res, extractTarGz(bytes.NewReader(data), stage)
+	}
+	info, err := os.Stat(source)
+	if err != nil {
+		return stageResult{}, err
+	}
+	if info.IsDir() {
+		sum, err := copyCommunityDir(source, stage)
+		return stageResult{source: source, sum: sum}, err
+	}
+	data, err := readLimitedFile(source, maxTarballBytes)
+	if err != nil {
+		return stageResult{}, err
 	}
 	h := sha256.Sum256(data)
-	return hex.EncodeToString(h[:]), extractTarGz(bytes.NewReader(data), stage)
+	return stageResult{source: source, sum: hex.EncodeToString(h[:])}, extractTarGz(bytes.NewReader(data), stage)
+}
+
+func isHTTPURL(s string) bool {
+	return strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://")
+}
+
+func fetchSyncHTTP(ctx context.Context, url string, prev SyncStatus) (stageResult, []byte, bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return stageResult{}, nil, false, err
+	}
+	if prev.Active && prev.Source == url && prev.ETag != "" {
+		req.Header.Set("If-None-Match", prev.ETag)
+	}
+	client := &http.Client{Timeout: syncTimeout, Transport: syncTransport}
+	resp, err := client.Do(req)
+	if err != nil {
+		return stageResult{}, nil, true, err
+	}
+	defer resp.Body.Close()
+	etag := resp.Header.Get("ETag")
+	if resp.StatusCode == http.StatusNotModified {
+		if !prev.Active {
+			return stageResult{}, nil, false, fmt.Errorf("fetch %s: unexpected HTTP 304 without an active local catalog", url)
+		}
+		return stageResult{source: url, etag: etag, notModified: true}, nil, false, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return stageResult{}, nil, resp.StatusCode >= 500, fmt.Errorf("fetch %s: HTTP %d", url, resp.StatusCode)
+	}
+	data, err := readLimited(resp.Body, maxTarballBytes, "fetch "+url+": archive")
+	if err != nil {
+		// Never fall back to GitHub when the primary returned HTTP 200 with an oversized archive.
+		retry := !strings.Contains(err.Error(), "exceeds")
+		return stageResult{}, nil, retry, err
+	}
+	return stageResult{source: url, etag: etag}, data, false, nil
 }
 
 func readLimited(r io.Reader, limit int64, label string) ([]byte, error) {
@@ -184,161 +259,3 @@ func readLimitedFile(p string, limit int64) ([]byte, error) {
 	defer f.Close()
 	return readLimited(f, limit, p)
 }
-
-func writeRelFile(dst, rel string, data []byte) error {
-	out := filepath.Join(dst, filepath.FromSlash(rel))
-	if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(out, data, 0o644)
-}
-
-func extractTarGz(r io.Reader, dst string) error {
-	gz, err := gzip.NewReader(r)
-	if err != nil {
-		return fmt.Errorf("gzip: %w", err)
-	}
-	defer gz.Close()
-	tr, stripPrefix, prefixSet := tar.NewReader(gz), "", false
-	var totalBytes int64
-	var entries int
-	for {
-		hdr, err := tr.Next()
-		if err == io.EOF {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("tar: %w", err)
-		}
-		entries++
-		if entries > maxExtractedEntries {
-			return fmt.Errorf("tar archive exceeds %d entries", maxExtractedEntries)
-		}
-		switch hdr.Typeflag {
-		case tar.TypeXHeader, tar.TypeXGlobalHeader, tar.TypeGNULongName, tar.TypeGNULongLink:
-			continue
-		case tar.TypeSymlink, tar.TypeLink:
-			return fmt.Errorf("tar entry %q: symlinks and hard links are not allowed", hdr.Name)
-		}
-		raw := strings.ReplaceAll(hdr.Name, "\\", "/")
-		if strings.HasPrefix(raw, "/") || filepath.IsAbs(raw) {
-			return fmt.Errorf("tar entry %q: absolute paths are not allowed", hdr.Name)
-		}
-		for _, seg := range strings.Split(raw, "/") {
-			if seg == ".." {
-				return fmt.Errorf("tar entry %q: path traversal is not allowed", hdr.Name)
-			}
-		}
-		clean := path.Clean(strings.TrimPrefix(raw, "./"))
-		if clean == "." {
-			continue
-		}
-		if !prefixSet {
-			prefixSet = true
-			if first, _, hasSlash := strings.Cut(clean, "/"); first != "recipes" && first != "engines.lock" && (hasSlash || hdr.Typeflag == tar.TypeDir) {
-				stripPrefix = first + "/"
-			}
-		}
-		rel := clean
-		if stripPrefix != "" {
-			if clean+"/" == stripPrefix || !strings.HasPrefix(clean, stripPrefix) {
-				continue
-			}
-			rel = strings.TrimPrefix(clean, stripPrefix)
-		}
-		if !isAllowedSyncPath(rel) {
-			continue
-		}
-		if hdr.Typeflag == tar.TypeDir {
-			if err := os.MkdirAll(filepath.Join(dst, filepath.FromSlash(rel)), 0o755); err != nil {
-				return err
-			}
-			continue
-		}
-		if hdr.Typeflag != tar.TypeReg {
-			return fmt.Errorf("tar entry %q: non-regular files are not allowed", hdr.Name)
-		}
-		if hdr.Size > maxFileBytes {
-			return fmt.Errorf("tar entry %q: file exceeds %d bytes", hdr.Name, maxFileBytes)
-		}
-		data, err := readLimited(tr, maxFileBytes, "tar entry "+hdr.Name)
-		if err != nil {
-			return err
-		}
-		totalBytes += int64(len(data))
-		if totalBytes > maxExtractedBytes {
-			return fmt.Errorf("tar archive exceeds %d bytes extracted", maxExtractedBytes)
-		}
-		if err := writeRelFile(dst, rel, data); err != nil {
-			return err
-		}
-	}
-}
-
-func copyCommunityDir(src, dst string) (string, error) {
-	recipesSrc := filepath.Join(src, "recipes")
-	if !isDir(recipesSrc) {
-		return "", fmt.Errorf("%s contains no recipes/ directory", src)
-	}
-	copied := map[string][]byte{}
-	if fi, err := os.Lstat(filepath.Join(src, "engines.lock")); err == nil {
-		if !fi.Mode().IsRegular() {
-			return "", fmt.Errorf("engines.lock must be a regular file")
-		}
-		if data, err := readLimitedFile(filepath.Join(src, "engines.lock"), maxFileBytes); err != nil {
-			return "", err
-		} else {
-			copied["engines.lock"] = data
-		}
-	}
-	if err := filepath.WalkDir(recipesSrc, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return err
-		}
-		if d.Type()&os.ModeSymlink != 0 || !d.Type().IsRegular() {
-			return fmt.Errorf("%s: symlinks and non-regular files are not allowed", p)
-		}
-		rel, err := filepath.Rel(src, p)
-		if err != nil {
-			return err
-		}
-		data, err := readLimitedFile(p, maxFileBytes)
-		if err == nil {
-			copied[filepath.ToSlash(rel)] = data
-		}
-		return err
-	}); err != nil {
-		return "", err
-	}
-	h := sha256.New()
-	for _, rel := range sortedKeys(copied) {
-		h.Write([]byte(rel + "\x00"))
-		h.Write(copied[rel])
-		h.Write([]byte{0})
-		if err := writeRelFile(dst, rel, copied[rel]); err != nil {
-			return "", err
-		}
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-func isAllowedSyncPath(rel string) bool {
-	return rel == "engines.lock" || rel == "recipes" || strings.HasPrefix(rel, "recipes/")
-}
-
-func swapDir(stage, target string) error {
-	if _, err := os.Stat(target); os.IsNotExist(err) {
-		return os.Rename(stage, target)
-	}
-	backup := target + ".old-" + strconv.FormatInt(time.Now().UnixNano(), 10)
-	if err := os.Rename(target, backup); err != nil {
-		return err
-	}
-	if err := os.Rename(stage, target); err != nil {
-		_ = os.Rename(backup, target)
-		return err
-	}
-	return os.RemoveAll(backup)
-}
-
-func isDir(p string) bool { fi, err := os.Stat(p); return err == nil && fi.IsDir() }

@@ -136,7 +136,7 @@ func TestValidate(t *testing.T) {
 		{"device access", leaf + "container: {image: img, device_access: cdi}\n", nil},
 		{"bad device access", leaf + "container: {image: img, device_access: gpu}\n", []string{"container.device_access: want one of classic, cdi, auto"}},
 		{"bad status", strings.Replace(leaf, "experimental", "great", 1), []string{"status: want one of"}},
-		{"schema 2", strings.Replace(leaf, "schema: 1", "schema: 2", 1), []string{"schema: want 1"}},
+		{"schema 3", strings.Replace(leaf, "schema: 1", "schema: 3", 1), []string{"schema: want 1 or 2"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

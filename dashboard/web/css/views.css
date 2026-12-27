@@ -29,6 +29,9 @@
 .recipes-row { cursor: pointer; }
 .recipes-table-wrap { max-height: 520px; overflow: auto; }
 .recipes-table-wrap thead th { position: sticky; top: 0; background: var(--surface); z-index: 1; }
+.recipe-tier-pill { padding: 2px 8px; font-size: var(--small); font-variant-numeric: tabular-nums; }
+.recipe-perf { white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--text-2); font-size: var(--small); }
+.recipes-plan-variant { min-width: 140px; }
 .recipes-row:not(.recipes-selected):hover { background: var(--surface-2); }
 .recipes-selected { background: color-mix(in srgb, var(--key) 9%, transparent); }
 .recipes-selected > td:first-child { box-shadow: inset 3px 0 0 var(--key); }

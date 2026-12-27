@@ -38,10 +38,19 @@ an earlier one.
 To pull the latest community recipes or export one for a PR:
 
 ```sh
-bernie recipe sync                              # pull opengfx1030/recipes
+bernie recipe sync                              # DefaultSyncURL with GitHub FallbackSyncURL + If-None-Match 304
 bernie recipe sync --source https://.../bundle.tar.gz
+bernie recipe export my-recipe --format v2 --from-run <name> --bench <id>
 bernie recipe export my-recipe --format env --out ./out
 ```
+
+`bernie recipe sync` pulls `DefaultSyncURL`
+(`https://opengfx1030-recipes.kev29lt.workers.dev/v1/bundle.tar.gz`).
+It falls back to `FallbackSyncURL`
+(`https://github.com/opengfx1030/recipes/archive/refs/heads/main.tar.gz`) when
+no custom source is set.
+It sends `If-None-Match` with the saved `etag` and reports `not_modified: true`
+on `304 Not Modified`.
 
 Directories are read recursively: every `*.yaml` and `*.yml` file below them
 is a recipe. Group your own recipes in sub-directories as you like. Inside one
@@ -182,7 +191,8 @@ A recipe can launch a non-vLLM inference server directly using `engine`,
 `entrypoint: command`, and `command`:
 
 - `engine` accepts `vllm`, `hix2`, `radiance`, `strata`, `tensorfold`, or
-  `llama.cpp`.
+  `llama.cpp`. `radiance` targets `opengfx1030/radiance`, the `gfx1030` fork of
+  `StillDeadcode/radiance`.
 - `command` is a non-empty list of strings (executable and fixed prefix
   arguments). `${NAME}` interpolation works inside `command` entries.
 - When `command` is set, `entrypoint` defaults to `command`. Setting
@@ -206,6 +216,33 @@ Example:
 ```sh
 bernie recipe plan hix2-serve --set MODEL_PATH=/models/my-model
 bernie serve llamacpp-serve --set MODEL_PATH=/models/model.gguf
+```
+
+### 3.6 Schema v2 and qualification tiers
+
+Schema v2 (`schema: 2`) adds five structured blocks on top of schema v1:
+
+- `hardware`: GPU arch, VRAM per GPU, power cap and topology notes.
+- `engine`: engine name, repo, pinned commit and image digest.
+- `runtime`: mode, entrypoint, env, args and container defaults.
+- `variants`: named overrides selected with `--variant <name>`.
+- `receipts`: recorded Stage B / partial benchmark and stability measurements.
+
+Qualification tiers follow the `hix2` standard:
+
+- `validated`: has a Stage B receipt at `>= 200K` context with
+  `kfd_evicted_ms_delta == 0`.
+- `experimental`: works on target hardware without a qualifying Stage B receipt.
+- `reference`: starter or baseline recipe without qualification receipts.
+
+Pass `--variant <name>` to pick a named variant override on `recipe plan`,
+`serve` or `compose`.
+Pass `--latest` to use the mutable latest container tag instead of the pinned
+digest.
+Export a live run and benchmark result as a schema-2 recipe with:
+
+```sh
+bernie recipe export my-recipe --format v2 --from-run <name> --bench <id>
 ```
 
 ## 4. Arguments

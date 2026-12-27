@@ -28,10 +28,12 @@ func (h *handler) getRuns(w http.ResponseWriter, r *http.Request) {
 
 // runRequest is the body of POST /api/runs.
 type runRequest struct {
-	Recipe string   `json:"recipe"`
-	Set    []string `json:"set"`
-	Mode   string   `json:"mode"`
-	Name   string   `json:"name"`
+	Recipe  string   `json:"recipe"`
+	Set     []string `json:"set"`
+	Mode    string   `json:"mode"`
+	Name    string   `json:"name"`
+	Variant string   `json:"variant"`
+	Latest  bool     `json:"latest"`
 }
 
 // POST /api/runs — `bernie serve <recipe> --set … --mode … --name …`.
@@ -46,8 +48,11 @@ func (h *handler) postRun(w http.ResponseWriter, r *http.Request) {
 	}
 	// The run outlives this request; only a cancelled request before start aborts it.
 	rec, err := app.Serve(context.WithoutCancel(r.Context()), app.ServeOptions{
-		Prepare: runner.PrepareOptions{Recipe: req.Recipe, Mode: req.Mode, Name: req.Name, Sets: req.Set},
-		Start:   runner.StartOptions{Progress: h.log},
+		Prepare: runner.PrepareOptions{
+			Recipe: req.Recipe, Mode: req.Mode, Name: req.Name,
+			Variant: req.Variant, UseLatestTag: req.Latest, Sets: req.Set,
+		},
+		Start: runner.StartOptions{Progress: h.log},
 	})
 	switch {
 	case errors.Is(err, app.ErrPrepare):

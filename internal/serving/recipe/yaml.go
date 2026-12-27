@@ -136,7 +136,7 @@ func merge(dst, src map[string]any, path string) {
 			p = path + "." + k
 		}
 		if sv == nil {
-			if path == "env" {
+			if keepNullPath(path) {
 				dst[k] = nil
 			} else {
 				delete(dst, k)
@@ -158,6 +158,14 @@ func merge(dst, src map[string]any, path string) {
 		}
 		dst[k] = deepCopy(sv)
 	}
+}
+
+func keepNullPath(path string) bool {
+	if path == "env" {
+		return true
+	}
+	return strings.HasPrefix(path, "variants.") &&
+		(strings.HasSuffix(path, ".env") || strings.HasSuffix(path, ".args"))
 }
 
 // setPath sets a dotted path in doc, creating maps on the way.

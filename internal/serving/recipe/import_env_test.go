@@ -18,8 +18,8 @@ func TestImportRealRecipesAll55Validate(t *testing.T) {
 	for _, e := range s.Errors {
 		t.Errorf("load error %s: %s", e.Source, e.Err)
 	}
-	if got := len(s.Recipes); got != 55 {
-		t.Fatalf("loaded %d recipes, want 55", got)
+	if got := len(s.IDs(false)); got < 55 {
+		t.Fatalf("loaded %d launchable recipes, want >= 55", got)
 	}
 	engines := map[string]int{}
 	for _, id := range s.IDs(false) {

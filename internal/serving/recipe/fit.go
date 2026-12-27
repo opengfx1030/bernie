@@ -115,19 +115,26 @@ type ListEntry struct {
 	// Description is the one line of the recipe file that says what the
 	// recipe is. The page shows it under the name, so a reader does not
 	// have to know the id.
-	Description string           `json:"description,omitempty"`
-	Status      string           `json:"status"`
-	Priority    int              `json:"priority"`
-	Model       string           `json:"model"`
-	Entrypoint  string           `json:"entrypoint"`
-	Engine      string           `json:"engine,omitempty"`
-	GPUs        int              `json:"gpus"`
-	Arch        []string         `json:"arch"`
-	Tags        []string         `json:"tags"`
-	Source      string           `json:"source"`
-	Inputs      map[string]Input `json:"inputs"`
-	Modes       []string         `json:"modes"`
-	Fit         Fit              `json:"fit"`
+	Description  string           `json:"description,omitempty"`
+	Status       string           `json:"status"`
+	Priority     int              `json:"priority"`
+	Schema       int              `json:"schema,omitempty"`
+	Model        string           `json:"model"`
+	Entrypoint   string           `json:"entrypoint"`
+	Engine       string           `json:"engine,omitempty"`
+	GPUs         int              `json:"gpus"`
+	Arch         []string         `json:"arch"`
+	MaxSeqLen    int              `json:"max_seq_len,omitempty"`
+	ContextTier  string           `json:"context_tier,omitempty"`
+	Variants     []string         `json:"variants,omitempty"`
+	EngineCommit string           `json:"engine_commit,omitempty"`
+	ImageDigest  string           `json:"image_digest,omitempty"`
+	Perf         *PerfHeadline    `json:"perf,omitempty"`
+	Tags         []string         `json:"tags"`
+	Source       string           `json:"source"`
+	Inputs       map[string]Input `json:"inputs"`
+	Modes        []string         `json:"modes"`
+	Fit          Fit              `json:"fit"`
 }
 
 // Listing is the `recipe list` document.
@@ -156,11 +163,23 @@ func List(s Set, h Host, all bool) Listing {
 		if !all && fit.Status == FitNo {
 			continue
 		}
+		maxSeq := recipeMaxSeqLen(r)
 		e := ListEntry{
 			ID: r.ID, Name: r.Name, Description: r.Description, Status: r.Status, Priority: r.Priority,
-			Model: r.Model.Source, Entrypoint: r.Entrypoint, Engine: r.Engine, GPUs: r.Requires.GPUs,
-			Arch: r.Requires.Arch, Tags: r.Tags, Source: r.Source, Inputs: r.Inputs,
+			Schema: r.Schema, Model: r.Model.Source, Entrypoint: r.Entrypoint, Engine: r.Engine, GPUs: r.Requires.GPUs,
+			Arch: r.Requires.Arch, MaxSeqLen: maxSeq, ContextTier: ContextTier(maxSeq),
+			Perf: ExtractPerfHeadline(r.Receipts),
+			Tags: r.Tags, Source: r.Source, Inputs: r.Inputs,
 			Modes: fit.Modes, Fit: fit,
+		}
+		if len(r.Variants) > 0 {
+			e.Variants = sortedKeys(r.Variants)
+		}
+		if r.EnginePin != nil {
+			e.EngineCommit = r.EnginePin.Commit
+		}
+		if r.Container != nil {
+			e.ImageDigest = r.Container.Digest
 		}
 		if e.Entrypoint == "" {
 			if len(r.Command) > 0 {

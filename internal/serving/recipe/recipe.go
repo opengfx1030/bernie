@@ -4,8 +4,6 @@
 package recipe
 
 import (
-	"bytes"
-	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
@@ -25,15 +23,20 @@ type Model struct {
 	Source     string `json:"source,omitempty"`
 	ServedName string `json:"served_name,omitempty"`
 	Revision   string `json:"revision,omitempty"`
+	HFRepo     string `json:"hf_repo,omitempty"`
+	Format     string `json:"format,omitempty"`
+	MaxSeqLen  int    `json:"max_seq_len,omitempty"`
 }
 
 // Requires is what a recipe needs from the host.
 type Requires struct {
-	Arch    []string `json:"arch,omitempty"`
-	GPUs    int      `json:"gpus,omitempty"`
-	VRAMGiB float64  `json:"vram_gib,omitempty"`
-	RAMGiB  float64  `json:"ram_gib,omitempty"`
-	Engine  string   `json:"engine,omitempty"`
+	Arch     []string `json:"arch,omitempty"`
+	GPUs     int      `json:"gpus,omitempty"`
+	VRAMGiB  float64  `json:"vram_gib,omitempty"`
+	RAMGiB   float64  `json:"ram_gib,omitempty"`
+	ROCmMin  string   `json:"rocm_min,omitempty"`
+	Topology string   `json:"topology,omitempty"`
+	Engine   string   `json:"engine,omitempty"`
 	// DownloadGB is the size of the model download in GB (10^9 bytes).
 	DownloadGB float64 `json:"download_gb,omitempty"`
 	// KVBytesPerToken is the KV cache of one token over all ranks, in bytes,
@@ -53,6 +56,7 @@ type Input struct {
 // recipe runs in host mode only.
 type Container struct {
 	Image            string `json:"image,omitempty"`
+	Digest           string `json:"digest,omitempty"`
 	TunableOpProfile string `json:"tunableop_profile,omitempty"`
 	ShmSize          string `json:"shm_size,omitempty"`
 	Pull             *bool  `json:"pull,omitempty"`
@@ -61,22 +65,27 @@ type Container struct {
 	DeviceAccess string `json:"device_access,omitempty"`
 }
 
-// Spec is the file schema of spec §7.2.
+// Spec is the file schema of spec §7.2 (schema 1 and schema 2).
 type Spec struct {
-	Schema      int              `json:"schema"`
-	Extends     []string         `json:"extends,omitempty"`
-	Name        string           `json:"name,omitempty"`
-	Description string           `json:"description,omitempty"`
-	Status      string           `json:"status,omitempty"`
-	Priority    int              `json:"priority,omitempty"`
-	Entrypoint  string           `json:"entrypoint,omitempty"`
-	Engine      string           `json:"engine,omitempty"`
-	Command     []string         `json:"command,omitempty"`
-	Tags        []string         `json:"tags,omitempty"`
-	Model       Model            `json:"model"`
-	Requires    Requires         `json:"requires"`
-	Inputs      map[string]Input `json:"inputs,omitempty"`
-	Container   *Container       `json:"container,omitempty"`
+	Schema      int                    `json:"schema"`
+	Extends     []string               `json:"extends,omitempty"`
+	Name        string                 `json:"name,omitempty"`
+	Description string                 `json:"description,omitempty"`
+	Status      string                 `json:"status,omitempty"`
+	Priority    int                    `json:"priority,omitempty"`
+	Entrypoint  string                 `json:"entrypoint,omitempty"`
+	Engine      string                 `json:"engine,omitempty"`
+	EnginePin   *EnginePin             `json:"engine_pin,omitempty"`
+	Command     []string               `json:"command,omitempty"`
+	Tags        []string               `json:"tags,omitempty"`
+	Model       Model                  `json:"model"`
+	Hardware    *HardwareSpec          `json:"hardware,omitempty"`
+	Requires    Requires               `json:"requires"`
+	Runtime     *RuntimeSpec           `json:"runtime,omitempty"`
+	Inputs      map[string]Input       `json:"inputs,omitempty"`
+	Container   *Container             `json:"container,omitempty"`
+	Variants    map[string]VariantSpec `json:"variants,omitempty"`
+	Receipts    []Receipt              `json:"receipts,omitempty"`
 	// Env values are strings, numbers, booleans, or nil (unset the variable).
 	Env map[string]any `json:"env,omitempty"`
 	// Args are vllm flags without "--": scalars, booleans, maps and lists.
@@ -232,70 +241,6 @@ func (l *layer) add(source string, b []byte) {
 	l.s.Recipes[r.ID] = r
 }
 
-// IDFromSource is the file name stem of a recipe source.
-func IDFromSource(source string) string {
-	base := filepath.Base(strings.TrimPrefix(source, "builtin:"))
-	return strings.TrimSuffix(strings.TrimSuffix(base, ".yaml"), ".yml")
-}
-
-// Parse decodes one recipe file. It checks YAML syntax and the schema
-// (field names and types), not cross-file rules (see Resolve and Validate).
-func Parse(source string, b []byte) (*Recipe, error) {
-	v, err := parseYAML(b)
-	if err != nil {
-		return nil, err
-	}
-	doc, ok := v.(map[string]any)
-	if !ok {
-		return nil, fmt.Errorf("a recipe must be a YAML map")
-	}
-	r, err := decode(doc)
-	if err != nil {
-		return nil, err
-	}
-	r.ID = IDFromSource(source)
-	r.Source = source
-	r.Fragment = strings.HasPrefix(r.ID, "_")
-	r.doc = doc
-	return r, nil
-}
-
-// decode turns a document into a Recipe through JSON: unknown fields and
-// wrong types are errors. Numbers in env and args become json.Number.
-func decode(doc map[string]any) (*Recipe, error) {
-	b, err := json.Marshal(doc)
-	if err != nil {
-		return nil, err
-	}
-	dec := json.NewDecoder(bytes.NewReader(b))
-	dec.DisallowUnknownFields()
-	dec.UseNumber()
-	var sp Spec
-	if err := dec.Decode(&sp); err != nil {
-		return nil, schemaError(err)
-	}
-	return &Recipe{Spec: sp}, nil
-}
-
-func schemaError(err error) error {
-	if e, ok := err.(*json.UnmarshalTypeError); ok {
-		return fmt.Errorf("%s: want %s, got %s", e.Field, e.Type, e.Value)
-	}
-	return fmt.Errorf("%s", strings.TrimPrefix(err.Error(), "json: "))
-}
-
-// docOf returns the schema document of r (no id/source; extends removed).
-func docOf(r *Recipe) map[string]any {
-	sp := r.Spec
-	sp.Extends = nil
-	b, _ := json.Marshal(sp)
-	dec := json.NewDecoder(bytes.NewReader(b))
-	dec.UseNumber()
-	var m map[string]any
-	_ = dec.Decode(&m)
-	return m
-}
-
 // IDs returns the ids of the set, sorted. Fragments are included only when
 // fragments is true.
 func (s Set) IDs(fragments bool) []string {
@@ -307,82 +252,5 @@ func (s Set) IDs(fragments bool) []string {
 		out = append(out, id)
 	}
 	sort.Strings(out)
-	return out
-}
-
-// Resolve merges the extends chain of id (spec §7.3): parents depth first,
-// left to right, then the file itself. A cycle or a missing parent is an
-// error. The result keeps the file's own id, source and extends list.
-func (s Set) Resolve(id string) (*Recipe, error) {
-	r, ok := s.Recipes[id]
-	if !ok {
-		return nil, fmt.Errorf("unknown recipe %q", id)
-	}
-	var layers []*Recipe
-	doc, err := s.resolveDoc(id, nil, &layers)
-	if err != nil {
-		return nil, err
-	}
-	delete(doc, "extends")
-	delete(doc, "why")
-	if why := mergeWhy(layers); len(why) > 0 {
-		doc["why"] = why
-	}
-	out, err := decode(doc)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", id, err)
-	}
-	out.ID, out.Source, out.Fragment = r.ID, r.Source, r.Fragment
-	out.Extends = r.Extends
-	out.doc = r.doc
-	return out, nil
-}
-
-func (s Set) resolveDoc(id string, stack []string, layers *[]*Recipe) (map[string]any, error) {
-	for _, x := range stack {
-		if x == id {
-			return nil, fmt.Errorf("extends cycle: %s -> %s", strings.Join(stack, " -> "), id)
-		}
-	}
-	r, ok := s.Recipes[id]
-	if !ok {
-		if len(stack) > 0 {
-			return nil, fmt.Errorf("%s extends unknown recipe %q", stack[len(stack)-1], id)
-		}
-		return nil, fmt.Errorf("unknown recipe %q", id)
-	}
-	stack = append(stack, id)
-	acc := map[string]any{}
-	for _, parent := range r.Extends {
-		pd, err := s.resolveDoc(parent, stack, layers)
-		if err != nil {
-			return nil, err
-		}
-		merge(acc, pd, "")
-	}
-	*layers = append(*layers, r)
-	own := deepCopy(r.doc).(map[string]any)
-	delete(own, "extends")
-	merge(acc, own, "")
-	return acc, nil
-}
-
-// mergeWhy merges reason maps in layer order. A later reason replaces an
-// earlier reason for the same key. A null reason removes it.
-func mergeWhy(layers []*Recipe) map[string]any {
-	out := map[string]any{}
-	for _, r := range layers {
-		why, ok := r.doc["why"].(map[string]any)
-		if !ok {
-			continue
-		}
-		for key, reason := range why {
-			if reason == nil {
-				delete(out, key)
-				continue
-			}
-			out[key] = deepCopy(reason)
-		}
-	}
 	return out
 }

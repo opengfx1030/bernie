@@ -45,11 +45,13 @@ func (h *handler) postRecipesSync(w http.ResponseWriter, r *http.Request) {
 	httpjson.Write(w, http.StatusOK, st)
 }
 
-// GET /api/recipes/{id}/plan?set=K=V&mode=M — `bernie recipe plan --json`.
+// GET /api/recipes/{id}/plan?set=K=V&mode=M&variant=V&latest=1 — `bernie recipe plan --json`.
 func (h *handler) getPlan(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	latest := q.Get("latest") == "1" || q.Get("latest") == "true"
 	p, err := app.Plan(r.Context(), runner.PrepareOptions{
-		Recipe: r.PathValue("id"), Mode: q.Get("mode"), Name: q.Get("name"), Sets: q["set"],
+		Recipe: r.PathValue("id"), Mode: q.Get("mode"), Name: q.Get("name"),
+		Variant: q.Get("variant"), UseLatestTag: latest, Sets: q["set"],
 	})
 	if err != nil {
 		httpjson.Error(w, http.StatusBadRequest, err.Error())

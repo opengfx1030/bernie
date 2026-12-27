@@ -31,8 +31,8 @@ func Validate(r *Recipe) []string {
 	var errs []string
 	add := func(f string, a ...any) { errs = append(errs, fmt.Sprintf(f, a...)) }
 
-	if r.Schema != 1 {
-		add("schema: want 1, got %d", r.Schema)
+	if r.Schema != 1 && r.Schema != 2 {
+		add("schema: want 1 or 2, got %d", r.Schema)
 	}
 	if !idPattern.MatchString(r.ID) {
 		add("id %q: use lowercase letters, digits, '.', '_' and '-' (fragments start with '_')", r.ID)
@@ -41,7 +41,7 @@ func Validate(r *Recipe) []string {
 		add("status: want one of %s, got %q", strings.Join(Statuses, ", "), r.Status)
 	}
 	switch r.Engine {
-	case "", "vllm", "hix2", "radiance", "strata", "tensorfold", "llama.cpp":
+	case "", "vllm", "vllm-rdna", "hix2", "radiance", "strata", "tensorfold", "llama.cpp", "llama-cpp":
 	default:
 		add("engine: want vllm, hix2, radiance, strata, tensorfold or llama.cpp, got %q", r.Engine)
 	}
@@ -87,7 +87,7 @@ func Validate(r *Recipe) []string {
 		}
 	}
 	for _, a := range r.Requires.Arch {
-		if !archPattern.MatchString(a) {
+		if !validArch(r.Schema, a) {
 			add("requires.arch: %q is not a gfx name or prefix (for example gfx1030, gfx103, gfx11)", a)
 		}
 	}
@@ -135,7 +135,17 @@ func Validate(r *Recipe) []string {
 		}
 	}
 	errs = append(errs, validateWhy(r)...)
+	if r.Schema == 2 {
+		errs = append(errs, validateV2Receipts(r)...)
+	}
 	return errs
+}
+
+func validArch(schema int, a string) bool {
+	if archPattern.MatchString(a) {
+		return true
+	}
+	return schema == 2 && (a == "metal" || a == "cpu")
 }
 
 type varRef struct{ where, name string }

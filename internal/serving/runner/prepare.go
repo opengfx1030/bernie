@@ -21,11 +21,14 @@ import (
 // PrepareOptions are the inputs of Prepare: the same as `serve` and
 // `recipe plan`.
 type PrepareOptions struct {
-	Recipe string
-	Mode   string // host | container | "" (flag absent: config, then auto)
-	Name   string
-	Venv   string
-	Engine string
+	Recipe  string
+	Variant string
+	Mode    string // host | container | "" (flag absent: config, then auto)
+	Name    string
+	Venv    string
+	Engine  string
+	// UseLatestTag bypasses any pinned container image digest.
+	UseLatestTag bool
 	// DeviceAccess is how the container gets the GPU: classic, cdi or
 	// auto (the default, spec §8.2).
 	DeviceAccess string
@@ -89,7 +92,7 @@ func Prepare(ctx context.Context, o PrepareOptions) (*recipe.Plan, error) {
 	}
 
 	sets := append(append([]string{}, cfg.Set...), o.Sets...)
-	p, err := recipe.BuildPlan(r, recipe.PlanOptions{Mode: mode, Name: o.Name, Sets: sets, GPUs: gpus, Topo: tp, TunedMoE: tuning.MaterializeTunedMoE, Restriction: restriction})
+	p, err := recipe.BuildPlan(r, recipe.PlanOptions{Mode: mode, Name: o.Name, Variant: o.Variant, UseLatestTag: o.UseLatestTag, Sets: sets, GPUs: gpus, Topo: tp, TunedMoE: tuning.MaterializeTunedMoE, Restriction: restriction})
 	if err != nil {
 		return nil, err
 	}

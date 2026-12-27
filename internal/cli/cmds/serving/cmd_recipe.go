@@ -118,6 +118,8 @@ func init() {
 // prepareFlags are the flags shared by recipe plan, serve and compose.
 func prepareFlags(fs *flag.FlagSet, o *runner.PrepareOptions, sets *cli.MultiFlag) {
 	fs.Var(sets, "set", "override: INPUT=VALUE or section.key=VALUE (YAML value), repeatable")
+	fs.StringVar(&o.Variant, "variant", "", "named recipe variant overlay to apply before --set")
+	fs.BoolVar(&o.UseLatestTag, "latest", false, "use the mutable image tag instead of a pinned digest")
 	fs.StringVar(&o.Mode, "mode", "", "host or container (default: config, else container when the recipe has an image)")
 	fs.StringVar(&o.Name, "name", "", "run name (default: recipe id)")
 	fs.StringVar(&o.Engine, "engine", "", "docker or podman (default: config, else the first usable)")
@@ -129,14 +131,31 @@ func prepareFlags(fs *flag.FlagSet, o *runner.PrepareOptions, sets *cli.MultiFla
 
 func printRecipeList(w io.Writer, l recipe.Listing, all bool) {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tSTATUS\tFIT\tGPUS\tMODES\tPRIO\tMODEL")
+	showExtra := false
+	for _, e := range l.Recipes {
+		if e.ContextTier != "" || e.Perf != nil {
+			showExtra = true
+			break
+		}
+	}
+	if showExtra {
+		fmt.Fprintln(tw, "ID\tSTATUS\tFIT\tGPUS\tTIER\tPERF\tMODES\tPRIO\tMODEL")
+	} else {
+		fmt.Fprintln(tw, "ID\tSTATUS\tFIT\tGPUS\tMODES\tPRIO\tMODEL")
+	}
 	for _, e := range l.Recipes {
 		fit := e.Fit.Status
 		if e.Fit.Status != recipe.FitYes && len(e.Fit.Reasons) > 0 {
 			fit += " (" + strings.Join(e.Fit.Reasons, "; ") + ")"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%d x %s\t%s\t%d\t%s\n", e.ID, e.Status, fit, e.GPUs,
-			strings.Join(e.Arch, "/"), strings.Join(e.Modes, ","), e.Priority, e.Model)
+		if showExtra {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%d x %s\t%s\t%s\t%s\t%d\t%s\n", e.ID, e.Status, fit, e.GPUs,
+				strings.Join(e.Arch, "/"), cli.OrDash(e.ContextTier), formatPerfShort(e.Perf),
+				strings.Join(e.Modes, ","), e.Priority, e.Model)
+		} else {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%d x %s\t%s\t%d\t%s\n", e.ID, e.Status, fit, e.GPUs,
+				strings.Join(e.Arch, "/"), strings.Join(e.Modes, ","), e.Priority, e.Model)
+		}
 	}
 	tw.Flush()
 	if len(l.Recipes) == 0 {
@@ -152,6 +171,26 @@ func printRecipeList(w io.Writer, l recipe.Listing, all bool) {
 			fmt.Fprintf(w, "  %s: %s\n", e.Source, e.Err)
 		}
 	}
+}
+
+func formatPerfShort(p *recipe.PerfHeadline) string {
+	if p == nil {
+		return "-"
+	}
+	var parts []string
+	if p.DecodeC1TokS > 0 {
+		parts = append(parts, fmt.Sprintf("c1:%.1f", p.DecodeC1TokS))
+	}
+	if p.PeakAggTokS > 0 {
+		parts = append(parts, fmt.Sprintf("agg:%.0f", p.PeakAggTokS))
+	}
+	if p.PrefillTokS > 0 {
+		parts = append(parts, fmt.Sprintf("pf:%.0f", p.PrefillTokS))
+	}
+	if len(parts) == 0 {
+		return "-"
+	}
+	return strings.Join(parts, " ")
 }
 
 // validateResult is one row of `recipe validate`.
@@ -221,6 +260,12 @@ func printValidate(w io.Writer, rep []validateResult) {
 // ready to paste into a shell.
 func printPlan(w io.Writer, p *recipe.Plan) {
 	fmt.Fprintf(w, "# recipe:    %s (run %s, mode %s, entrypoint %s)\n", p.Recipe, p.Name, p.Mode, p.Entrypoint)
+	if p.Variant != "" {
+		fmt.Fprintf(w, "# variant:   %s\n", p.Variant)
+	}
+	if p.EngineCommit != "" {
+		fmt.Fprintf(w, "# commit:    %s\n", p.EngineCommit)
+	}
 	if p.HIPDevices != "" {
 		fmt.Fprintf(w, "# gpus:      %s (%s)\n", p.HIPDevices, p.GPUSelectReason)
 	} else {
@@ -239,6 +284,9 @@ func printPlan(w io.Writer, p *recipe.Plan) {
 	}
 	if p.Image != "" {
 		fmt.Fprintf(w, "# image:     %s (pull: %v)\n", p.Image, p.Pull)
+	}
+	if p.ImageDigest != "" {
+		fmt.Fprintf(w, "# digest:    %s\n", p.ImageDigest)
 	}
 	if len(p.GroupAdd) > 0 {
 		gs := make([]string, 0, len(p.GroupAdd))

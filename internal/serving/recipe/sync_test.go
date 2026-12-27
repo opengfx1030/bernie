@@ -202,3 +202,140 @@ func TestSyncRejectsUnsafeEntriesAndPreservesOld(t *testing.T) {
 		t.Fatalf("previous catalog damaged: %+v", st)
 	}
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestSyncNotModifiedFallbackAndV2Catalog(t *testing.T) {
+	dataDir := t.TempDir()
+	t.Setenv("BERNIE_DATA_DIR", dataDir)
+	t.Setenv("BERNIE_CONFIG_DIR", t.TempDir())
+	t.Setenv("BERNIE_BUILTIN_RECIPES", "")
+
+	v2Tar := makeTarGz(t, []tarEntry{
+		{name: "bundle/profiles/_gfx1030-base.yaml", body: "schema: 2\nenv:\n  BASE_FLAG: \"1\"\n"},
+		{name: "bundle/engines/vllm-rdna.yaml", body: "name: vllm-rdna\n"},
+		{name: "bundle/recipes/vllm-rdna/demo/qwen.recipe.yaml", body: "schema: 2\nextends: [profiles/_gfx1030-base]\nname: Qwen\nstatus: experimental\nengine:\n  name: vllm-rdna\n  commit: abc\nmodel:\n  source: org/qwen\nhardware:\n  arch: [gfx1030]\n  gpus: 1\n"},
+	})
+
+	// 1) 304 Not Modified sends If-None-Match and keeps existing synced files.
+	var gotINM string
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		gotINM = r.Header.Get("If-None-Match")
+		if hits == 1 {
+			w.Header().Set("ETag", `"v1-etag"`)
+			_, _ = w.Write(v2Tar)
+			return
+		}
+		w.WriteHeader(http.StatusNotModified)
+	}))
+	defer srv.Close()
+
+	st1, err := Sync(context.Background(), srv.URL)
+	if err != nil {
+		t.Fatalf("initial sync: %v", err)
+	}
+	if !st1.Active || st1.ETag != `"v1-etag"` || st1.NotModified || st1.RecipeCount != 1 {
+		t.Fatalf("unexpected st1: %+v", st1)
+	}
+	st2, err := Sync(context.Background(), srv.URL)
+	if err != nil {
+		t.Fatalf("304 sync: %v", err)
+	}
+	if gotINM != `"v1-etag"` {
+		t.Errorf("If-None-Match = %q, want %q", gotINM, `"v1-etag"`)
+	}
+	if !st2.NotModified || !st2.Active || st2.RecipeCount != 1 {
+		t.Fatalf("unexpected st2: %+v", st2)
+	}
+
+	// Verify synced v2 profile + .recipe.yaml resolve properly.
+	loaded := Load()
+	r, err := loaded.Resolve("qwen")
+	if err != nil {
+		t.Fatalf("Resolve synced qwen: %v (errors=%+v)", err, loaded.Errors)
+	}
+	if r.Env["BASE_FLAG"] != "1" || r.Engine != "vllm" {
+		t.Errorf("unexpected resolved synced recipe: env=%v engine=%q", r.Env, r.Engine)
+	}
+
+	// 2) DefaultSyncURL HTTP 502 falls back automatically to fallbackSyncURL.
+	fbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `"fb-etag"`)
+		_, _ = w.Write(v2Tar)
+	}))
+	defer fbSrv.Close()
+
+	origFB, origTR := fallbackSyncURL, syncTransport
+	fallbackSyncURL = fbSrv.URL
+	syncTransport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.String() == DefaultSyncURL {
+			return &http.Response{
+				StatusCode: http.StatusBadGateway,
+				Body:       http.NoBody,
+				Header:     http.Header{},
+				Request:    req,
+			}, nil
+		}
+		return http.DefaultTransport.RoundTrip(req)
+	})
+	defer func() {
+		fallbackSyncURL = origFB
+		syncTransport = origTR
+	}()
+
+	stFB, err := Sync(context.Background(), DefaultSyncURL)
+	if err != nil {
+		t.Fatalf("fallback sync: %v", err)
+	}
+	if stFB.Source != fbSrv.URL || stFB.DefaultSource != DefaultSyncURL || stFB.ETag != `"fb-etag"` || stFB.RecipeCount != 1 {
+		t.Fatalf("unexpected fallback status: %+v", stFB)
+	}
+
+	// 3) Oversized HTTP 200 on primary does NOT fall back to GitHub.
+	fbHits := 0
+	fbSrv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fbHits++
+		_, _ = w.Write(v2Tar)
+	}))
+	defer fbSrv2.Close()
+	fallbackSyncURL = fbSrv2.URL
+	syncTransport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.String() == DefaultSyncURL {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       http.MaxBytesReader(nil, ioNopCloser(strings.Repeat("x", maxTarballBytes+10)), maxTarballBytes+100),
+				Header:     http.Header{},
+				Request:    req,
+			}, nil
+		}
+		return http.DefaultTransport.RoundTrip(req)
+	})
+	if _, err := Sync(context.Background(), DefaultSyncURL); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("expected oversized error, got %v", err)
+	}
+	if fbHits != 0 {
+		t.Errorf("oversized primary must not trigger fallback, got %d fallback hits", fbHits)
+	}
+
+	// 4) Unexpected HTTP 304 without an active catalog fails cleanly.
+	t.Setenv("BERNIE_DATA_DIR", t.TempDir())
+	srv304 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotModified)
+	}))
+	defer srv304.Close()
+	if _, err := Sync(context.Background(), srv304.URL); err == nil || !strings.Contains(err.Error(), "304") {
+		t.Fatalf("expected unexpected 304 error without active catalog, got %v", err)
+	}
+}
+
+type nopCloserStringReader struct{ *strings.Reader }
+
+func (nopCloserStringReader) Close() error { return nil }
+
+func ioNopCloser(s string) nopCloserStringReader {
+	return nopCloserStringReader{strings.NewReader(s)}
+}

@@ -5,7 +5,8 @@ keep benchmarks modular.
 
 bernie is one static binary. It verifies GPU, driver, topology and ROCm
 readiness without forcing a vLLM build from scratch. It discovers and attaches
-running servers (`hix2`, `radiance`, `vllm-rdna`, `llama.cpp`, or any
+running servers (`hix2`, `radiance` via `opengfx1030/radiance`, the `gfx1030`
+fork of `StillDeadcode/radiance`, `vllm-rdna`, `llama.cpp`, or any
 OpenAI-compatible endpoint) with native Prometheus metrics prioritized for
 `hix2` and `radiance`. It also launches and manages external benchmark tools
 (`betterbench`, `lil-bench`, `specbench`, `broodbench`, `qualitybench`, plus
@@ -98,10 +99,10 @@ bernie doctor                        # problems, each with the fix for your dist
 bernie hw && bernie topo            # GPUs, PCIe switches, P2P
 bernie setup apply --mode container  # install what is missing (root steps are printed)
 bernie setup report                  # what the last setup did: every step, its time and its log
-bernie recipe sync                    # pull community recipes from opengfx1030/recipes
+bernie recipe sync                    # pull community bundle (Worker URL, GitHub fallback, 304 cache)
 bernie recipe list                   # recipes that fit this host (vllm, hix2, radiance, strata, tensorfold, llama.cpp)
-bernie recipe export 27b-awq --format env  # export as .env + .yaml/.args for a PR
-bernie recipe plan 27b-awq           # exact env + command, nothing runs
+bernie recipe export 27b-awq --format v2 --from-run <name> --bench <id>  # export schema-2 YAML with receipts
+bernie recipe plan 27b-awq --variant <name>  # exact env + command (--latest uses mutable tag)
 bernie serve 27b-awq                 # start it
 bernie attach --scan                 # discover running servers without recording
 bernie bench tools                   # list external benchmark harnesses
@@ -124,8 +125,8 @@ Stop and inspect runs with `bernie ps`, `bernie logs -f`, `bernie stop`.
 | `attach` | Discover and attach running inference servers (`hix2`, `radiance`, `vllm`, `llama.cpp`, OpenAI-compatible). `attach --scan` lists them without recording. |
 | `setup plan\|apply` | Ordered install steps for this host (container default). Never runs `sudo`. |
 | `setup report\|log` | The record of the last setup run: every step, its time, its log and the evidence of the venv check. |
-| `recipe list\|show\|plan\|validate` | Multi-engine recipes (`vllm`, `hix2`, `radiance`, `llama.cpp`), fit to this host, resolved launch. |
-| `serve`, `ps`, `logs`, `stop` | Run recipes as a container or host process, and track attached servers. |
+| `recipe list\|show\|plan\|validate\|sync\|export` | Schema v1/v2 multi-engine recipes (`vllm`, `hix2`, `radiance`, `llama.cpp`), `--variant`/`--latest`, sync (304 cache) and `--format v2` export. |
+| `serve`, `ps`, `logs`, `stop` | Run recipes (`--variant`, `--latest`) as a container or host process, and track attached servers. |
 | `compose` | Write a `compose.yml` for a recipe (Docker and Podman). |
 | `tune tunableop\|power` | TunableOp rows for your rocBLAS build; GPU power cap. |
 | `bench` | Launch and compare external benchmark harnesses (`bench tools`, `bench run <tool> [--quick]`, `bench runs`, `bench runs compare`) plus built-in suites and evals. |
