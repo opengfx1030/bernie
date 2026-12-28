@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/opengfx1030/bernie/internal/serving/bench"
+	"github.com/opengfx1030/bernie/internal/serving/bench/qualify"
 	"github.com/opengfx1030/bernie/internal/serving/recipe"
 	"github.com/opengfx1030/bernie/internal/serving/runner"
 )
@@ -123,5 +124,63 @@ func TestRecipeFromRunScrubsEnvAndBenchReceipt(t *testing.T) {
 	}
 	if len(rc.Concurrent) != 1 || rc.Concurrent[0].C != 4 || rc.Concurrent[0].PromptCtx != 4096 || rc.Concurrent[0].AggTokS != 120 {
 		t.Errorf("unexpected concurrent: %+v", rc.Concurrent)
+	}
+}
+
+func TestApplyQualifyReceiptStatusPromotion(t *testing.T) {
+	zero := 0
+	yes := true
+	ref := &recipe.Recipe{ID: "demo", Spec: recipe.Spec{Schema: 2, Status: "reference", Model: recipe.Model{MaxSeqLen: 204800}}}
+
+	// Failed Stage A does not promote reference.
+	applyQualifyReceipt(ref, &qualify.Result{Stage: "A", Pass: false, Receipt: recipe.Receipt{Stage: "A"}})
+	if ref.Status != "reference" {
+		t.Errorf("stage A fail on reference: got status %q, want reference", ref.Status)
+	}
+
+	// Passing Stage A promotes reference -> experimental.
+	applyQualifyReceipt(ref, &qualify.Result{Stage: "A", Pass: true, Receipt: recipe.Receipt{Stage: "A"}})
+	if ref.Status != "experimental" {
+		t.Errorf("stage A pass on reference: got status %q, want experimental", ref.Status)
+	}
+
+	// Incomplete Stage B receipt does not promote to validated even if Pass is true.
+	applyQualifyReceipt(ref, &qualify.Result{Stage: "B", Pass: true, Receipt: recipe.Receipt{Stage: "B"}})
+	if ref.Status != "experimental" {
+		t.Errorf("incomplete stage B receipt should not validate: got status %q", ref.Status)
+	}
+
+	// Failing Stage B does not validate.
+	validStageB := recipe.Receipt{
+		Stage:        "B",
+		Mode:         "bare",
+		EngineCommit: "deadbeef",
+		Envelope:     &recipe.ReceiptEnvelope{MaxSeqLen: 204800, MaxSeqs: 4, PowerCapW: 175},
+		Gates: &recipe.ReceiptGates{
+			KFDEvictedMSDelta: &zero,
+			ZeroNaNs:          &yes,
+			NeedleAllPass:     &yes,
+			CachedTokensCold:  &zero,
+		},
+		ColdPrefill: []recipe.ColdPrefillPoint{{Tier: "200K", PromptTok: 204800, EffPFTokS: 800, Needle: "pass"}},
+		DecodeC1: &recipe.DecodeC1Spec{
+			Math512: &recipe.DecodeCell{DecTokS: 40},
+			Code512: &recipe.DecodeCell{DecTokS: 42},
+		},
+		Concurrent: []recipe.ConcurrentPoint{{C: 4, AggTokS: 120}},
+		Mixed:      &recipe.MixedGuard{Stalls250ms: &zero},
+	}
+	applyQualifyReceipt(ref, &qualify.Result{Stage: "B", Pass: false, Receipt: validStageB})
+	if ref.Status != "experimental" {
+		t.Errorf("stage B fail should not validate: got status %q", ref.Status)
+	}
+
+	// Passing, valid Stage B receipt promotes to validated.
+	applyQualifyReceipt(ref, &qualify.Result{Stage: "B", Pass: true, Receipt: validStageB})
+	if ref.Status != "validated" {
+		t.Errorf("valid stage B pass: got status %q, want validated", ref.Status)
+	}
+	if len(ref.Receipts) != 5 {
+		t.Errorf("expected 5 receipts, got %d", len(ref.Receipts))
 	}
 }

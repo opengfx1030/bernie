@@ -37,6 +37,26 @@ func (h *handler) getBenchSuites(w http.ResponseWriter, r *http.Request) {
 	httpjson.Write(w, http.StatusOK, all)
 }
 
+// GET /api/bench/qualify — `bernie bench qualify list --json`.
+func (h *handler) getBenchQualifyList(w http.ResponseWriter, r *http.Request) {
+	rs, err := app.BenchQualifyList()
+	if err != nil {
+		httpjson.Error(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	httpjson.Write(w, http.StatusOK, rs)
+}
+
+// GET /api/bench/qualify/{id} — `bernie bench qualify show ID --json`.
+func (h *handler) getBenchQualify(w http.ResponseWriter, r *http.Request) {
+	res, err := app.BenchQualifyGet(r.PathValue("id"))
+	if err != nil {
+		httpjson.Error(w, http.StatusNotFound, err.Error())
+		return
+	}
+	httpjson.Write(w, http.StatusOK, res)
+}
+
 // GET /api/bench/compare?a=ID&b=ID — the verdict of two saved results. With
 // `format=markdown` the answer is the receipt of the comparison as markdown:
 // the text of `bernie bench compare A B --markdown`.

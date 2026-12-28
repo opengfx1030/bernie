@@ -28,7 +28,7 @@ Packages are grouped by role: `internal/machine` (what the host is),
 | `dashboard/internal/httpjson` | the JSON response shapes and the redaction | `Write`, `Error`, `Decode`, `Redacted` | 4 |
 | `dashboard/internal/sse` | the server-sent event writer | `New`, `Stream`, `LineWriter`, `Heartbeat` | 4 |
 | `dashboard/internal/telemetry` | the 1 Hz sampler and the hub that shares it | `NewHub`, `Hub`, `Sampler` | 4 |
-| `internal/app` | the operations the front ends share | `HW`, `Topo`, `Doctor`, `RecipeList`, `SetupPlan`, `SetupApply`, `SetupRuns`, `SetupRun`, `SetupLatestRun`, `Serve`, `Plan`, `Bench`, `BenchSuite`, `BenchCompare`, `PowerStatus`, `Onboarding`, `RunOnboardingStep`, `Stop`, `Smoke`, `Chat`, `Connect` | 3 |
+| `internal/app` | the operations the front ends share | `HW`, `Topo`, `Doctor`, `RecipeList`, `SetupPlan`, `SetupApply`, `SetupRuns`, `SetupRun`, `SetupLatestRun`, `Serve`, `Plan`, `Bench`, `BenchSuite`, `BenchCompare`, `BenchQualify`, `BenchQualifyList`, `BenchQualifyGet`, `PowerStatus`, `Onboarding`, `RunOnboardingStep`, `Stop`, `Smoke`, `Chat`, `Connect` | 3 |
 | `internal/flow` | the `status` snapshot and the `up` chain | `Summary`, `Up`, `Findings`, `WaitHealthy`, `Blocked` | 3 |
 | `internal/onboarding` | the onboarding checklist | `Gather`, `Build`, `Load`, `PrepareStep`, `ActionFor`, `StartJob`, `Smoke`, `Document`, `Facts` | 3 |
 | `internal/bench/job` | the benchmark jobs: the store, the state machine and the typed progress events | `NewStore`, `Store`, `Request`, `Doc`, `Job`, `Progress` | 3 |
@@ -43,10 +43,11 @@ Packages are grouped by role: `internal/machine` (what the host is),
 | `internal/serving/vllm/vllmtest` | the deterministic fake vLLM server for tests | `Config`, `Server`, `New`, `CountTokens`, `Prompts`, `ServeHTTP` | 2 |
 | `internal/serving/bench` | the benchmark | `Run`, `Save`, `List`, `Get`, `Options`, `Result` | 2 |
 | `internal/serving/bench/suite` | the bench suites | `Load`, `List`, `Get`, `Run`, `Compare`, `Judge`, `AB` | 2 |
+| `internal/serving/bench/qualify` | the recipe qualification runner, receipt builder and regression checker | `Run`, `CompareToRecipe`, `CompareBenchToRecipe`, `Save`, `List`, `Get`, `Options`, `Result`, `TierSpec`, `RegressionReport`, `RegressionItem` | 2 |
 | `internal/serving/bench/eval` | the quality evaluation: seeded cases, simulated tools, graders, runner, results | `Generate`, `Evaluate`, `Execute`, `Diagnose`, `FailureCounts`, `Plan`, `Ladder`, `Propose`, `Run`, `Save`, `Get`, `List` | 2 |
 | `internal/serving/bench/harness` | external benchmark harness launcher, run store and parsers | `ConfigDir`, `ListTools`, `GetTool`, `BuildCommand`, `Run`, `RunsDir`, `ListRuns`, `GetRun`, `Logs`, `Delete`, `ParseResult`, `CompareRuns` | 2 |
 | `internal/serving/weights` | the model files a server loads, with their hashes | `Of`, `Model`, `File` | 2 |
-| `internal/machine/gpu` | the live GPUs | `List`, `Telemetry`, `TelemetryFast`, `TelemetrySlow`, `MergeSlow`, `Archs`, `ArchMatch`, `ECC` | 1 |
+| `internal/machine/gpu` | the live GPUs | `List`, `Telemetry`, `TelemetryFast`, `TelemetrySlow`, `MergeSlow`, `Archs`, `ArchMatch`, `ECC`, `KFDEvictedMS`, `ZeroROCmMaps` | 1 |
 | `internal/machine/gpu/devices` | the device tables | `Lookup`, `LookupArch`, `CodeTargets`, `GFXName`, `Arch`, `Device` | 1 |
 | `internal/machine/host` | the OS facts | `Probe`, `Preferred`, `InstallCommand`, `GPUGroups`, `Info`, `ProbeCDI`, `SpecStale`, `EngineCDISupport`, `ResolveDeviceAccess` | 1 |
 | `internal/machine/rocm` | the ROCm facts | `Probe`, `ProbeVenv`, `VenvLibPaths`, `FindROCBLAS`, `CompareVersions`, `RuntimeInstall` | 1 |
@@ -80,6 +81,9 @@ func TelemetrySlow(root string, gpus []GPU) []Sample   // the totals, the temper
 func MergeSlow(a, b *Sample)                          // copies the slow attributes of b into a
 func ArchMatch(patterns []string, gfx string) bool   // full name or prefix
 func Archs(gpus []GPU, idx []int) []string
+func KFDEvictedMS(root string) (int64, bool)      // sum evicted_ms across KFD proc entries
+func KFDEvictedMSForPID(root string, pid int) (int64, bool) // evicted_ms for one PID
+func ZeroROCmMaps(root string, pid int) (bool, bool) // true when <root>/proc/<pid>/maps has no ROCm libs
 ```
 
 `gpu` reads the live GPUs and imports only `devices`. No other package
@@ -294,6 +298,11 @@ func (w *Watcher) Sample(ctx) (Reading, error)               // the stats and th
 // bench
 func Run(ctx context.Context, o Options, progress io.Writer) (*Result, error)
 func Save(r *Result) (string, error); func List() ([]Result, error); func Get(id string) (*Result, error)
+// bench/qualify
+func Run(ctx context.Context, o Options, progress io.Writer) (*Result, error)
+func CompareToRecipe(actual recipe.Receipt, target *recipe.Recipe) *RegressionReport
+func CompareBenchToRecipe(r *bench.Result, target *recipe.Recipe) *RegressionReport
+func Save(r *Result) (string, error); func List() ([]Result, error); func Get(id string) (*Result, error)
 // bench/suite
 func Load(data []byte) (*Suite, error)          // strict YAML: unknown keys are refused
 func List() ([]*Suite, error); func Get(id string) (*Suite, error)
@@ -337,6 +346,9 @@ func Serve(ctx context.Context, o ServeOptions) (*runner.Record, error) // ErrPr
 func Bench(ctx context.Context, o bench.Options, progress io.Writer) (*bench.Result, string, error) // ErrAllFailed, *SaveError
 func BenchSuite(ctx context.Context, name string, o bench.Options, progress io.Writer) (*bench.Result, string, error)
 func BenchCompare(aID, bID string, band float64) (*suite.Verdict, error) // ErrBenchResultNotFound
+func BenchQualify(ctx context.Context, o qualify.Options, progress io.Writer) (*qualify.Result, string, error) // ErrBenchBusy, *SaveError
+func BenchQualifyList() ([]qualify.Result, error)                        // never null
+func BenchQualifyGet(id string) (*qualify.Result, error)
 func BenchList() ([]bench.Result, error)                                // never null
 func Stop(ctx context.Context, name string) (StopResult, error)
 func Onboarding(ctx context.Context, o OnboardingOptions) (*onboarding.Document, error) // the checklist

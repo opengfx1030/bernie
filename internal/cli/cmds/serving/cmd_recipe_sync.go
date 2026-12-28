@@ -8,6 +8,7 @@ import (
 	"github.com/opengfx1030/bernie/internal/app"
 	"github.com/opengfx1030/bernie/internal/cli"
 	"github.com/opengfx1030/bernie/internal/serving/bench"
+	"github.com/opengfx1030/bernie/internal/serving/bench/qualify"
 	"github.com/opengfx1030/bernie/internal/serving/recipe"
 )
 
@@ -78,13 +79,14 @@ func newRecipeExportCmd() *cli.Command {
 	exportCmd := &cli.Command{
 		Name:    "export",
 		Summary: "Export a resolved recipe as schema-2 YAML, schema-1 YAML, or an env bundle",
-		Usage:   "[<id>] [--from-run NAME] [--bench ID] [--format v2|yaml|env] [--out DIR]",
+		Usage:   "[<id>] [--from-run NAME] [--bench ID] [--qualify ID] [--format v2|yaml|env] [--out DIR]",
 	}
 	exportCmd.Run = func(c *cli.Context, args []string) error {
 		fs := c.Flags(exportCmd)
 		format := fs.String("format", "yaml", "export format: v2, yaml or env")
 		fromRun := fs.String("from-run", "", "build recipe from a recorded run (env vars are scrubbed)")
 		benchID := fs.String("bench", "", "attach a partial receipt from a saved benchmark id")
+		qualifyID := fs.String("qualify", "", "attach a receipt from a saved qualification result id")
 		outDir := fs.String("out", "", "write exported files into DIR instead of stdout")
 		pos, err := cli.Parse(fs, args)
 		if err != nil {
@@ -104,6 +106,16 @@ func newRecipeExportCmd() *cli.Command {
 				return err
 			}
 			r.Receipts = append(r.Receipts, receiptFromBench(br, rec))
+		}
+		if *qualifyID != "" {
+			if fmtName != "v2" {
+				c.Logf("warning: --qualify receipts are only emitted with --format v2 (format %q omits receipts)", fmtName)
+			}
+			qr, err := qualify.Get(*qualifyID)
+			if err != nil {
+				return err
+			}
+			applyQualifyReceipt(r, qr)
 		}
 		var files []exportFile
 		switch fmtName {

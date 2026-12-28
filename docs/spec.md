@@ -275,7 +275,7 @@ other file, script or compose file is required.
 | `bernie recipe validate [FILE]...` | no | Validate files, or all loaded recipes. |
 | `bernie recipe plan <id> [--set K=V]... [--mode M] [--variant V] [--latest] [--name N] [--venv DIR] [--engine E] [--device-access A] [--profile P] [--no-tunableop] [--tuning]` | no | The plan, as an exact command and environment. |
 | `bernie recipe sync [--source URL\|PATH] [--json]` | yes (writes `<data>/recipes`) | Sync the community recipe catalog (`DefaultSyncURL` Worker bundle with GitHub `FallbackSyncURL` fallback and `If-None-Match` 304 caching) into `<data>/recipes/`. |
-| `bernie recipe export <id> [--format yaml\|env\|v2] [--from-run NAME] [--bench ID] [--out DIR] [--json]` | no* | Export a resolved recipe as schema-1 YAML, an `opengfx1030/recipes` `.env` + `.yaml`/`.args` pair, or schema-2 YAML with run/bench receipts (*writes `DIR` only). |
+| `bernie recipe export <id> [--format yaml\|env\|v2] [--from-run NAME] [--bench ID] [--qualify ID] [--out DIR] [--json]` | no* | Export a resolved recipe as schema-1 YAML, an `opengfx1030/recipes` `.env` + `.yaml`/`.args` pair, or schema-2 YAML with run/bench/qualification receipts (*writes `DIR` only). |
 | `bernie serve <id> [--set K=V]... [--mode M] [--variant V] [--latest] [--name N] [--venv DIR] [--engine E] [--device-access A] [--profile P] [--no-tunableop] [--tuning] [--foreground] [--no-pull] [--wait D] [--dash[=ADDR]] [--dry-run]` | yes | Start a run. |
 | `bernie ps` | no | Runs, with state and health. For an exited run: the known failures in its log. |
 | `bernie smoke [--url URL] [--model NAME]` | no | Check that the running server answers: `/health`, then one chat completion of `What is 2+2? Answer with one number.` so the model applies its chat template. The answer carries the time to the first token, the number of tokens and the output speed under `--json`; the human output prints the server, the model, the answer, the verdict of the check (`ok: contains 4` or `answered`), the TTFT and the tok/s. `--url` picks the server (default: the running run). |
@@ -303,6 +303,8 @@ other file, script or compose file is required.
 | `bernie bench run <tool> [--url U] [--model M] [--tag T] [--quick] [-- <args>...]` | yes | Launch an external benchmark harness, stream output, parse its summary, and store the run under `<state>/bench/runs/<id>/`. |
 | `bernie bench runs [show <id>\|logs <id>\|delete <id>\|compare <base> <cand>]` | no / yes | List, inspect, view output logs of, delete, or compare two stored external harness runs (`±2%` verdict band; JSON field `headlines[].metric`). |
 | `bernie bench compare <ID-A> <ID-B> [--band P] [--markdown]` | no | Two results side by side with a verdict. Refuses two different workloads. `--markdown` prints the receipt of the comparison as markdown. |
+| `bernie bench qualify [--url U] [--model M] [--recipe ID] [--run NAME] [--mode bare\|docker] [--engine-commit SHA] [--image-digest SHA256] [--kv-dtype D] [--speculator S] [--max-seq-len N] [--max-seqs N] [--tiers 64K,128K,200K,262K] [--quick] [--allow-remote] [--seed N] [--tag T] [--export-yaml]` | no | Run the recipe qualification suite, compare against the recipe receipt when known, and save the receipt ([§10.6](#106-qualification)). |
+| `bernie bench qualify list` / `qualify show <ID> [--export-yaml]` | no | Saved qualification results. `--export-yaml` prints the receipt as schema-2 YAML (`receipts:`). |
 | `bernie bench ab --base ARM --cand ARM` | yes (it starts and stops a server for every arm) | Run a baseline and a candidate in the order base, cand, cand, base and tell the verdict. |
 | `bernie bench eval [--url U] [--kind K] [--model M,...] [--suite S] [--context N,...] [--tracks T,...] [--seed N] [--repeats N]` | no | Grade the answers of a server on seeded technical-workflow cases. Save the result ([§10.5](#105-quality-evaluation)). |
 | `bernie bench eval list` / `eval show <ID> [--csv]` / `eval tracks` | no | Saved eval results; the suites and the tracks. `--csv` prints the cases of a result as CSV ([§10.5](#105-quality-evaluation)). |
@@ -1056,11 +1058,17 @@ It extracts only `engines.lock` and `recipes/**`, validates that at least one
 recipe loads, rejects unsafe tar entries (symlinks, `..`, absolute paths,
 files > 2 MiB), and atomically swaps `<data>/recipes/` with `sync.json`.
 
-`bernie recipe export <id> [--format yaml|env|v2] [--from-run NAME] [--bench ID] [--out DIR]`
+`bernie recipe export <id> [--format yaml|env|v2] [--from-run NAME] [--bench ID] [--qualify ID] [--out DIR]`
 exports a merged recipe as schema-1 YAML, an `opengfx1030/recipes` `.env` +
 sidecar pair, or schema-2 YAML.
 With `--format v2`, `--from-run` populates engine and runtime metadata from a
 recorded run and `--bench` attaches a benchmark receipt.
+`--qualify <id>` loads a saved qualification result and appends its receipt
+(with a warning to stderr when `--format` is not `v2`).
+A passing Stage B receipt that satisfies `ValidateReceiptForStageB` sets
+`status: validated`.
+Any other passing receipt promotes `reference` to `experimental`.
+Failed runs leave `status` unchanged.
 
 The `radiance` engine refers to `opengfx1030/radiance`, the `gfx1030` fork of
 `StillDeadcode/radiance`.
@@ -2295,6 +2303,30 @@ it. It starts nothing and saves nothing.
   "latency_s", "response", "error"}`. A refused proposal keeps the answer
   of the model in `response`, says why in `error`, and exits 1.
 
+### 10.6 Qualification
+
+`bernie bench qualify` runs the recipe qualification suite against a serving
+endpoint and saves a result under `<state>/bench/qualify/<id>.json`.
+It accepts `--url`, `--model`, `--recipe`, `--run`, `--mode bare|docker`,
+`--engine-commit`, `--image-digest`, `--kv-dtype`, `--speculator`,
+`--max-seq-len`, `--max-seqs`, `--tiers`, `--quick`, `--allow-remote`,
+`--seed`, `--tag` and `--export-yaml`.
+
+- `--run NAME` (or a `--url` matching a running run) fills unset `url`,
+  `recipe`, `mode`, `image_digest` and `server_pid` from the run record.
+- `--tiers` accepts comma-separated tier tokens: `16K` (16384), `64K` (65536),
+  `128K` (131072), `200K` (204800), `262K` (262144), `<N>K` (`N * 1024`), or a
+  positive integer token count.
+- `--quick` runs the quick qualification subset.
+- When `recipe` is set and resolves locally, the result records a
+  `regression` summary comparing the new receipt against the recipe.
+- `bernie bench qualify list` lists saved qualification results.
+- `bernie bench qualify show <id> [--export-yaml]` displays one saved result.
+- `--export-yaml` prints the receipt as schema-2 `receipts:` YAML on plain
+  stdout. It cannot be combined with `--json`.
+- Plain `bernie bench` output prints a `vs recipe <id>:` summary line when the
+  result fingerprint names a recipe that resolves locally and has a receipt.
+
 ## 11. Dashboard
 
 `bernie dash` serves an embedded web UI and a JSON API. It listens on
@@ -2430,7 +2462,8 @@ Rules for responses and tokens:
   and the static words of the catalogue — `GET /api/hw`, `GET /api/topo`,
   `GET /api/glossary`, `GET /api/recipes`, `GET /api/gpus/history`,
   `GET /api/telemetry`, `GET /api/power`, `PUT /api/power`, `GET /api/bench`,
-  `GET /api/bench/suites`, `GET /api/bench/compare`, `POST /api/bench`,
+  `GET /api/bench/suites`, `GET /api/bench/qualify`, `GET /api/bench/qualify/{id}`,
+  `GET /api/bench/compare`, `POST /api/bench`,
   `POST /api/bench/run`, `POST /api/bench/ab`, `GET /api/bench/{id}`,
   `GET /api/bench/csv`, `GET /api/eval`, `GET /api/eval/{id}`,
   `GET /api/jobs` and `POST /api/jobs/{id}/stop` — so there is no secret in
@@ -2526,6 +2559,8 @@ The sparklines of the last minute keep every sample.
 | GET | `/api/tuning` | TunableOp status (`app.TunableOpStatus("")`) and built-in profiles (`tuning.Profiles()`): `{"status", "profiles"}`. |
 | GET | `/api/bench` | `bench list` JSON |
 | GET | `/api/bench/suites` | `bench suites` JSON: the built-in suites with their digest and their groups |
+| GET | `/api/bench/qualify` | `bench qualify list` JSON: saved qualification results |
+| GET | `/api/bench/qualify/{id}` | `bench qualify show ID` JSON. 404 for an unknown id. |
 | POST | `/api/bench` | bench flags as JSON (`concurrency` is a list or `"1,8"`) → result. The target is always a loopback server of this host. One bench at a time; a second gets 409. |
 | POST | `/api/bench/run` | the same body as `POST /api/bench`, but the run happens in the background → `{"id": "b-7f3a"}` (202). The target is always a loopback server of this host. The state of the run is `GET /api/bench/{id}`. One benchmark job runs at a time; a job that starts while another job runs answers 409. |
 | POST | `/api/bench/ab` | `{"base": "", "cand": "", "suite": "", "model": "", "num_prompts": 0, "seed": 0, "tag": ""}` → `{"id": "b-7f3a"}` (202). A URL arm must be a server of this host. The state of the run is `GET /api/bench/{id}`. One benchmark job runs at a time; a job that starts while another job runs answers 409. |

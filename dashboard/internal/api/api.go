@@ -82,6 +82,8 @@ var routes = []struct {
 	{"GET /api/tuning", (*handler).getTuning},
 	{"GET /api/bench", (*handler).getBench},
 	{"GET /api/bench/suites", (*handler).getBenchSuites},
+	{"GET /api/bench/qualify", (*handler).getBenchQualifyList},
+	{"GET /api/bench/qualify/{id}", (*handler).getBenchQualify},
 	{"GET /api/bench/compare", (*handler).getBenchCompare},
 	{"GET /api/bench/csv", (*handler).getBenchCSV},
 	{"GET /api/harness/tools", (*handler).getBenchTools},
@@ -139,8 +141,26 @@ func Register(mux *http.ServeMux, o Options) {
 	}
 
 	for _, r := range routes {
+		if r.pattern == "GET /api/bench/qualify/{id}" || r.pattern == "GET /api/bench/{id}/events" {
+			continue
+		}
 		mux.HandleFunc(r.pattern, func(w http.ResponseWriter, req *http.Request) {
 			r.handler(h, w, req)
 		})
 	}
+	// Go's ServeMux treats GET /api/bench/qualify/{id} and GET /api/bench/{id}/events
+	// as overlapping patterns; dispatch both from one two-segment pattern.
+	mux.HandleFunc("GET /api/bench/{a}/{b}", func(w http.ResponseWriter, req *http.Request) {
+		a, b := req.PathValue("a"), req.PathValue("b")
+		switch {
+		case a == "qualify":
+			req.SetPathValue("id", b)
+			h.getBenchQualify(w, req)
+		case b == "events":
+			req.SetPathValue("id", a)
+			h.getBenchEvents(w, req)
+		default:
+			httpjson.Error(w, http.StatusNotFound, "no such endpoint: "+req.Method+" "+req.URL.Path)
+		}
+	})
 }

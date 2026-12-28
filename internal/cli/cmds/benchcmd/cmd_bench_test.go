@@ -5,7 +5,9 @@ import (
 	"testing"
 
 	"github.com/opengfx1030/bernie/internal/serving/bench"
+	"github.com/opengfx1030/bernie/internal/serving/bench/qualify"
 	"github.com/opengfx1030/bernie/internal/serving/bench/suite"
+	"github.com/opengfx1030/bernie/internal/serving/recipe"
 )
 
 func TestFingerprintLineShowsGPUScope(t *testing.T) {
@@ -130,5 +132,85 @@ func TestPrintResultExplainsTheMetrics(t *testing.T) {
 		if !strings.Contains(b.String(), want) {
 			t.Errorf("the result lacks %q:\n%s", want, b.String())
 		}
+	}
+}
+
+func TestParseQualifyTiers(t *testing.T) {
+	tiers, err := parseQualifyTiers("16K,64K,128K,200K,262K,4096")
+	if err != nil {
+		t.Fatalf("parseQualifyTiers: %v", err)
+	}
+	want := []qualify.TierSpec{
+		{Name: "16K", PromptTokens: 16384},
+		{Name: "64K", PromptTokens: 65536},
+		{Name: "128K", PromptTokens: 131072},
+		{Name: "200K", PromptTokens: 204800},
+		{Name: "262K", PromptTokens: 262144},
+		{Name: "4K", PromptTokens: 4096},
+	}
+	if len(tiers) != len(want) {
+		t.Fatalf("got %d tiers, want %d: %+v", len(tiers), len(want), tiers)
+	}
+	for i := range want {
+		if tiers[i] != want[i] {
+			t.Errorf("tier %d: got %+v, want %+v", i, tiers[i], want[i])
+		}
+	}
+	for _, bad := range []string{"", "0", "-4K", "abc", "64K,"} {
+		if _, err := parseQualifyTiers(bad); err == nil {
+			t.Errorf("parseQualifyTiers(%q): expected error", bad)
+		}
+	}
+}
+
+func TestRenderReceiptYAMLAndPrintQualify(t *testing.T) {
+	rc := recipe.Receipt{
+		Date:  "2026-12-28",
+		Stage: "B",
+		Mode:  "docker",
+		ColdPrefill: []recipe.ColdPrefillPoint{
+			{Tier: "200K", PromptTok: 204800, EffPFTokS: 812.5, TTFTS: 252.1, Needle: "pass"},
+		},
+		DecodeC1: &recipe.DecodeC1Spec{
+			Math512: &recipe.DecodeCell{DecTokS: 39.8, TTFTMS: 88.0, ITLP50MS: 25.1},
+			Code512: &recipe.DecodeCell{DecTokS: 41.2, TTFTMS: 95.0, ITLP50MS: 24.3},
+		},
+	}
+	b, err := renderReceiptYAML(rc)
+	if err != nil {
+		t.Fatalf("renderReceiptYAML: %v", err)
+	}
+	y := string(b)
+	for _, want := range []string{"receipts:", "stage: B", "cold_prefill:", "eff_pf_tok_s: 812.5", "decode_c1:"} {
+		if !strings.Contains(y, want) {
+			t.Errorf("YAML missing %q:\n%s", want, y)
+		}
+	}
+
+	var out strings.Builder
+	printQualifyResult(&out, &qualify.Result{
+		ID:       "q-1",
+		Stage:    "B",
+		Pass:     true,
+		Model:    "m",
+		URL:      "http://127.0.0.1:8000",
+		RecipeID: "demo",
+		Receipt:  rc,
+		Regression: &qualify.RegressionReport{
+			RecipeID: "demo",
+			Status:   "ok",
+			Items:    []qualify.RegressionItem{{Metric: "decode_c1", Expected: 40, Actual: 41.2, DeltaPct: 3.0, Status: "ok"}},
+		},
+	})
+	for _, want := range []string{"q-1", "stage B", "PASS", "200K", "needle pass", "decode c=1 (math512): 39.8 tok/s", "decode c=1 (code512): 41.2 tok/s", "vs recipe demo: ok (decode_c1 41.2 vs 40.0 (+3.0%))"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("printQualifyResult missing %q:\n%s", want, out.String())
+		}
+	}
+
+	var listOut strings.Builder
+	printQualifyList(&listOut, nil)
+	if !strings.Contains(listOut.String(), "no qualification results") {
+		t.Errorf("empty printQualifyList: %q", listOut.String())
 	}
 }

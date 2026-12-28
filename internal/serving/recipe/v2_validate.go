@@ -81,6 +81,21 @@ func validateV2Receipts(r *Recipe) []string {
 	return errs
 }
 
+// ValidateReceiptForStageB checks rc against the Stage B promotion gates.
+// When maxSeqLen > 0, it supplies the fallback max context length if the
+// receipt envelope omits it and also ensures maxSeqLen >= 204800.
+func ValidateReceiptForStageB(rc Receipt, maxSeqLen int) []string {
+	var r *Recipe
+	if maxSeqLen > 0 {
+		r = &Recipe{Spec: Spec{Model: Model{MaxSeqLen: maxSeqLen}}}
+	}
+	errs := stageBReceiptErrors(r, rc)
+	if maxSeqLen > 0 && maxSeqLen < 204800 && rc.Envelope != nil && rc.Envelope.MaxSeqLen >= 204800 {
+		errs = append(errs, fmt.Sprintf("max_seq_len must be >= 204800, got %d", maxSeqLen))
+	}
+	return errs
+}
+
 func stageBReceiptErrors(r *Recipe, rc Receipt) []string {
 	var errs []string
 	maxSeq := 0
@@ -92,6 +107,9 @@ func stageBReceiptErrors(r *Recipe, rc Receipt) []string {
 	}
 	if maxSeq < 204800 {
 		errs = append(errs, "envelope.max_seq_len must be >= 204800")
+	}
+	if rc.effectivePowerCapW() <= 0 {
+		errs = append(errs, "envelope.power_cap_w must be > 0")
 	}
 	if strings.TrimSpace(rc.EngineCommit) == "" {
 		errs = append(errs, "engine_commit is required")
@@ -119,7 +137,7 @@ func stageBReceiptErrors(r *Recipe, rc Receipt) []string {
 		if cp.Needle != "pass" {
 			continue
 		}
-		if cp.promptLen() >= 180000 || longTierRe.MatchString(cp.Tier) {
+		if cp.promptLen() >= 180000 || (cp.promptLen() == 0 && longTierRe.MatchString(cp.Tier)) {
 			hasLongPrefill = true
 			break
 		}

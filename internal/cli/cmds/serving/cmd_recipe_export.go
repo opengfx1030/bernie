@@ -11,6 +11,7 @@ import (
 	"github.com/opengfx1030/bernie/internal/machine/gpu"
 	"github.com/opengfx1030/bernie/internal/machine/rocm"
 	"github.com/opengfx1030/bernie/internal/serving/bench"
+	"github.com/opengfx1030/bernie/internal/serving/bench/qualify"
 	"github.com/opengfx1030/bernie/internal/serving/recipe"
 	"github.com/opengfx1030/bernie/internal/serving/runner"
 	"github.com/opengfx1030/bernie/internal/support/hostroot"
@@ -246,6 +247,15 @@ func receiptFromBench(br *bench.Result, rec *runner.Record) recipe.Receipt {
 		}
 	}
 	return rc
+}
+
+func applyQualifyReceipt(r *recipe.Recipe, q *qualify.Result) {
+	r.Receipts = append(r.Receipts, q.Receipt)
+	if q.Stage == "B" && q.Receipt.Stage == "B" && q.Pass && len(recipe.ValidateReceiptForStageB(q.Receipt, r.Model.MaxSeqLen)) == 0 {
+		r.Status = "validated"
+	} else if r.Status == "reference" && q.Pass {
+		r.Status = "experimental"
+	}
 }
 
 func writeExportFiles(outDir, id string, files []exportFile) error {

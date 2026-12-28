@@ -41,6 +41,7 @@ To pull the latest community recipes or export one for a PR:
 bernie recipe sync                              # DefaultSyncURL with GitHub FallbackSyncURL + If-None-Match 304
 bernie recipe sync --source https://.../bundle.tar.gz
 bernie recipe export my-recipe --format v2 --from-run <name> --bench <id>
+bernie recipe export my-recipe --format v2 --from-run <name> --qualify <id>
 bernie recipe export my-recipe --format env --out ./out
 ```
 
@@ -239,11 +240,20 @@ Pass `--variant <name>` to pick a named variant override on `recipe plan`,
 `serve` or `compose`.
 Pass `--latest` to use the mutable latest container tag instead of the pinned
 digest.
-Export a live run and benchmark result as a schema-2 recipe with:
+Export a live run and benchmark or qualification result as a schema-2 recipe with:
 
 ```sh
 bernie recipe export my-recipe --format v2 --from-run <name> --bench <id>
+bernie bench qualify --run <name> --export-yaml
+bernie recipe export my-recipe --format v2 --from-run <name> --qualify <id>
 ```
+
+`--qualify <id>` appends the saved qualification receipt to the recipe
+(only emitted in `--format v2`).
+A passing Stage B receipt that satisfies `ValidateReceiptForStageB` sets
+`status: validated`.
+Any other passing receipt promotes `reference` to `experimental`.
+Failed runs leave `status` unchanged.
 
 ## 4. Arguments
 

@@ -101,7 +101,9 @@ bernie setup apply --mode container  # install what is missing (root steps are p
 bernie setup report                  # what the last setup did: every step, its time and its log
 bernie recipe sync                    # pull community bundle (Worker URL, GitHub fallback, 304 cache)
 bernie recipe list                   # recipes that fit this host (vllm, hix2, radiance, strata, tensorfold, llama.cpp)
-bernie recipe export 27b-awq --format v2 --from-run <name> --bench <id>  # export schema-2 YAML with receipts
+bernie bench qualify --run <name> --quick # run qualification suite and save receipt
+bernie recipe export 27b-awq --format v2 --from-run <name> --bench <id>    # export schema-2 YAML with bench receipt
+bernie recipe export 27b-awq --format v2 --from-run <name> --qualify <id>  # export schema-2 YAML with qualification receipt
 bernie recipe plan 27b-awq --variant <name>  # exact env + command (--latest uses mutable tag)
 bernie serve 27b-awq                 # start it
 bernie attach --scan                 # discover running servers without recording
@@ -125,11 +127,11 @@ Stop and inspect runs with `bernie ps`, `bernie logs -f`, `bernie stop`.
 | `attach` | Discover and attach running inference servers (`hix2`, `radiance`, `vllm`, `llama.cpp`, OpenAI-compatible). `attach --scan` lists them without recording. |
 | `setup plan\|apply` | Ordered install steps for this host (container default). Never runs `sudo`. |
 | `setup report\|log` | The record of the last setup run: every step, its time, its log and the evidence of the venv check. |
-| `recipe list\|show\|plan\|validate\|sync\|export` | Schema v1/v2 multi-engine recipes (`vllm`, `hix2`, `radiance`, `llama.cpp`), `--variant`/`--latest`, sync (304 cache) and `--format v2` export. |
+| `recipe list\|show\|plan\|validate\|sync\|export` | Schema v1/v2 multi-engine recipes (`vllm`, `hix2`, `radiance`, `llama.cpp`), `--variant`/`--latest`, sync (304 cache) and `--format v2` export (`--bench`, `--qualify`). |
 | `serve`, `ps`, `logs`, `stop` | Run recipes (`--variant`, `--latest`) as a container or host process, and track attached servers. |
 | `compose` | Write a `compose.yml` for a recipe (Docker and Podman). |
 | `tune tunableop\|power` | TunableOp rows for your rocBLAS build; GPU power cap. |
-| `bench` | Launch and compare external benchmark harnesses (`bench tools`, `bench run <tool> [--quick]`, `bench runs`, `bench runs compare`) plus built-in suites and evals. |
+| `bench` | Launch external harnesses (`bench tools`, `bench run`, `bench runs`), run recipe qualification (`bench qualify [--quick] [--export-yaml]`, `list`, `show`), built-in suites (with recipe regression check) and evals. |
 | `dash` | Web dashboard with five menus: Dashboard, Host Check, Chat, Benchmarks, and Recipes & Tuning. |
 | `mcp` | MCP server for AI agents on stdin and stdout; read-only unless you pass `--allow-write`. See [docs/mcp.md](docs/mcp.md). |
 
