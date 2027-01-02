@@ -587,17 +587,38 @@ priv fn parse_content_length_and_te(head: str) -> Result<(Option<u64>, bool), st
 }
 
 /// Reads a single HTTP/1.1 request, honoring `Content-Length` up to 64 KiB and rejecting chunked bodies.
-priv fn read_conn_request(fd: std.os.Fd) -> ReadResult needs { std.sys.Net } {
+/// Retries `WouldBlock` on non-blocking sockets up to a 5-second total deadline.
+priv fn read_conn_request(fd: std.os.Fd) -> ReadResult needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     let rx: std.bytes.Bytes = std.bytes.Bytes.new()
     let max_bytes: u64 = 65_536
     let chunk: u64 = 4096
     let head_end: Option<(u64, u64)> = .None
     let expected_total: u64 = 0
+    let deadline_ns: i64 = std.time.wall_ns() + 5_000_000_000
     loop {
         if rx.len() >= max_bytes {
             break
         }
-        let .Ok(n) = try std.sys.Net.recv_upto(fd, mut rx, chunk) else { break }
+        let n: u64 = try {
+            std.sys.Net.recv_upto(fd, mut rx, chunk)?
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                if std.time.wall_ns() >= deadline_ns {
+                    break
+                }
+                let cancelled = false
+                try {
+                    std.tasks.sleep(std.time.millis(5))?
+                } catch {
+                    std.tasks.Cancelled { .. } => { cancelled = true }
+                }
+                if cancelled {
+                    break
+                }
+                continue
+            }
+            std.sys.IoError { .. } => { break }
+        }
         if n == 0 {
             break
         }
@@ -638,13 +659,34 @@ priv fn read_conn_request(fd: std.os.Fd) -> ReadResult needs { std.sys.Net } {
 }
 
 /// Writes the full HTTP response buffer to a connected socket.
-priv fn write_conn_response_bytes(fd: std.os.Fd, tx: std.bytes.Bytes) needs { std.sys.Net } {
+/// Retries `WouldBlock` on non-blocking sockets up to a 15-second total deadline.
+priv fn write_conn_response_bytes(fd: std.os.Fd, tx: std.bytes.Bytes) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     let sent: u64 = 0
+    let deadline_ns: i64 = std.time.wall_ns() + 15_000_000_000
     loop {
         if sent >= tx.len() {
             break
         }
-        let .Ok(n) = try std.sys.Net.send_from(fd, tx, sent) else { break }
+        let n: u64 = try {
+            std.sys.Net.send_from(fd, tx, sent)?
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                if std.time.wall_ns() >= deadline_ns {
+                    break
+                }
+                let cancelled = false
+                try {
+                    std.tasks.sleep(std.time.millis(5))?
+                } catch {
+                    std.tasks.Cancelled { .. } => { cancelled = true }
+                }
+                if cancelled {
+                    break
+                }
+                continue
+            }
+            std.sys.IoError { .. } => { break }
+        }
         if n == 0 {
             break
         }
@@ -697,7 +739,7 @@ priv fn try_serve_chat_stream_live(
     raw: str,
     token: str,
     is_loopback_bind: bool,
-) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let .Some(req) = parse_http_request(raw) else { return false }
     if req.method != "POST" || req.path != "/api/chat" {
         return false
@@ -734,6 +776,7 @@ priv fn try_serve_chat_stream_live(
     }
     let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
     write_conn_response_bytes(conn, str_to_bytes(hdr))
+    let _ = std.sys.Net.set_nonblocking(conn, false) catch { _ => () }
     let max_tok: u64 = if parsed.max_tokens == 0 { 512 } else { parsed.max_tokens }
     match bernie.runner.chat_stream_to_fd(target, parsed.model.trim(), parsed.prompt, max_tok, conn) {
         .Ok(res) => {
@@ -781,7 +824,7 @@ priv fn try_serve_async_bench_live(
     token: str,
     is_loopback_bind: bool,
     job_tx: std.sync.Sink<BgBenchJob>,
-) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let .Some(req) = parse_http_request(raw) else { return false }
     if req.method != "POST" || (req.path != "/api/bench/run" && req.path != "/api/bench/ab" && req.path != "/api/harness/runs") {
         return false
@@ -829,7 +872,7 @@ priv fn try_serve_history_live(
     token: str,
     is_loopback_bind: bool,
     ring_shared: view std.sync.Shared<std.sync.Mutex<bernie.history.HistoryRing>>,
-) -> bool needs { std.sys.Clock, std.sys.Net } {
+) -> bool needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks } {
     let .Some(req) = parse_http_request(raw) else { return false }
     if req.method != "GET" || req.path != "/api/gpus/history" {
         return false
@@ -965,6 +1008,7 @@ priv fn run_server_loop(
                     } catch {
                         std.sync.ChannelClosed {} => break,
                     }
+                    let _ = std.sys.Net.set_nonblocking(conn, true) catch { _ => () }
                     match read_conn_request(conn) {
                         .Ok(raw) => {
                             if !try_serve_chat_stream_live(conn, raw, w_tok, loopback)
@@ -992,7 +1036,7 @@ priv fn run_server_loop(
                     match conn_ch.try_send(move conn) {
                         .Ok(()) => (),
                         .Err(std.sync.SendError.Full { item }) => {
-                            write_conn_response_bytes(item, str_to_bytes(format_http_response(503, "application/json; charset=utf-8", json_error("server busy"))))
+                            let _ = std.sys.Net.send_from(item, str_to_bytes(format_http_response(503, "application/json; charset=utf-8", json_error("server busy"))), 0) catch { _ => 0 }
                             std.sys.Net.close_quiet(move item)
                         }
                         .Err(std.sync.SendError.Closed { item }) => {

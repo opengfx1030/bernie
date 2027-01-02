@@ -1,0 +1,53 @@
+# bernie (Blood single-binary) container image.
+#
+# Build from the repository root:
+#   docker build -f deploy/docker/Dockerfile.blood -t bernie:blood .
+
+FROM debian:bookworm-slim AS build
+ARG TARGETARCH
+ARG BLOOD_VERSION=0.0.30
+RUN apt-get update -qq \
+ && apt-get install -y --no-install-recommends ca-certificates curl clang python3 \
+ && rm -rf /var/lib/apt/lists/*
+RUN set -eu; \
+    case "${TARGETARCH}" in \
+      amd64) host="linux-x86_64" ;; \
+      arm64) host="linux-arm64" ;; \
+      *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    archive="blood-${BLOOD_VERSION}-${host}.tar.gz"; \
+    base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"; \
+    mkdir -p /opt/blood /work; \
+    curl -fsSL "${base}/${archive}" -o "/work/${archive}"; \
+    curl -fsSL "${base}/SHA256SUMS.txt" -o /work/SHA256SUMS.txt; \
+    (cd /work && awk -v f="${archive}" '$2 == f' SHA256SUMS.txt > archive.sha256 && test -s archive.sha256 && sha256sum -c archive.sha256); \
+    tar -xzf "/work/${archive}" -C /opt/blood; \
+    rm -rf /work
+ENV PATH="/opt/blood:${PATH}"
+WORKDIR /src
+COPY . .
+RUN python3 scripts/gen-blood-web-assets.py --check \
+ && cd blood \
+ && blood build -o /out/bernie \
+ && mkdir -p /out/data/config /out/data/state /out/data/data /out/data/cache
+
+FROM debian:bookworm-slim
+RUN apt-get update -qq \
+ && apt-get install -y --no-install-recommends ca-certificates curl \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=build /out/bernie /bernie
+COPY --from=build --chown=65532:65532 /out/data /data
+USER 65532:65532
+ENV HOME=/data \
+    BERNIE_CONFIG_DIR=/data/config \
+    BERNIE_STATE_DIR=/data/state \
+    BERNIE_DATA_DIR=/data/data \
+    BERNIE_CACHE_DIR=/data/cache
+LABEL org.opencontainers.image.title="bernie-blood" \
+      org.opencontainers.image.description="Run vLLM/radiance/hix2 on AMD ROCm GPUs: Blood single-binary CLI and web dashboard" \
+      org.opencontainers.image.source="https://github.com/opengfx1030/bernie" \
+      org.opencontainers.image.licenses="Apache-2.0"
+VOLUME ["/data"]
+EXPOSE 7860
+ENTRYPOINT ["/bernie"]
+CMD ["dash", "--listen", "0.0.0.0:7860"]
