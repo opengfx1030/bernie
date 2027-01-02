@@ -98,7 +98,10 @@ jobs:
 
           "${bin}" version
           "${bin}" hw --root /nonexistent --json > /dev/null
-          "${bin}" doctor --root /nonexistent --json > /dev/null
+          rc=0
+          "${bin}" doctor --root /nonexistent --json > "${ci_root}/doctor.json" || rc=$?
+          test "${rc}" -eq 0 -o "${rc}" -eq 1
+          grep -q '"checks"' "${ci_root}/doctor.json"
           "${bin}" setup --root /nonexistent --json > /dev/null
           "${bin}" models --json > /dev/null
           "${bin}" config show --json > /dev/null
@@ -121,8 +124,12 @@ jobs:
             fi
             sleep 0.2
           done
-          for ep in /api/hw /api/glossary /api/bench/suites /api/onboarding /api/prefs /api/fleet /api/topo/check /api/download/limit /api/gpus/history /api/runs /api/bench; do
-            curl -fsS "http://127.0.0.1:${port}${ep}" > /dev/null
+          for ep in /api/hw /api/glossary /api/bench/suites /api/onboarding /api/prefs /api/fleet /api/topo/check /api/download/limit /api/gpus/history /api/runs /api/bench /api/discover /api/recipes; do
+            body="$(curl -fsS "http://127.0.0.1:${port}${ep}")"
+            case "${ep}" in
+              /api/discover) grep -q '"servers"' <<< "${body}" ;;
+              /api/recipes) grep -q '"recipes"' <<< "${body}" ;;
+            esac
             echo "GET ${ep} OK"
           done
 
