@@ -137,6 +137,21 @@ Stop and inspect runs with `bernie ps`, `bernie logs -f`, `bernie stop`.
 
 Add `--json` to any command for machine-readable output.
 
+## Blood single-binary build
+
+A pure-Blood single-binary implementation lives under [blood/](blood/) with all
+65 `dashboard/web/` assets embedded, a concurrent HTTP/SSE dashboard, background
+daemon (`dash start|status|stop`), external bench harnesses, 22 read-only MCP
+tools, and full `opengfx1030/recipes` v1/v2 `extends` support:
+
+```bash
+make blood-check   # asset freshness, hygiene, check, lint, unit tests
+make blood-build   # build bin/bernie-blood
+```
+
+See [blood/README.md](blood/README.md) and
+[deploy/docker/Dockerfile.blood](deploy/docker/Dockerfile.blood).
+
 ## Repository layout
 
 ```text

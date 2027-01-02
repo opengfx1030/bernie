@@ -1,0 +1,60 @@
+namespace bernie.dashsvc.tests
+
+test "generate_token produces unique 32-char lowercase hex tokens" {
+    provide { std.sys.Host } {
+        let .Ok(t1) = bernie.dashsvc.generate_token() else {
+            assert false
+            return
+        }
+        let .Ok(t2) = bernie.dashsvc.generate_token() else {
+            assert false
+            return
+        }
+        assert t1.len() == 32
+        assert t2.len() == 32
+        assert t1 != t2
+        assert bernie.dashsvc.is_safe_token(t1)
+        for i in 0..t1.len() {
+            let b = t1.byte(i)
+            assert std.text.is_ascii_hexdigit(b)
+        }
+    }
+}
+
+test "is_safe_token rejects spaces and control characters" {
+    assert bernie.dashsvc.is_safe_token("abc123_XYZ-.")
+    assert !bernie.dashsvc.is_safe_token("has space")
+    assert !bernie.dashsvc.is_safe_token("line\nbreak")
+    assert !bernie.dashsvc.is_safe_token("tab\there")
+}
+
+test "strip_scheme extracts bare host:port for ssh -L hint" {
+    assert bernie.dashsvc.strip_scheme("http://127.0.0.1:7860/") == "127.0.0.1:7860"
+    assert bernie.dashsvc.strip_scheme("https://host:9000/") == "host:9000"
+    assert bernie.dashsvc.strip_scheme("127.0.0.1:7860") == "127.0.0.1:7860"
+}
+
+test "token file write/read uses 0600 mode and status handles stopped and stale" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bernie-dashsvc")?
+        defer dir.close() catch { _ => () }
+        let tok_path = std.path.join(dir.path(), "token")
+        assert bernie.dashsvc.write_token_file(tok_path, "deadbeef01234567").is_ok()
+        let .Some(read_back) = bernie.dashsvc.read_token_file(tok_path) else {
+            assert false
+            return
+        }
+        assert read_back == "deadbeef01234567"
+        let ls_out = bernie.runner.run_command_vec(["/bin/ls", "-l", tok_path], 2_000_000_000)
+        assert ls_out is .Ok(o) && o.stdout.starts_with("-rw-------")
+
+        let p = bernie.dashsvc.service_paths_in(dir.path())
+        let st0 = bernie.dashsvc.get_status_in(p, false)
+        assert st0.state == "stopped"
+        assert st0.token == bernie.dashsvc.REDACTED_TOKEN
+        std.sys.write_text(p.pid, "999999\n")?
+        let st1 = bernie.dashsvc.get_status_in(p, false)
+        assert st1.state == "stale"
+        assert st1.pid == 999999
+    }
+}

@@ -1,0 +1,497 @@
+/// Log line classification, secret-scrubbed tailing, and known-failure scanning.
+/// Wire format matches Go `dashboard/internal/api/logview.go` and `internal/logdoc/logdoc.go`.
+namespace bernie.logdoc
+
+@derive(std.Json)
+pub struct LogMatch {
+    pub id: str,
+    pub severity: str,
+    pub cause: str,
+    pub fix: str,
+    pub doc: str,
+    pub line: str,
+    pub line_no: u64,
+}
+
+@derive(std.Json)
+pub struct LogLine {
+    pub no: u64,
+    pub level: str,
+    pub text: str,
+}
+
+@derive(std.Json)
+pub struct LogDoc {
+    pub name: str,
+    pub state: str,
+    pub total_lines: u64,
+    pub truncated: bool,
+    pub lines: Vec<LogLine>,
+}
+
+@derive(std.Json)
+pub struct FindingsDoc {
+    pub name: str,
+    pub matches: Vec<LogMatch>,
+}
+
+pub const DEFAULT_TAIL: u64 = 2000
+pub const MAX_TAIL: u64 = 20000
+pub const MAX_SHOWN_LINE: u64 = 400
+
+priv struct RuleDef {
+    id: str,
+    severity: str,
+    cause: str,
+    fix: str,
+    doc: str,
+}
+
+/// Classifies a single log line as `"error"`, `"warn"`, or `"info"` using
+/// case-insensitive substring matching.
+pub fn classify_line_level(line: str) -> str {
+    let lower = std.text.ascii_lower_str(line)
+    if lower.contains("error")
+        || lower.contains("critical")
+        || lower.contains("fatal")
+        || lower.contains("traceback")
+        || lower.contains("exception")
+        || lower.contains("hiperror")
+        || lower.contains("hsa_status_error")
+        || lower.contains("outofmemoryerror")
+        || lower.contains("segmentation fault")
+        || lower.contains("sigsegv")
+        || lower.contains("sigabrt") {
+        return "error"
+    }
+    if lower.contains("warning") || lower.contains("warn") {
+        return "warn"
+    }
+    "info"
+}
+
+/// Truncates `s` to at most `max_bytes` bytes without splitting a UTF-8 code point.
+pub fn truncate_utf8_bytes(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let end = max_bytes
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+/// Scans `raw_log` line by line (1-based) against the curated ROCm/vLLM failure rules.
+/// Records at most the first match per rule ID, returning matches in rule order with
+/// secret-scrubbed lines truncated to `MAX_SHOWN_LINE` UTF-8 bytes.
+pub fn scan_log_findings(name: str, raw_log: str) -> FindingsDoc {
+    let rules = rule_table()
+    let matched_line_no: Map<str, u64> = Map.new()
+    let matched_line_text: Map<str, str> = Map.new()
+    let matched_rules: u64 = 0
+    let total_rules = rules.len()
+
+    let raw_lines: Vec<str> = []
+    if !raw_log.is_empty() {
+        raw_lines = raw_log.lines()
+    }
+
+    let i: u64 = 0
+    while i < raw_lines.len() && matched_rules < total_rules {
+        let line_no = i + 1
+        let line = strip_cr(raw_lines[i])
+        let lower = std.text.ascii_lower_str(line)
+
+        let r_idx: u64 = 0
+        while r_idx < total_rules {
+            let rid = rules[r_idx].id.clone()
+            if !matched_line_no.contains(rid) && rule_matches(rid, line, lower) {
+                matched_line_no.insert(rid.clone(), line_no)
+                let scrubbed = bernie.support.redact.scrub_text(line)
+                let shown = truncate_utf8_bytes(scrubbed, MAX_SHOWN_LINE)
+                matched_line_text.insert(rid, shown)
+                matched_rules += 1
+            }
+            r_idx += 1
+        }
+        i += 1
+    }
+
+    let matches: Vec<LogMatch> = []
+    let out_idx: u64 = 0
+    while out_idx < total_rules {
+        let rid = rules[out_idx].id.clone()
+        if matched_line_no.lookup(rid) is .Some(lno) {
+            let ltxt = ""
+            if matched_line_text.get_view_str(rid) is .Some(v) {
+                ltxt = v.to_owned()
+            }
+            matches.push(LogMatch {
+                id: rid,
+                severity: rules[out_idx].severity.clone(),
+                cause: rules[out_idx].cause.clone(),
+                fix: rules[out_idx].fix.clone(),
+                doc: rules[out_idx].doc.clone(),
+                line: ltxt,
+                line_no: lno,
+            })
+        }
+        out_idx += 1
+    }
+
+    FindingsDoc {
+        name: name.clone(),
+        matches,
+    }
+}
+
+/// Builds a filtered, secret-scrubbed tail view of `raw_log`.
+/// Lines referenced by any `scan_log_findings` match are promoted to `"error"`.
+/// Level filtering matches Go `keepLevel` (`"all"` keeps all; `"info"`, `"warn"`,
+/// `"error"` match that level exactly).
+pub fn build_log_doc(
+    name: str,
+    state: str,
+    raw_log: str,
+    tail: u64,
+    level: str,
+    q: str,
+) -> Result<LogDoc, str> {
+    if tail > MAX_TAIL {
+        return .Err("tail must be an integer between 0 and 20000")
+    }
+    let eff_level = if level.is_empty() { "all" } else { level.clone() }
+    if eff_level != "all" && eff_level != "info" && eff_level != "warn" && eff_level != "error" {
+        return .Err("level must be one of all, info, warn or error")
+    }
+
+    let findings = scan_log_findings(name, raw_log)
+    let finding_lines: Map<u64, bool> = Map.new()
+    for m in findings.matches {
+        finding_lines.insert(m.line_no, true)
+    }
+
+    let q_lower = std.text.ascii_lower_str(q)
+    let raw_lines: Vec<str> = []
+    if !raw_log.is_empty() {
+        raw_lines = raw_log.lines()
+    }
+
+    let total_lines: u64 = 0
+    let matched_count: u64 = 0
+    let all_matched: Vec<LogLine> = []
+
+    let i: u64 = 0
+    while i < raw_lines.len() {
+        total_lines += 1
+        let line = strip_cr(raw_lines[i])
+        let lvl = classify_line_level(line)
+        if finding_lines.contains(total_lines) {
+            lvl = "error"
+        }
+        if !keep_level(lvl, eff_level) {
+            i += 1
+            continue
+        }
+        let scrubbed = bernie.support.redact.scrub_text(line)
+        if !q_lower.is_empty() && !std.text.ascii_lower_str(scrubbed).contains(q_lower) {
+            i += 1
+            continue
+        }
+        matched_count += 1
+        if tail > 0 {
+            all_matched.push(LogLine {
+                no: total_lines,
+                level: lvl,
+                text: scrubbed,
+            })
+        }
+        i += 1
+    }
+
+    let kept_lines: Vec<LogLine> = []
+    if tail > 0 && all_matched.len() > 0 {
+        let start: u64 = if all_matched.len() > tail { all_matched.len() - tail } else { 0 }
+        let k = start
+        while k < all_matched.len() {
+            kept_lines.push(LogLine {
+                no: all_matched[k].no,
+                level: all_matched[k].level.clone(),
+                text: all_matched[k].text.clone(),
+            })
+            k += 1
+        }
+    }
+
+    .Ok(LogDoc {
+        name: name.clone(),
+        state: state.clone(),
+        total_lines,
+        truncated: matched_count > tail,
+        lines: kept_lines,
+    })
+}
+
+priv fn keep_level(lvl: str, want: str) -> bool {
+    if want == "all" {
+        return true
+    }
+    if want == "info" {
+        return lvl == "info"
+    }
+    if want == "warn" {
+        return lvl == "warn"
+    }
+    if want == "error" {
+        return lvl == "error"
+    }
+    false
+}
+
+priv fn strip_cr(line: str) -> str {
+    if line.len() > 0 && line.byte(line.len() - 1) == '\r' {
+        return line[0..line.len() - 1].clone()
+    }
+    line.clone()
+}
+
+priv fn rule_matches(id: str, line: str, lower: str) -> bool {
+    if id == "gpu.no-gpu" {
+        return line.contains("ROCm platform is not available because no GPU is found")
+    }
+    if id == "gpu.infer-device-type" {
+        return line.contains("Failed to infer device type")
+    }
+    if id == "gpu.amdsmi-not-init" {
+        return line.contains("AMDSMI_STATUS_NOT_INIT")
+    }
+    if id == "gpu.kfd-access" {
+        return line.contains("/dev/kfd")
+            && (line.contains("Permission denied")
+                || line.contains("No such file or directory")
+                || line.contains("Failed to open"))
+    }
+    if id == "gpu.torch-not-rocm" {
+        return line.contains("Torch not compiled with CUDA enabled")
+            || line.contains("Found no NVIDIA driver on your system")
+            || line.contains("libcuda.so.1: cannot open shared object file")
+    }
+    if id == "gpu.invalid-ordinal" {
+        return line.contains("invalid device ordinal")
+            || line.contains("hipErrorNoDevice")
+            || line.contains("hipErrorInvalidDevice")
+    }
+    if id == "gpu.world-size" {
+        return line.contains("World size (")
+            && line.contains("larger than the number of available GPUs")
+    }
+    if id == "gpu.old-card-mmio" {
+        return line.contains("Failed to map remapped mmio page on gpu_mem")
+    }
+    if id == "kernels.no-kernel-image" {
+        return line.contains("no kernel image is available for execution on the device")
+    }
+    if id == "kernels.no-binary-for-gpu" {
+        return line.contains("hipErrorNoBinaryForGpu")
+    }
+    if id == "kernels.invalid-image" {
+        return line.contains("hipErrorInvalidImage")
+    }
+    if id == "kernels.invalid-isa" {
+        return line.contains("HSA_STATUS_ERROR_INVALID_ISA")
+    }
+    if id == "kernels.tensile-library-missing" {
+        return line.contains("TensileLibrary")
+            && (line.contains("not found")
+                || line.contains("cannot open")
+                || line.contains("missing"))
+    }
+    if id == "oom.hip-oom" {
+        return line.contains("hipErrorOutOfMemory")
+            || line.contains("HIP out of memory")
+            || line.contains("OutOfMemoryError")
+    }
+    if id == "oom.kv-cache" {
+        return line.contains("No available memory for the cache blocks")
+            || (lower.contains("kv cache") && lower.contains("not enough"))
+    }
+    if id == "p2p.rccl-error" {
+        return line.contains("NCCL error")
+            || line.contains("RCCL error")
+            || line.contains("ncclUnhandledCudaError")
+            || line.contains("ncclSystemError")
+    }
+    if id == "p2p.shm-full" {
+        return line.contains("/dev/shm")
+            && (line.contains("No space left")
+                || line.contains("Bus error")
+                || line.contains("Permission denied"))
+    }
+    if id == "model.gated-repo" {
+        return line.contains("GatedRepoError") || line.contains("gated repo")
+    }
+    if id == "model.not-found" {
+        return line.contains("RepositoryNotFoundError")
+            || line.contains("is not a local folder and is not a valid model identifier")
+    }
+    if id == "vllm.port-in-use" {
+        return line.contains("Address already in use") || line.contains("Errno 98")
+    }
+    if id == "vllm.nan-logits" {
+        return lower.contains("nan") && lower.contains("logit")
+    }
+    false
+}
+
+priv fn rule_table() -> Vec<RuleDef> {
+    let rules: Vec<RuleDef> = []
+    rules.push(RuleDef {
+        id: "gpu.no-gpu",
+        severity: "error",
+        cause: "vLLM enumerated no AMD GPU. The device nodes are missing or not accessible to this process.",
+        fix: "Pass /dev/kfd and /dev/dri into the container and add the video and render groups. On a host, add your user to render and video, then log in again.",
+        doc: "https://blivioniag.github.io/gfx1030-wiki/troubleshooting/vllm.html#failed-to-infer-device-type--amdsmi_status_not_init",
+    })
+    rules.push(RuleDef {
+        id: "gpu.infer-device-type",
+        severity: "error",
+        cause: "vLLM found no usable accelerator platform. Usually the GPU is not visible or amdsmi cannot start.",
+        fix: "Check that /dev/kfd is readable and writable. Check the render and video groups. Run with VLLM_LOGGING_LEVEL=DEBUG to see the platform probe.",
+        doc: "https://blivioniag.github.io/gfx1030-wiki/troubleshooting/vllm.html#failed-to-infer-device-type--amdsmi_status_not_init",
+    })
+    rules.push(RuleDef {
+        id: "gpu.amdsmi-not-init",
+        severity: "error",
+        cause: "amdsmi could not initialize. The process lacks access to the render node, or the image build is broken.",
+        fix: "Add the render group to the process. Pull a known-good image tag. Run with VLLM_LOGGING_LEVEL=DEBUG.",
+        doc: "https://blivioniag.github.io/gfx1030-wiki/troubleshooting/vllm.html#failed-to-infer-device-type--amdsmi_status_not_init",
+    })
+    rules.push(RuleDef {
+        id: "gpu.kfd-access",
+        severity: "error",
+        cause: "The compute device /dev/kfd is missing or this user cannot open it.",
+        fix: "Load the amdgpu driver. Add your user to render and video. Log in again or reboot.",
+        doc: "https://blivioniag.github.io/gfx1030-wiki/troubleshooting/general.html",
+    })
+    rules.push(RuleDef {
+        id: "gpu.torch-not-rocm",
+        severity: "error",
+        cause: "A CPU-only or CUDA build of PyTorch is installed instead of the ROCm build.",
+        fix: "Reinstall torch from the ROCm index. Check that torch.version.hip is set.",
+        doc: "https://blivioniag.github.io/gfx1030-wiki/troubleshooting/general.html",
+    })
+    rules.push(RuleDef {
+        id: "gpu.invalid-ordinal",
+        severity: "error",
+        cause: "A requested GPU index does not exist. HIP_VISIBLE_DEVICES, tensor-parallel size or the recipe GPU list names a missing GPU.",
+        fix: "List the GPUs with bernie hw. Set HIP_VISIBLE_DEVICES to existing indices. Lower the tensor-parallel size.",
+        doc: "https://blivioniag.github.io/gfx1030-wiki/troubleshooting/general.html",
+    })
+    rules.push(RuleDef {
+        id: "gpu.world-size",
+        severity: "error",
+        cause: "The tensor-parallel times pipeline-parallel size exceeds the visible GPUs.",
+        fix: "Lower the parallel sizes or expose more GPUs.",
+        doc: "https://blivioniag.github.io/gfx1030-wiki/vllm/configuration.html",
+    })
+    rules.push(RuleDef {
+        id: "gpu.old-card-mmio",
+        severity: "error",
+        cause: "An AMD GPU older than gfx1030 is installed. Current ROCm cannot register it with KFD.",
+        fix: "Remove the old card or unbind it from amdgpu.",
+        doc: "https://blivioniag.github.io/gfx1030-wiki/tuning/p2p.html",
+    })
+    rules.push(RuleDef {
+        id: "kernels.no-kernel-image",
+        severity: "error",
+        cause: "The installed kernels do not contain code for this GPU architecture. Typical for gfx1031 to gfx1036 parts.",
+        fix: "Export HSA_OVERRIDE_GFX_VERSION=10.3.0 for RDNA2 parts other than gfx1030. For a source build, set PYTORCH_ROCM_ARCH to the real target.",
+        doc: "https://blivioniag.github.io/gfx1030-wiki/setup/hsa-override.html",
+    })
+    rules.push(RuleDef {
+        id: "kernels.no-binary-for-gpu",
+        severity: "error",
+        cause: "No compiled binary matches this GPU, or the launch ran out of memory.",
+        fix: "Set HSA_OVERRIDE_GFX_VERSION=10.3.0 or rebuild for the GPU arch. Lower the batch size or context if memory is short.",
+        doc: "https://blivioniag.github.io/gfx1030-wiki/troubleshooting/general.html",
+    })
+    rules.push(RuleDef {
+        id: "kernels.invalid-image",
+        severity: "error",
+        cause: "The venv has torch without the gfx1030 device wheels, so kernel code cannot be loaded.",
+        fix: "Install rocm-sdk-device-gfx1030 and amd-torch-device-gfx1030 from the AMD multi-arch index.",
+        doc: "https://blivioniag.github.io/gfx1030-wiki/vllm/host-venv.html",
+    })
+    rules.push(RuleDef {
+        id: "kernels.invalid-isa",
+        severity: "error",
+        cause: "The GPU instruction set is not supported by the loaded ROCm runtime or code objects.",
+        fix: "Set HSA_OVERRIDE_GFX_VERSION=10.3.0 on RDNA2 parts other than gfx1030.",
+        doc: "https://blivioniag.github.io/gfx1030-wiki/setup/hsa-override.html",
+    })
+    rules.push(RuleDef {
+        id: "kernels.tensile-library-missing",
+        severity: "error",
+        cause: "rocBLAS or hipBLASLt has no kernel library for this GPU architecture.",
+        fix: "Install the device wheels or the ROCm runtime that ship the gfx1030 libraries. Set HSA_OVERRIDE_GFX_VERSION=10.3.0 for gfx1031 to gfx1036.",
+        doc: "https://blivioniag.github.io/gfx1030-wiki/vllm/host-venv.html",
+    })
+    rules.push(RuleDef {
+        id: "oom.hip-oom",
+        severity: "error",
+        cause: "The GPU ran out of VRAM during startup, graph capture or a request.",
+        fix: "Lower --gpu-memory-utilization, --max-model-len, --max-num-seqs or --max-num-batched-tokens. Stop other GPU processes. Use more GPUs with tensor parallelism.",
+        doc: "https://blivioniag.github.io/gfx1030-wiki/vllm/configuration.html",
+    })
+    rules.push(RuleDef {
+        id: "oom.kv-cache",
+        severity: "error",
+        cause: "The KV cache cannot hold one sequence of --max-model-len tokens.",
+        fix: "Lower --max-model-len. Raise --gpu-memory-utilization or --kv-cache-memory-bytes. Add GPUs with tensor parallelism.",
+        doc: "https://blivioniag.github.io/gfx1030-wiki/vllm/configuration.html#kv-cache-dtype",
+    })
+    rules.push(RuleDef {
+        id: "p2p.rccl-error",
+        severity: "error",
+        cause: "RCCL hit a HIP error. P2P between the GPUs is broken or blocked by PCIe ACS.",
+        fix: "Set NCCL_P2P_DISABLE=1 and retry. Check P2P with bernie topo. Pin ROCm 7.2.0 or 7.14.0.",
+        doc: "https://blivioniag.github.io/gfx1030-wiki/tuning/p2p.html",
+    })
+    rules.push(RuleDef {
+        id: "p2p.shm-full",
+        severity: "error",
+        cause: "/dev/shm is too small or not writable for the worker processes.",
+        fix: "Run the container with --ipc host or a larger --shm-size. On a host, enlarge the /dev/shm mount.",
+        doc: "https://blivioniag.github.io/gfx1030-wiki/vllm/running.html",
+    })
+    rules.push(RuleDef {
+        id: "model.gated-repo",
+        severity: "error",
+        cause: "The model needs an accepted license or a Hugging Face token.",
+        fix: "Accept the license on the model page. Set HF_TOKEN. Retry.",
+        doc: "https://blivioniag.github.io/gfx1030-wiki/vllm/running.html",
+    })
+    rules.push(RuleDef {
+        id: "model.not-found",
+        severity: "error",
+        cause: "The model id or path does not exist.",
+        fix: "Fix the repo id in the recipe. Use an absolute path for a local model.",
+        doc: "https://blivioniag.github.io/gfx1030-wiki/vllm/running.html",
+    })
+    rules.push(RuleDef {
+        id: "vllm.port-in-use",
+        severity: "error",
+        cause: "Another process listens on the server port.",
+        fix: "Pick a free port with --port. Stop the old server first.",
+        doc: "https://blivioniag.github.io/gfx1030-wiki/troubleshooting/vllm.html#leftover-vllm-workers",
+    })
+    rules.push(RuleDef {
+        id: "vllm.nan-logits",
+        severity: "warn",
+        cause: "Model forward pass produced NaN logits, indicating numerical instability or a kernel bug.",
+        fix: "Check dtype (use float16 on RDNA) and quantization config. Retry with --enforce-eager to isolate the failing kernel.",
+        doc: "https://blivioniag.github.io/gfx1030-wiki/troubleshooting/vllm.html",
+    })
+    rules
+}

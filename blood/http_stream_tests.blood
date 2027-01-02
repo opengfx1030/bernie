@@ -1,0 +1,255 @@
+/// Unit and loopback TCP SSE tests for `bernie.httpstream`.
+namespace bernie.httpstream.tests
+
+priv fn hex_lower(n: u64) -> str {
+    if n == 0 {
+        return "0"
+    }
+    let digits = "0123456789abcdef"
+    let rev: Vec<u8> = []
+    let v = n
+    while (v > 0) {
+        rev.push(digits.byte(v & 0xF))
+        v = v >> 4
+    }
+    let out = ""
+    let i = rev.len()
+    while (i > 0) {
+        i -= 1
+        let b = rev[i]
+        if b < 128 {
+            std.text.push_byte(mut out, b)
+        }
+    }
+    out
+}
+
+priv fn send_chunk(fd: std.os.Fd, payload: str) -> bool needs { std.sys.Net } {
+    if payload.is_empty() {
+        return true
+    }
+    let hex = hex_lower(payload.len())
+    let frame = "$hex\r\n$payload\r\n"
+    let bytes = std.bytes.of_str(frame)
+    (try std.sys.Net.send(fd, bytes.view_of())).is_ok()
+}
+
+priv fn find_req_header_end(buf: [u8]) -> Option<(u64, u64)> {
+    let n = buf.len()
+    let i: u64 = 0
+    while (i + 1 < n) {
+        if i + 3 < n && buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
+            return .Some((i, 4))
+        }
+        if buf[i] == '\n' && buf[i + 1] == '\n' {
+            return .Some((i, 2))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_req_content_length(head: str) -> u64 {
+    let lines = head.replace("\r\n", "\n").split("\n")
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let colon = line.find(":") catch { NotFound {} => continue }
+        let key = std.text.ascii_lower_str(line[0..colon].trim().clone())
+        if key == "content-length" {
+            let val = line[(colon + 1)..line.len()].trim()
+            return std.num.parse_u64(val) ?? 0
+        }
+    }
+    0
+}
+
+priv fn read_http_request_full(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    let rx = std.bytes.Bytes.new()
+    let head_end: Option<(u64, u64)> = .None
+    let expected: u64 = 0
+    loop {
+        if rx.len() >= 65_536 {
+            break
+        }
+        let got = try std.sys.Net.recv_upto(fd, mut rx, 4096)
+        let .Ok(n) = got else { return false }
+        if n == 0 {
+            break
+        }
+        if head_end.is_none() {
+            let found = find_req_header_end(rx.view_of())
+            if found is .Some((h_end, sep_len)) {
+                let head = std.text.from_utf8_lossy(rx.view_of()[0..h_end])
+                let cl = parse_req_content_length(head)
+                expected = h_end + sep_len + cl
+                head_end = .Some((h_end, sep_len))
+            }
+        }
+        if head_end.is_some() && rx.len() >= expected {
+            return true
+        }
+        continue
+    }
+    head_end.is_some()
+}
+
+test "parse_http_hostport handles schemes, ipv4, ipv6, defaults, and rejects bad inputs" {
+    let .Ok((s1, h1, p1, bp1)) = bernie.httpstream.parse_http_hostport("http://127.0.0.1:8000") else {
+        assert false
+        return
+    }
+    assert s1 == "http"
+    assert h1 == "127.0.0.1"
+    assert p1 == 8000
+    assert bp1 == ""
+
+    let .Ok((s2, h2, p2, bp2)) = bernie.httpstream.parse_http_hostport("https://api.example.com/v1/") else {
+        assert false
+        return
+    }
+    assert s2 == "https"
+    assert h2 == "api.example.com"
+    assert p2 == 443
+    assert bp2 == "/v1"
+
+    let .Ok((s3, h3, p3, bp3)) = bernie.httpstream.parse_http_hostport("http://[::1]:8000/base/") else {
+        assert false
+        return
+    }
+    assert s3 == "http"
+    assert h3 == "::1"
+    assert p3 == 8000
+    assert bp3 == "/base"
+
+    let .Ok((s4, h4, p4, bp4)) = bernie.httpstream.parse_http_hostport("HTTP://localhost") else {
+        assert false
+        return
+    }
+    assert s4 == "http"
+    assert h4 == "localhost"
+    assert p4 == 80
+    assert bp4 == ""
+
+    let .Ok((_s5, h5, p5, bp5)) = bernie.httpstream.parse_http_hostport("https://[::1]/a/b///") else {
+        assert false
+        return
+    }
+    assert h5 == "::1"
+    assert p5 == 443
+    assert bp5 == "/a/b"
+
+    assert bernie.httpstream.parse_http_hostport("").is_err()
+    assert bernie.httpstream.parse_http_hostport("ftp://127.0.0.1:21").is_err()
+    assert bernie.httpstream.parse_http_hostport("file:///etc/passwd").is_err()
+    assert bernie.httpstream.parse_http_hostport("http:///v1").is_err()
+    assert bernie.httpstream.parse_http_hostport("http://127.0.0.1:0").is_err()
+    assert bernie.httpstream.parse_http_hostport("http://127.0.0.1:65536").is_err()
+    assert bernie.httpstream.parse_http_hostport("http://127.0.0.1:abc").is_err()
+    assert bernie.httpstream.parse_http_hostport("http://[::1").is_err()
+    assert bernie.httpstream.parse_http_hostport("http://user@127.0.0.1:8000").is_err()
+    assert bernie.httpstream.parse_http_hostport("http://127.0.0.1:8000\r\nX: 1").is_err()
+    let nul_url = std.text.from_utf8_slice([104, 116, 116, 112, 58, 47, 47, 49, 0, 49]) ?? ""
+    assert bernie.httpstream.parse_http_hostport(nul_url).is_err()
+}
+
+test "has_unquoted_json_nan and has_utf8_replacement avoid quoted prose false positives" {
+    assert !bernie.httpstream.has_unquoted_json_nan("{\"choices\":[{\"delta\":{\"content\":\"infinity is unbounded\"}}]}")
+    assert !bernie.httpstream.has_unquoted_json_nan("{\"choices\":[{\"delta\":{\"content\":\"banana and NaN\"}}]}")
+    assert !bernie.httpstream.has_unquoted_json_nan("{\"choices\":[{\"delta\":{\"content\":\"escaped \\\"NaN\\\" quote\"}}]}")
+    assert bernie.httpstream.has_unquoted_json_nan("{\"x\":NaN}")
+    assert bernie.httpstream.has_unquoted_json_nan("{\"x\":Infinity}")
+    assert bernie.httpstream.has_unquoted_json_nan("{\"x\":-inf}")
+    assert bernie.httpstream.has_unquoted_json_nan("{\"x\": nan}")
+
+    assert !bernie.httpstream.has_utf8_replacement("clean utf-8 text")
+    let repl = std.text.from_utf8_slice([0xEF, 0xBF, 0xBD]) ?? ""
+    assert bernie.httpstream.has_utf8_replacement("bad $repl char")
+}
+
+priv fn run_mock_sse_server(listener: std.os.Fd) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let conn = std.sys.Net.accept(listener) catch {
+        _ => return false,
+    }
+    defer std.sys.Net.close_quiet(move conn)
+    if !read_http_request_full(conn) {
+        return false
+    }
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+    if (try std.sys.Net.send(conn, std.bytes.of_str(head).view_of())).is_err() {
+        return false
+    }
+    std.tasks.sleep(std.time.millis(30)) catch {
+        std.tasks.Cancelled { .. } => return false,
+    }
+    let c1 = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think\"}}]}\n\n"
+    if !send_chunk(conn, c1) {
+        return false
+    }
+    std.tasks.sleep(std.time.millis(270)) catch {
+        std.tasks.Cancelled { .. } => return false,
+    }
+    let c2 = "data: {\"choices\":[{\"delta\":{\"content\":\"hello \"}}]}\n\n"
+    if !send_chunk(conn, c2) {
+        return false
+    }
+    let c3 = "data: {\"choices\":[{\"delta\":{\"content\":\"world\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\ndata: [DONE]\n\n"
+    if !send_chunk(conn, c3) {
+        return false
+    }
+    if (try std.sys.Net.send(conn, std.bytes.of_str("0\r\n\r\n").view_of())).is_err() {
+        return false
+    }
+    true
+}
+
+test "post_chat_stream streams chunked SSE over loopback TCP and measures ttft and stalls" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(2130706433), 0),
+            std.sys.ListenOptions { backlog: 4 },
+        ) catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener) catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        assert port > 0
+
+        let server_ok = false
+        let res = bernie.httpstream.StreamResult {}
+        scope {
+            let srv = fork {
+                run_mock_sse_server(listener)
+            }
+            res = bernie.httpstream.post_chat_stream(
+                "http://127.0.0.1:$port",
+                "/v1/chat/completions",
+                "{\"model\":\"demo\",\"stream\":true}",
+                10,
+                1_048_576,
+            )
+            server_ok = std.tasks.Task.join_ok(move srv)
+        }
+
+        assert server_ok
+        assert res.ok
+        assert res.streaming
+        assert res.status_code == 200
+        assert res.ttft_ms >= 20.0
+        assert res.stalls_250ms >= 1
+        assert res.cached_tokens == .Some(0)
+        assert res.reasoning == "think"
+        assert res.text == "hello world"
+        assert res.prompt_tokens == 10
+        assert res.completion_tokens == 5
+        assert !res.has_nan
+        assert res.decode_tok_s > 0.0
+    }
+}

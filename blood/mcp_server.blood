@@ -1,0 +1,419 @@
+// Minimal read-only MCP JSON-RPC 2.0 server dispatcher for bernie (Blood rewrite).
+// Mirrors Go internal/mcp/server.go and internal/mcp/tools_read.go.
+
+namespace bernie.mcp
+
+/// MCP protocol version advertised during `initialize`.
+pub const PROTOCOL_VERSION: str = "2025-03-26"
+
+/// Server name advertised during `initialize`.
+pub const SERVER_NAME: str = "bernie-blood"
+
+/// Server version advertised during `initialize`.
+pub const SERVER_VERSION: str = "0.1.0"
+
+/// Builds a JSON-RPC 2.0 error response preserving the raw JSON `id` token.
+priv fn rpc_error(id_raw: str, code: i64, message: str) -> str {
+    let msg_q: str = std.json.encode(message)
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"error\":{\"code\":${code},\"message\":${msg_q}}}"
+}
+
+/// Builds a JSON-RPC 2.0 success response wrapping `result_json` verbatim.
+priv fn rpc_ok(id_raw: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":${result_json}}"
+}
+
+/// Builds an MCP `tools/call` text content result wrapping a JSON string payload.
+priv fn tool_text_result(id_raw: str, payload_json: str) -> str {
+    let text_q: str = std.json.encode(payload_json)
+    rpc_ok(id_raw, "{\"content\":[{\"type\":\"text\",\"text\":${text_q}}]}")
+}
+
+/// Returns whether a byte is JSON whitespace.
+priv fn is_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+/// Skips JSON whitespace starting at `i`.
+priv fn skip_ws(s: str, i: u64) -> u64 {
+    let at: u64 = i
+    while at < s.len() && is_ws(s.byte(at)) {
+        at += 1
+    }
+    at
+}
+
+/// Advances past a JSON string starting at the opening quote `s[start] == '"'`.
+/// Returns the index immediately after the closing quote.
+priv fn scan_json_string_end(s: str, start: u64) -> u64 {
+    let i: u64 = start + 1
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 92 {
+            i += 2
+            continue
+        }
+        if b == 34 {
+            return i + 1
+        }
+        i += 1
+    }
+    s.len()
+}
+
+/// Advances past one JSON value (string, object, array, or scalar) starting at `start`.
+priv fn scan_json_value_end(s: str, start: u64) -> u64 {
+    let i: u64 = skip_ws(s, start)
+    if i >= s.len() {
+        return s.len()
+    }
+    let first: u8 = s.byte(i)
+    if first == 34 {
+        return scan_json_string_end(s, i)
+    }
+    if first == 123 || first == 91 {
+        let depth: u64 = 0
+        let pos: u64 = i
+        while pos < s.len() {
+            let b: u8 = s.byte(pos)
+            if b == 34 {
+                pos = scan_json_string_end(s, pos)
+                continue
+            }
+            if b == 123 || b == 91 {
+                depth += 1
+            } else if b == 125 || b == 93 {
+                depth -= 1
+                if depth == 0 {
+                    return pos + 1
+                }
+            }
+            pos += 1
+        }
+        return s.len()
+    }
+    let pos: u64 = i
+    while pos < s.len() {
+        let b: u8 = s.byte(pos)
+        if b == 44 || b == 125 || b == 93 || is_ws(b) {
+            break
+        }
+        pos += 1
+    }
+    pos
+}
+
+/// Finds the raw JSON slice for a direct field `key` inside a JSON object string `obj`.
+priv fn object_field_raw(obj: str, key: str) -> Option<str> {
+    let i: u64 = skip_ws(obj, 0)
+    if i >= obj.len() || obj.byte(i) != 123 {
+        return .None
+    }
+    i = skip_ws(obj, i + 1)
+    while i < obj.len() {
+        if obj.byte(i) == 125 {
+            break
+        }
+        if obj.byte(i) != 34 {
+            return .None
+        }
+        let k_end: u64 = scan_json_string_end(obj, i)
+        if k_end <= i + 1 {
+            return .None
+        }
+        let key_tok: str = obj[i..k_end]
+        let .Ok(decoded_key) = try std.json.decode<str>(key_tok) else {
+            return .None
+        }
+        let colon: u64 = skip_ws(obj, k_end)
+        if colon >= obj.len() || obj.byte(colon) != 58 {
+            return .None
+        }
+        let v_start: u64 = skip_ws(obj, colon + 1)
+        let v_end: u64 = scan_json_value_end(obj, v_start)
+        if decoded_key == key {
+            return .Some(obj[v_start..v_end].clone())
+        }
+        let next: u64 = skip_ws(obj, v_end)
+        if next >= obj.len() {
+            break
+        }
+        if obj.byte(next) == 44 {
+            i = skip_ws(obj, next + 1)
+            continue
+        }
+        break
+    }
+    .None
+}
+
+/// Extracts a string field from a JSON object, returning `.None` if absent or non-string.
+priv fn object_field_str(obj: str, key: str) -> Option<str> {
+    let .Some(raw) = object_field_raw(obj, key) else { return .None }
+    let .Ok(val) = try std.json.decode<str>(raw) else {
+        return .None
+    }
+    .Some(val)
+}
+
+/// Extracts a bool field from a JSON object, defaulting to `false`.
+priv fn object_field_bool(obj: str, key: str) -> bool {
+    let .Some(raw) = object_field_raw(obj, key) else { return false }
+    std.json.decode<bool>(raw) catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+/// Extracts a `Vec<str>` field from a JSON object, defaulting to empty.
+priv fn object_field_str_vec(obj: str, key: str) -> Vec<str> {
+    let .Some(raw) = object_field_raw(obj, key) else { return [] }
+    std.json.decode<Vec<str>>(raw) catch {
+        std.json.Bad { .. } => [],
+    }
+}
+
+/// Returns the JSON descriptor list for all read-only MCP tools.
+priv fn tools_list_json() -> str {
+    let hw: str = "{\"name\":\"hw\",\"description\":\"Hardware and OS inventory (bernie hw).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
+    let topo: str = "{\"name\":\"topo\",\"description\":\"PCIe tree and P2P topology (bernie topo).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
+    let doctor: str = "{\"name\":\"doctor\",\"description\":\"Run host checks (bernie doctor).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"venv\":{\"type\":\"string\",\"description\":\"Optional host-mode venv directory\"}}}}"
+    let discover: str = "{\"name\":\"discover\",\"description\":\"Discover running local vLLM servers.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
+    let recipe_list: str = "{\"name\":\"recipe_list\",\"description\":\"List built-in and community recipes (bernie recipe list).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"all\":{\"type\":\"boolean\",\"description\":\"Include recipes that do not fit this host\"}}}}"
+    let recipe_plan: str = "{\"name\":\"recipe_plan\",\"description\":\"Resolve and plan a recipe (bernie recipe plan).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"Recipe id\"},\"mode\":{\"type\":\"string\",\"description\":\"host or container\"},\"variant\":{\"type\":\"string\",\"description\":\"Optional recipe variant\"},\"latest\":{\"type\":\"boolean\",\"description\":\"Use latest image tag\"},\"set\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Override expressions\"}},\"required\":[\"id\"]}}"
+    let ps_t: str = "{\"name\":\"ps\",\"description\":\"List recorded and attached runs (bernie ps).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
+    let power_t: str = "{\"name\":\"power\",\"description\":\"Read GPU hwmon power caps (bernie tune power status).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
+    let tuning_t: str = "{\"name\":\"tuning\",\"description\":\"TunableOp profile match status (bernie tune status).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
+    let bench_t: str = "{\"name\":\"bench_list\",\"description\":\"List saved benchmark results (bernie bench list).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
+    let qualify_t: str = "{\"name\":\"qualify_list\",\"description\":\"List saved Stage B qualification results (bernie bench qualify list).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
+    let models_t: str = "{\"name\":\"models\",\"description\":\"List live served models and cached Hugging Face repos (bernie models).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
+    let setup_t: str = "{\"name\":\"setup\",\"description\":\"Build read-only host remediation plan (bernie setup).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
+    let fleet_t: str = "{\"name\":\"fleet\",\"description\":\"Show local host and configured fleet peer summaries without tokens (bernie fleet).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
+    let report_t: str = "{\"name\":\"report\",\"description\":\"Build redacted diagnostic share report.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
+    let prefs_t: str = "{\"name\":\"prefs\",\"description\":\"Show user preferences and effective sources (bernie config show).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
+    let topo_check_t: str = "{\"name\":\"topo_check\",\"description\":\"Run P2P readiness checklist.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"recipe\":{\"type\":\"string\",\"description\":\"Optional recipe id\"}}}}"
+    let onboarding_t: str = "{\"name\":\"onboarding\",\"description\":\"Return ordered onboarding checklist and facts.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"mode\":{\"type\":\"string\",\"description\":\"host or container\"},\"recipe\":{\"type\":\"string\",\"description\":\"Optional recipe id\"}}}}"
+    let run_findings_t: str = "{\"name\":\"run_findings\",\"description\":\"Scan a run log for known vLLM/ROCm failure signatures.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Run name\"}},\"required\":[\"name\"]}}"
+    let dash_status_t: str = "{\"name\":\"dash_status\",\"description\":\"Report background dashboard service status (bernie dash status).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
+    let bench_tools_t: str = "{\"name\":\"bench_tools\",\"description\":\"List external benchmark harnesses and availability (bernie bench tools).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
+    let bench_runs_t: str = "{\"name\":\"bench_runs\",\"description\":\"List stored external benchmark harness runs (bernie bench runs list).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
+    "{\"tools\":[${hw},${topo},${doctor},${discover},${recipe_list},${recipe_plan},${ps_t},${power_t},${tuning_t},${bench_t},${qualify_t},${models_t},${setup_t},${fleet_t},${report_t},${prefs_t},${topo_check_t},${onboarding_t},${run_findings_t},${dash_status_t},${bench_tools_t},${bench_runs_t}]}"
+}
+
+// --- Tool dispatch ---
+
+priv fn dispatch_tool_call(
+    id_raw: str,
+    tool_name: str,
+    args_json: str,
+    root: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match tool_name {
+        "hw" => {
+            let host = bernie.machine.probe_host(root)
+            let rocm = bernie.machine.probe_rocm(root)
+            let gpus = bernie.machine.list_gpus(root)
+            let host_j: str = std.json.encode(host)
+            let rocm_j: str = std.json.encode(rocm)
+            let gpus_j: str = std.json.encode(gpus)
+            tool_text_result(id_raw, "{\"host\":${host_j},\"rocm\":${rocm_j},\"gpus\":${gpus_j}}")
+        },
+        "topo" => {
+            let gpus = bernie.machine.list_gpus(root)
+            let topo = bernie.machine.discover_topo(root, gpus.view_of())
+            tool_text_result(id_raw, std.json.encode(topo))
+        },
+        "doctor" => {
+            let venv: str = object_field_str(args_json, "venv") ?? ""
+            let report: bernie.doctor.Report = bernie.doctor.run_doctor(root, venv)
+            tool_text_result(id_raw, std.json.encode(report))
+        },
+        "discover" => {
+            let servers: Vec<bernie.engines.ServerInfo> = bernie.engines.discover_servers()
+            tool_text_result(id_raw, std.json.encode(servers))
+        },
+        "recipe_list" => {
+            let (recipes, errs) = bernie.recipe.load_synced()
+            let gpus = bernie.machine.list_gpus(root)
+            let listing = bernie.recipe.list_recipes(recipes.view_of(), errs.view_of(), gpus.view_of(), !gpus.is_empty(), true)
+            tool_text_result(id_raw, std.json.encode(listing))
+        },
+        "recipe_plan" => {
+            let .Some(id) = object_field_str(args_json, "id") else {
+                return rpc_error(id_raw, -32602, "missing required argument: id")
+            }
+            if id.is_empty() || id.contains("/") || id.contains("\\") || id.contains("..") {
+                return rpc_error(id_raw, -32602, "invalid recipe id")
+            }
+            let mode: str = object_field_str(args_json, "mode") ?? ""
+            let variant: str = object_field_str(args_json, "variant") ?? ""
+            let latest: bool = object_field_bool(args_json, "latest")
+            let sets: Vec<str> = object_field_str_vec(args_json, "set")
+            let (recipes, _errs) = bernie.recipe.load_synced()
+            let .Some(target) = bernie.recipe.find_recipe(recipes.view_of(), id) else {
+                return rpc_error(id_raw, -32602, "unknown recipe: ${id}")
+            }
+            let gpus = bernie.machine.list_gpus(root)
+            let (hf_home, _hf_src) = bernie.models.resolve_hf_home()
+            let cached = bernie.models.read_cached_models(hf_home)
+            let (resolved_sets, auto_warns) = bernie.recipe.auto_resolve_sets(target, sets.view_of(), cached.view_of())
+            let opts = bernie.recipe.PlanOptions {
+                mode: mode,
+                name: id.clone(),
+                variant: variant,
+                use_latest_tag: latest,
+                sets: resolved_sets,
+                gpus: gpus.clone(),
+                has_gpu_data: !gpus.is_empty(),
+            }
+            match bernie.recipe.build_plan(target, opts) {
+                .Ok(plan) => {
+                    for w in auto_warns { plan.warnings.push(w.clone()) }
+                    tool_text_result(id_raw, std.json.encode(bernie.recipe.redact_plan(plan)))
+                }
+                .Err(msg) => rpc_error(id_raw, -32602, msg),
+            }
+        },
+        "ps" => {
+            let runs = bernie.runner.list_runs()
+            tool_text_result(id_raw, std.json.encode(runs))
+        },
+        "power" => {
+            let gpus = bernie.machine.list_gpus(root)
+            let pw = bernie.tuning.power_status(root, gpus.view_of())
+            tool_text_result(id_raw, std.json.encode(pw))
+        },
+        "tuning" => {
+            let gpus = bernie.machine.list_gpus(root)
+            let profiles = bernie.tuning.discover_tunableop_profiles("tunableop")
+            let st = bernie.tuning.match_tunableop(profiles.view_of(), gpus.view_of(), "")
+            let st_j = std.json.encode(st)
+            let pr_j = std.json.encode(profiles)
+            tool_text_result(id_raw, "{\"status\":${st_j},\"profiles\":${pr_j}}")
+        },
+        "bench_list" => {
+            let rs = bernie.bench.list_results()
+            tool_text_result(id_raw, std.json.encode(rs))
+        },
+        "qualify_list" => {
+            let qs = bernie.qualify.list_qualify_results()
+            tool_text_result(id_raw, std.json.encode(qs))
+        },
+        "models" => {
+            let rep = bernie.models.list_models()
+            tool_text_result(id_raw, std.json.encode(rep))
+        },
+        "setup" => {
+            let plan = bernie.flow.build_setup_plan(root)
+            tool_text_result(id_raw, std.json.encode(plan))
+        },
+        "fleet" => {
+            let fl = bernie.fleet.fleet_summary(root)
+            tool_text_result(id_raw, std.json.encode(fl))
+        },
+        "report" => {
+            let rep = bernie.flow.build_share_report(root)
+            tool_text_result(id_raw, std.json.encode(rep))
+        },
+        "prefs" => {
+            let pr = bernie.flow.prefs_report()
+            tool_text_result(id_raw, std.json.encode(pr))
+        },
+        "topo_check" => {
+            let recipe_id: str = object_field_str(args_json, "recipe") ?? ""
+            let chk = bernie.flow.p2p_checklist(root, recipe_id)
+            tool_text_result(id_raw, std.json.encode(chk))
+        },
+        "onboarding" => {
+            let mode: str = object_field_str(args_json, "mode") ?? ""
+            if !mode.is_empty() && mode != "host" && mode != "container" {
+                return rpc_error(id_raw, -32602, "mode must be host or container")
+            }
+            let recipe_id: str = object_field_str(args_json, "recipe") ?? ""
+            let doc = bernie.flow.build_onboarding(root, mode, recipe_id)
+            tool_text_result(id_raw, std.json.encode(doc))
+        },
+        "run_findings" => {
+            let .Some(name) = object_field_str(args_json, "name") else {
+                return rpc_error(id_raw, -32602, "missing required argument: name")
+            }
+            if name.is_empty() || name.contains("/") || name.contains("\\") || name.contains("..") {
+                return rpc_error(id_raw, -32602, "invalid run name")
+            }
+            let .Ok(_rec) = bernie.runner.read_record(name) else {
+                return rpc_error(id_raw, -32602, "unknown run: ${name}")
+            }
+            let raw_log = match bernie.runner.tail_logs(name, bernie.logdoc.MAX_TAIL) {
+                .Ok(t) => t,
+                .Err(_) => "",
+            }
+            let doc = bernie.logdoc.scan_log_findings(name, raw_log)
+            tool_text_result(id_raw, std.json.encode(doc))
+        },
+        "dash_status" => {
+            let st = bernie.dashsvc.get_status(false)
+            tool_text_result(id_raw, std.json.encode(st))
+        },
+        "bench_tools" => {
+            let tools = bernie.harness.list_tools()
+            tool_text_result(id_raw, std.json.encode(tools))
+        },
+        "bench_runs" => {
+            let runs = bernie.harness.list_runs()
+            tool_text_result(id_raw, std.json.encode(runs))
+        },
+        _ => rpc_error(id_raw, -32602, "unknown tool: ${tool_name}"),
+    }
+}
+
+/// Handles one MCP JSON-RPC 2.0 request string and returns the JSON-RPC response string.
+/// Returns `""` for notification messages like `notifications/initialized`.
+pub fn handle_jsonrpc(req_json: str, root: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let trimmed: str = req_json.trim()
+    if trimmed.is_empty() {
+        return rpc_error("null", -32700, "parse error")
+    }
+    let .Ok(_validated) = try std.json.decode<std.json.Value>(trimmed) else {
+        return rpc_error("null", -32700, "parse error")
+    }
+    if !trimmed.starts_with("{") {
+        return rpc_error("null", -32600, "invalid request: expected JSON object")
+    }
+    let id_opt: Option<str> = object_field_raw(trimmed, "id")
+    let has_id: bool = id_opt.is_some()
+    let id_raw: str = id_opt ?? "null"
+    let .Some(method) = object_field_str(trimmed, "method") else {
+        if !has_id {
+            return rpc_error("null", -32600, "invalid request: missing method")
+        }
+        return rpc_error(id_raw, -32600, "missing or invalid method")
+    }
+    match method {
+        "initialize" => {
+            let result: str = "{\"protocolVersion\":\"${PROTOCOL_VERSION}\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"${SERVER_NAME}\",\"version\":\"${SERVER_VERSION}\"}}"
+            rpc_ok(id_raw, result)
+        },
+        "notifications/initialized" => "",
+        "ping" => if !has_id { "" } else { rpc_ok(id_raw, "{}") },
+        "tools/list" => if !has_id { "" } else { rpc_ok(id_raw, tools_list_json()) },
+        "tools/call" => {
+            if !has_id {
+                return ""
+            }
+            let .Some(params_raw) = object_field_raw(trimmed, "params") else {
+                return rpc_error(id_raw, -32602, "missing params")
+            }
+            let .Some(tool_name) = object_field_str(params_raw, "name") else {
+                return rpc_error(id_raw, -32602, "missing tool name")
+            }
+            let args_raw: str = object_field_raw(params_raw, "arguments") ?? "{}"
+            dispatch_tool_call(id_raw, tool_name, args_raw, root)
+        },
+        _ => {
+            if !has_id {
+                ""
+            } else {
+                rpc_error(id_raw, -32601, "method not found: ${method}")
+            }
+        },
+    }
+}

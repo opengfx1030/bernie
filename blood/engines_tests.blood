@@ -1,0 +1,262 @@
+namespace bernie.engines.tests
+
+priv fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    let diff = a - b
+    if diff < 0.0 {
+        return -diff <= eps
+    }
+    diff <= eps
+}
+
+test "default ports match expected list" {
+    let ports = bernie.engines.default_ports()
+    assert ports.len() == 8
+    assert ports[0] == 8000
+    assert ports[1] == 8080
+    assert ports[2] == 18094
+    assert ports[3] == 18220
+    assert ports[4] == 18310
+    assert ports[5] == 18320
+    assert ports[6] == 18096
+    assert ports[7] == 18227
+}
+
+test "classify engine handles all six engines and openai fallback" {
+    assert bernie.engines.classify_engine("vllm/vllm-openai:latest", "vllm serve org/m", "") == "vllm"
+    assert bernie.engines.classify_engine("rocm/hix2:latest", "hix2 serve --port 18094", "") == "hix2"
+    assert bernie.engines.classify_engine("opengfx1030/radiance:latest", "rad-server --port 8000", "") == "radiance"
+    assert bernie.engines.classify_engine("opengfx1030/strata:latest", "python serve/server.py --engine strata", "") == "strata"
+    assert bernie.engines.classify_engine("opengfx1030/tensorfold:latest", "tensorfold serve /m/tf", "") == "tensorfold"
+    assert bernie.engines.classify_engine("ghcr.io/ggml-org/llama.cpp:server", "llama-server -m /m.gguf", "") == "llama.cpp"
+    assert bernie.engines.classify_engine("nginx:latest", "nginx -g daemon off;", "") == "openai"
+
+    // Specific metrics override vllm:* compatibility metrics.
+    assert bernie.engines.classify_engine("", "", "hix2_requests_active 2\nvllm:num_requests_running 2\n") == "hix2"
+    assert bernie.engines.classify_engine("", "", "radiance:decode_tokens_total 10\nvllm:generation_tokens_total 10\n") == "radiance"
+    assert bernie.engines.classify_engine("", "", "strata_live_tok_s 42\nvllm:num_requests_running 1\n") == "strata"
+    assert bernie.engines.classify_engine("", "", "tensorfold:requests_running 1\nvllm:num_requests_running 1\n") == "tensorfold"
+    assert bernie.engines.classify_engine("", "", "llamacpp:requests_processing 1\nvllm:num_requests_running 1\n") == "llama.cpp"
+    assert bernie.engines.classify_engine("", "", "vllm:num_requests_running 3\n") == "vllm"
+    assert bernie.engines.classify_engine("", "", "some_other_metric 1\n") == "openai"
+}
+
+test "parse prometheus vllm sums duplicates strips labels ignores comments and scientific notation" {
+    let body = """
+# HELP vllm:num_requests_running Running requests
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{engine="0",model_name="qwen"} 2 1700000000
+vllm:num_requests_running{engine="1",model_name="a {b} \"c\""} 3
+vllm:num_requests_waiting{engine="0"} 1
+vllm:kv_cache_usage_perc{engine="0"} 0.25
+vllm:kv_cache_usage_perc{engine="1"} 0.62
+vllm:prompt_tokens_total{engine="0"} 1.5e3
+vllm:generation_tokens_total{engine="0"} 2.5E+2
+vllm:prefix_cache_queries_total{engine="0"} 200
+vllm:prefix_cache_hits_total{engine="0"} 150
+vllm:spec_decode_num_draft_tokens_total{engine="0"} 80
+vllm:spec_decode_num_accepted_tokens_total{engine="0"} 60
+"""
+    let s = bernie.engines.parse_prometheus("vllm", body)
+    assert s.engine == "vllm"
+    assert s.raw_metric_count == 11
+    assert approx_eq(s.running, 5.0, 0.001)
+    assert approx_eq(s.waiting, 1.0, 0.001)
+    assert approx_eq(s.kv_cache_usage_pct, 62.0, 0.001)
+    assert approx_eq(s.prompt_tokens_total, 1500.0, 0.001)
+    assert approx_eq(s.generation_tokens_total, 250.0, 0.001)
+    assert approx_eq(s.prefix_cache_hit_pct, 75.0, 0.001)
+    assert approx_eq(s.spec_accept_rate, 0.75, 0.001)
+}
+
+test "parse prometheus hix2 metrics" {
+    let body = """
+# hix2 native metrics
+hix2_requests_active 4
+hix2_requests_waiting 2
+hix2_kv_blocks_free 75
+hix2_kv_blocks_total 100
+hix2_prefill_tokens_computed_total 300
+hix2_prefill_tokens_saved_total 700
+hix2_decode_steps_total 1.2e3
+hix2_spec_proposed_total 40
+hix2_spec_accepted_total 30
+"""
+    let s = bernie.engines.parse_prometheus("hix2", body)
+    assert s.engine == "hix2"
+    assert s.raw_metric_count == 9
+    assert approx_eq(s.running, 4.0, 0.001)
+    assert approx_eq(s.waiting, 2.0, 0.001)
+    assert approx_eq(s.kv_cache_usage_pct, 25.0, 0.001)
+    assert approx_eq(s.prompt_tokens_total, 1000.0, 0.001)
+    assert approx_eq(s.generation_tokens_total, 1200.0, 0.001)
+    assert approx_eq(s.prefix_cache_hit_pct, 70.0, 0.001)
+    assert approx_eq(s.spec_accept_rate, 0.75, 0.001)
+}
+
+test "parse prometheus radiance metrics" {
+    let body = """
+# radiance colon and underscore metrics
+radiance:prefill_tokens_total 5e2
+radiance_decode_tokens_total 2500
+radiance:http_queue_depth 3
+radiance:linear_prefix_cache_hit_rate 0.85
+radiance:draft_tokens_total 50
+radiance:draft_accepted_total 35
+vllm:num_requests_running 2
+vllm:kv_cache_usage_perc 0.4
+"""
+    let s = bernie.engines.parse_prometheus("radiance", body)
+    assert s.engine == "radiance"
+    assert s.raw_metric_count == 8
+    assert approx_eq(s.running, 2.0, 0.001)
+    assert approx_eq(s.waiting, 3.0, 0.001)
+    assert approx_eq(s.kv_cache_usage_pct, 40.0, 0.001)
+    assert approx_eq(s.prompt_tokens_total, 500.0, 0.001)
+    assert approx_eq(s.generation_tokens_total, 2500.0, 0.001)
+    assert approx_eq(s.prefix_cache_hit_pct, 85.0, 0.001)
+    assert approx_eq(s.spec_accept_rate, 0.7, 0.001)
+}
+
+test "parse prometheus strata metrics" {
+    let body = """
+vllm:num_requests_running 1
+vllm:num_requests_waiting 0
+vllm:kv_cache_usage_perc 0.33
+vllm:prompt_tokens_total 400
+vllm:generation_tokens_total 900
+strata:last_hit_rate 0.64
+"""
+    let s = bernie.engines.parse_prometheus("strata", body)
+    assert s.engine == "strata"
+    assert s.raw_metric_count == 6
+    assert approx_eq(s.running, 1.0, 0.001)
+    assert approx_eq(s.kv_cache_usage_pct, 33.0, 0.001)
+    assert approx_eq(s.prompt_tokens_total, 400.0, 0.001)
+    assert approx_eq(s.generation_tokens_total, 900.0, 0.001)
+    assert approx_eq(s.prefix_cache_hit_pct, 64.0, 0.001)
+}
+
+test "parse prometheus tensorfold metrics" {
+    let body = """
+tensorfold:requests_running 3
+tensorfold:num_requests_waiting 2
+tensorfold:kv_cache_usage_ratio 0.55
+tensorfold:prompt_tokens_total 800
+tensorfold:generation_tokens_total 1000
+tensorfold:generation_tokens_running 45
+tensorfold:mtp_drafted_total 20
+tensorfold:mtp_accepted_total 15
+"""
+    let s = bernie.engines.parse_prometheus("tensorfold", body)
+    assert s.engine == "tensorfold"
+    assert s.raw_metric_count == 8
+    assert approx_eq(s.running, 3.0, 0.001)
+    assert approx_eq(s.waiting, 2.0, 0.001)
+    assert approx_eq(s.kv_cache_usage_pct, 55.0, 0.001)
+    assert approx_eq(s.prompt_tokens_total, 800.0, 0.001)
+    assert approx_eq(s.generation_tokens_total, 1045.0, 0.001)
+    assert approx_eq(s.spec_accept_rate, 0.75, 0.001)
+}
+
+test "parse prometheus llamacpp metrics" {
+    let body = """
+llamacpp:requests_processing 2
+llamacpp:requests_deferred 4
+llamacpp:prompt_tokens_total 1000
+llamacpp:prompt_tokens_cached_total 250
+llamacpp:tokens_predicted_total 3e2
+llamacpp:spec_decode_num_draft_tokens_total 100
+llamacpp:spec_decode_num_accepted_tokens_total 62
+"""
+    let s = bernie.engines.parse_prometheus("llama.cpp", body)
+    assert s.engine == "llama.cpp"
+    assert s.raw_metric_count == 7
+    assert approx_eq(s.running, 2.0, 0.001)
+    assert approx_eq(s.waiting, 4.0, 0.001)
+    assert approx_eq(s.prompt_tokens_total, 1000.0, 0.001)
+    assert approx_eq(s.generation_tokens_total, 300.0, 0.001)
+    assert approx_eq(s.prefix_cache_hit_pct, 25.0, 0.001)
+    assert approx_eq(s.spec_accept_rate, 0.62, 0.001)
+}
+
+test "parse prometheus ignores malformed lines and auto detects engine" {
+    let body = """
+# comment
+bad_line_without_value
+bad_float not_a_number
+hix2_requests_active 1
+"""
+    let s = bernie.engines.parse_prometheus("", body)
+    assert s.engine == "hix2"
+    assert s.raw_metric_count == 1
+    assert approx_eq(s.running, 1.0, 0.001)
+}
+
+test "parse docker ps handles published fallback and host networking" {
+    let output = """
+vllm-a	vllm/vllm-openai:latest	"--model org/c --port 8000"	0.0.0.0:18555->8000/tcp
+web	nginx	"nginx -g daemon off;"	0.0.0.0:80->80/tcp
+rad-a	opengfx1030/radiance:latest	"--model org/r --port 8000"	0.0.0.0:18557->8000/tcp
+strata-env	opengfx1030/strata:latest	"/entrypoint.sh"	0.0.0.0:18220->9999/tcp
+tf-a	opengfx1030/tensorfold:latest	"tensorfold serve /m/tf --name tf-alias --port 8090"	0.0.0.0:18560->8090/tcp
+vllm-host	rocm/vllm	"vllm serve org/h --port 18556"	
+"""
+    let found = bernie.engines.parse_docker_ps(output)
+    assert found.len() == 5
+
+    assert found[0].container == "vllm-a"
+    assert found[0].engine == "vllm"
+    assert found[0].model == "org/c"
+    assert found[0].port == 18555
+    assert found[0].url == "http://127.0.0.1:18555"
+    assert found[0].source == "docker"
+
+    assert found[1].container == "rad-a"
+    assert found[1].engine == "radiance"
+    assert found[1].port == 18557
+
+    // Fallback to first published host port when container port does not match default.
+    assert found[2].container == "strata-env"
+    assert found[2].engine == "strata"
+    assert found[2].port == 18220
+
+    assert found[3].container == "tf-a"
+    assert found[3].engine == "tensorfold"
+    assert found[3].model == "tf-alias"
+    assert found[3].port == 18560
+
+    // Host network container with empty ports column uses command port.
+    assert found[4].container == "vllm-host"
+    assert found[4].engine == "vllm"
+    assert found[4].model == "org/h"
+    assert found[4].port == 18556
+}
+
+test "record sample enforces bounded ring buffer per key" {
+    let hist: Map<str, Vec<bernie.engines.HistoryPoint>> = Map.new()
+    bernie.engines.record_sample(mut hist, "vllm:8000", bernie.engines.HistoryPoint { ts_ms: 100, running: 1.0 }, 3)
+    bernie.engines.record_sample(mut hist, "vllm:8000", bernie.engines.HistoryPoint { ts_ms: 200, running: 2.0 }, 3)
+    bernie.engines.record_sample(mut hist, "vllm:8000", bernie.engines.HistoryPoint { ts_ms: 300, running: 3.0 }, 3)
+    bernie.engines.record_sample(mut hist, "vllm:8000", bernie.engines.HistoryPoint { ts_ms: 400, running: 4.0 }, 3)
+    bernie.engines.record_sample(mut hist, "hix2:18094", bernie.engines.HistoryPoint { ts_ms: 150, running: 9.0 }, 3)
+
+    let .Some(v) = hist.get_view("vllm:8000") else {
+        assert false
+        return
+    }
+    assert v.len() == 3
+    assert v[0].ts_ms == 200
+    assert v[1].ts_ms == 300
+    assert v[2].ts_ms == 400
+
+    let .Some(h) = hist.get_view("hix2:18094") else {
+        assert false
+        return
+    }
+    assert h.len() == 1
+    assert h[0].ts_ms == 150
+
+    // Zero max_points is a no-op.
+    bernie.engines.record_sample(mut hist, "empty:1", bernie.engines.HistoryPoint { ts_ms: 1 }, 0)
+    assert !hist.contains("empty:1")
+}

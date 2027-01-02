@@ -1,0 +1,135 @@
+namespace bernie.support.netx
+
+/// Reports whether url names this host's loopback interface.
+/// Accepts a host, host:port, or http(s):// URL.
+pub fn is_loopback(url: str) -> bool {
+    let target = url.trim()
+    if target.is_empty() {
+        return false
+    }
+    let sep = try { target.find("://")? } catch { NotFound {} => target.len() }
+    if sep < target.len() {
+        let scheme = std.text.ascii_lower_str(target[0..sep].clone())
+        if scheme != "http" && scheme != "https" {
+            return false
+        }
+        let rest = target[sep + 3..target.len()]
+        // Trim path, query, and fragment.
+        let end = rest.len()
+        for i in 0..rest.len() {
+            let b = rest.byte(i)
+            if b == '/' || b == '?' || b == '#' {
+                end = i
+                break
+            }
+        }
+        let auth = rest[0..end]
+        for i in 0..auth.len() {
+            let b = auth.byte(i)
+            if b == '@' || b == '\\' {
+                return false
+            }
+        }
+        return is_loopback_hostport(auth)
+    }
+    is_loopback_hostport(target)
+}
+
+/// Reports whether target is a bare loopback host or host:port.
+/// Rejects userinfo (`@`), path/query/fragment (`/`, `?`, `#`), and whitespace.
+pub fn is_loopback_hostport(target: str) -> bool {
+    if target.is_empty() {
+        return false
+    }
+    for i in 0..target.len() {
+        let b = target.byte(i)
+        if b == '@' || b == '/' || b == '?' || b == '#' || std.text.is_ascii_space(b) {
+            return false
+        }
+    }
+    let host = ""
+    if target.starts_with("[") {
+        let close = try { target.find("]")? } catch { NotFound {} => { return false } }
+        host = target[1..close].clone()
+        let after = target[close + 1..target.len()]
+        if !after.is_empty() {
+            if !after.starts_with(":") || !is_valid_port(after[1..after.len()]) {
+                return false
+            }
+        }
+    } else if target == "::1" {
+        return true
+    } else {
+        let colon_count: u64 = 0
+        let last_colon: u64 = 0
+        for i in 0..target.len() {
+            if target.byte(i) == ':' {
+                colon_count += 1
+                last_colon = i
+            }
+        }
+        if colon_count == 1 {
+            let port_part = target[last_colon + 1..target.len()]
+            if !port_part.is_empty() && !is_valid_port(port_part) {
+                return false
+            }
+            host = target[0..last_colon].clone()
+        } else if colon_count > 1 {
+            host = target.clone()
+        } else {
+            host = target.clone()
+        }
+    }
+    if host.is_empty() {
+        return false
+    }
+    if std.text.eq_ignore_ascii_case(host, "localhost") {
+        return true
+    }
+    if host == "::1" || host == "0:0:0:0:0:0:0:1" {
+        return true
+    }
+    is_ipv4_loopback(host)
+}
+
+priv fn is_valid_port(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let n = try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } => { return false },
+        std.Overflow {} => { return false },
+    }
+    n <= 65535
+}
+
+priv fn is_ipv4_loopback(host: str) -> bool {
+    let parts = host.split(".")
+    if parts.len() != 4 {
+        return false
+    }
+    let octets: Vec<u64> = []
+    for p in parts {
+        if p.is_empty() {
+            return false
+        }
+        for i in 0..p.len() {
+            if !std.text.is_ascii_digit(p.byte(i)) {
+                return false
+            }
+        }
+        let v = try {
+            std.num.parse_u64(p)?
+        } catch {
+            std.Malformed { .. } => { return false },
+            std.Overflow {} => { return false },
+        }
+        if v > 255 {
+            return false
+        }
+        octets.push(v)
+    }
+    octets[0] == 127
+}

@@ -1,0 +1,632 @@
+/// Stage B qualification suite, needle recall verification, recipe regression
+/// comparison, and result persistence under `<state_dir>/bench/qualify`.
+namespace bernie.qualify
+
+priv const DEFAULT_MAX_SEQ_LEN: u64 = 262144
+priv const DEFAULT_MAX_SEQS: u64 = 4
+priv const REGRESSION_BAND_PCT: f64 = 10.0
+
+@derive(std.Json)
+pub struct TierSpec {
+    pub name: str,
+    pub prompt_tokens: u64,
+}
+
+@derive(std.Json)
+pub struct QualifyOptions {
+    pub url: str,
+    pub model: str,
+    pub recipe_id: str = "",
+    pub run_name: str = "",
+    pub mode: str = "host",
+    pub engine_commit: str = "",
+    pub image_digest: str = "",
+    pub kv_dtype: str = "",
+    pub speculator: str = "",
+    pub max_seq_len: u64 = 262144,
+    pub max_seqs: u64 = 4,
+    pub tiers: Vec<TierSpec>,
+    pub quick: bool = false,
+    pub allow_remote: bool = false,
+    pub seed: u64 = 42,
+    pub tag: str = "",
+    pub server_pid: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct RegressionItem {
+    pub metric: str,
+    pub expected: f64,
+    pub actual: f64,
+    pub delta_pct: f64,
+    pub status: str,
+}
+
+@derive(std.Json)
+pub struct RegressionReport {
+    pub recipe_id: str = "",
+    pub status: str,
+    pub items: Vec<RegressionItem>,
+}
+
+@derive(std.Json)
+pub struct QualifyResult {
+    pub id: str,
+    pub time: str = "",
+    pub url: str = "",
+    pub model: str = "",
+    pub recipe_id: str = "",
+    pub run_name: str = "",
+    pub stage: str = "partial",
+    pub pass: bool = false,
+    pub gate_failures: Vec<str>,
+    pub receipt: bernie.recipe.Receipt,
+    pub regression: Option<RegressionReport> = .None,
+}
+
+/// Resolves cold-prefill tiers for a qualification run, capped at `max_seq_len`.
+/// Quick runs default to a single `16K` tier; full runs use `64K`/`128K`/`200K`/`262K`.
+pub fn resolve_tiers(opts: QualifyOptions) -> Vec<TierSpec> {
+    let max_seq = if opts.max_seq_len > 0 { opts.max_seq_len } else { DEFAULT_MAX_SEQ_LEN }
+    if opts.tiers.len() > 0 {
+        let out: Vec<TierSpec> = []
+        for i in 0..opts.tiers.len() {
+            let t = opts.tiers[i]
+            let pt = if t.prompt_tokens > max_seq { max_seq } else { t.prompt_tokens }
+            if pt > 0 {
+                out.push(TierSpec { name: t.name.clone(), prompt_tokens: pt })
+            }
+        }
+        return out
+    }
+    if opts.quick {
+        let pt = if max_seq < 16384 { max_seq } else { 16384 }
+        return [TierSpec { name: "16K", prompt_tokens: pt }]
+    }
+    let defaults: Vec<TierSpec> = [
+        TierSpec { name: "64K", prompt_tokens: 65536 },
+        TierSpec { name: "128K", prompt_tokens: 131072 },
+        TierSpec { name: "200K", prompt_tokens: 204800 },
+        TierSpec { name: "262K", prompt_tokens: 262144 },
+    ]
+    let out: Vec<TierSpec> = []
+    for i in 0..defaults.len() {
+        if defaults[i].prompt_tokens <= max_seq {
+            out.push(TierSpec {
+                name: defaults[i].name.clone(),
+                prompt_tokens: defaults[i].prompt_tokens,
+            })
+        }
+    }
+    if out.len() == 0 {
+        return [TierSpec { name: "$max_seq", prompt_tokens: max_seq }]
+    }
+    out
+}
+
+/// Builds a deterministic long-context needle-in-a-haystack prompt embedding `needle`
+/// near the midpoint and asking for it at the end.
+pub fn needle_prompt(target_tokens: u64, needle: str, seed: u64) -> str {
+    let half = target_tokens / 2
+    let before = bernie.bench.build_prompt(half, seed)
+    let after = bernie.bench.build_prompt(target_tokens - half, seed + 17)
+    let out = ""
+    if !before.is_empty() {
+        out.push(before)
+        out.push(" ")
+    }
+    out.push("The pass key is $needle. Remember it.")
+    if !after.is_empty() {
+        out.push(" ")
+        out.push(after)
+    }
+    out.push(" Question: what is the pass key mentioned above? Answer with the pass key only.")
+    out
+}
+
+/// Reports whether `reply` contains the expected non-empty `needle`.
+pub fn verify_needle(reply: str, needle: str) -> bool {
+    let n = needle.trim()
+    if n.is_empty() {
+        return false
+    }
+    reply.contains(n)
+}
+
+priv fn compare_metric(metric: str, expected: f64, actual: f64) -> Option<RegressionItem> {
+    if !(expected > 0.0 && actual > 0.0) {
+        return .None
+    }
+    let delta = (actual - expected) / expected * 100.0
+    let status = if delta < -REGRESSION_BAND_PCT {
+        "regressed"
+    } else if delta > REGRESSION_BAND_PCT {
+        "improved"
+    } else {
+        "ok"
+    }
+    .Some(RegressionItem {
+        metric: metric.clone(),
+        expected,
+        actual,
+        delta_pct: delta,
+        status,
+    })
+}
+
+priv fn overall_status(items: [RegressionItem]) -> str {
+    let improved = false
+    for i in 0..items.len() {
+        if items[i].status == "regressed" {
+            return "regressed"
+        }
+        if items[i].status == "improved" {
+            improved = true
+        }
+    }
+    if improved { "improved" } else { "ok" }
+}
+
+priv fn highest_matching_cold_tier(
+    base: [bernie.recipe.ColdPrefillPoint],
+    actual: [bernie.recipe.ColdPrefillPoint],
+) -> Option<(str, f64, f64)> {
+    let found = false
+    let best_len: u64 = 0
+    let best_metric = ""
+    let best_exp: f64 = 0.0
+    let best_act: f64 = 0.0
+
+    for bi in 0..base.len() {
+        let bp = base[bi]
+        if bp.eff_pf_tok_s <= 0.0 {
+            continue
+        }
+        for ai in 0..actual.len() {
+            let ap = actual[ai]
+            if ap.eff_pf_tok_s <= 0.0 {
+                continue
+            }
+            let same_tier = !bp.tier.is_empty()
+                && !ap.tier.is_empty()
+                && std.text.eq_ignore_ascii_case(bp.tier, ap.tier)
+            let same_len = bp.prompt_tok > 0 && bp.prompt_tok == ap.prompt_tok
+            if !same_tier && !same_len {
+                continue
+            }
+            let cur_len = if ap.prompt_tok > bp.prompt_tok { ap.prompt_tok } else { bp.prompt_tok }
+            if !found || cur_len > best_len {
+                found = true
+                best_len = cur_len
+                let label = if !ap.tier.is_empty() {
+                    ap.tier
+                } else if !bp.tier.is_empty() {
+                    bp.tier
+                } else {
+                    "$cur_len"
+                }
+                best_metric = "cold_prefill.${std.text.ascii_lower_str(label)}"
+                best_exp = bp.eff_pf_tok_s
+                best_act = ap.eff_pf_tok_s
+            }
+        }
+    }
+    if found {
+        .Some((best_metric, best_exp, best_act))
+    } else {
+        .None
+    }
+}
+
+/// Compares a qualification receipt against the first Stage B receipt of `target`
+/// (falling back to the first receipt). Uses a ±10% band on `decode_c1.math512`,
+/// `decode_c1.code512`, highest matching `cold_prefill` tier, and `concurrent.c4.agg_tok_s`.
+pub fn compare_to_recipe(
+    actual: bernie.recipe.Receipt,
+    target: bernie.recipe.Recipe,
+) -> Option<RegressionReport> {
+    if target.receipts.len() == 0 {
+        return .None
+    }
+    let chosen: u64 = 0
+    for i in 0..target.receipts.len() {
+        if target.receipts[i].stage == "B" {
+            chosen = i
+            break
+        }
+    }
+    let base = target.receipts[chosen]
+    let items: Vec<RegressionItem> = []
+
+    if compare_metric("decode_c1.math512", base.math512_dec_tok_s, actual.math512_dec_tok_s) is .Some(it) {
+        items.push(it)
+    }
+    if compare_metric("decode_c1.code512", base.code512_dec_tok_s, actual.code512_dec_tok_s) is .Some(it) {
+        items.push(it)
+    }
+    if highest_matching_cold_tier(base.cold_prefill.view_of(), actual.cold_prefill.view_of()) is .Some((m, exp, act)) {
+        if compare_metric(m, exp, act) is .Some(it) {
+            items.push(it)
+        }
+    }
+    if base.has_concurrent_c4 && actual.has_concurrent_c4 {
+        if compare_metric("concurrent.c4.agg_tok_s", base.concurrent_c4_agg_tok_s, actual.concurrent_c4_agg_tok_s) is .Some(it) {
+            items.push(it)
+        }
+    }
+    if items.len() == 0 {
+        return .None
+    }
+    .Some(RegressionReport {
+        recipe_id: target.id.clone(),
+        status: overall_status(items.view_of()),
+        items,
+    })
+}
+
+/// Directory storing saved qualification results: `<state_dir>/bench/qualify`.
+pub fn qualify_dir() -> str needs { std.sys.Env } {
+    std.path.join(bernie.support.paths.state_dir(), "bench/qualify")
+}
+
+/// Validates and atomically writes `res` as JSON to `<qualify_dir>/<id>.json`.
+pub fn save_qualify_result(res: QualifyResult) -> Result<(), str> needs { std.sys.Env, std.sys.Fs } {
+    if bernie.bench.validate_bench_id(res.id) is .Err(e) {
+        return .Err(e)
+    }
+    let dir = qualify_dir()
+    std.sys.Fs.make_dir_all(dir) catch {
+        e => return .Err("ensure $dir: ${std.text.show(e)}"),
+    }
+    let payload = "${std.json.encode(res)}\n"
+    let path = std.path.join(dir, "${res.id}.json")
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(payload).view_of()) catch {
+        e => return .Err("write $path: ${std.text.show(e)}"),
+    }
+    .Ok(())
+}
+
+/// Loads one qualification result by ID from `<qualify_dir>/<id>.json`.
+pub fn load_qualify_result(id: str) -> Result<QualifyResult, str> needs { std.sys.Env, std.sys.Fs } {
+    if bernie.bench.validate_bench_id(id) is .Err(e) {
+        return .Err(e)
+    }
+    let path = std.path.join(qualify_dir(), "$id.json")
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .Err("no qualify result '$id'"),
+        std.Malformed { .. } => return .Err("qualify result '$id' is not valid UTF-8"),
+    }
+    let res = std.json.decode<QualifyResult>(text) catch {
+        std.json.Bad { .. } => return .Err("qualify result '$id' has invalid JSON"),
+    }
+    .Ok(res)
+}
+
+/// Lists all valid saved qualification results under `qualify_dir()`, oldest first.
+pub fn list_qualify_results() -> Vec<QualifyResult> needs { std.sys.Env, std.sys.Fs } {
+    let dir = qualify_dir()
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return [],
+    }
+    let out: Vec<QualifyResult> = []
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if !name.ends_with(".json") {
+            continue
+        }
+        let path = std.path.join(dir, name)
+        let text = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        let res = std.json.decode<QualifyResult>(text) catch {
+            std.json.Bad { .. } => continue,
+        }
+        out.push(res)
+    }
+    out.sort_by { a, b =>
+        let c = std.text.cmp(a.time, b.time)
+        if c == .Equal { std.text.cmp(a.id, b.id) } else { c }
+    }
+    out
+}
+
+priv fn sample_kfd(root: str, pid: u64) -> Option<u64> needs { std.sys.Fs } {
+    if pid > 0 {
+        bernie.machine.kfd_evicted_ms_for_pid(root, pid)
+    } else {
+        bernie.machine.kfd_evicted_ms(root)
+    }
+}
+
+priv fn pass_key_for(seed: u64, seq: u64) -> str {
+    let s1 = std.u64.wrapping_mul(seed, 31)
+    let s2 = std.u64.wrapping_mul(seq, 7919)
+    let raw = std.u64.wrapping_add(s1, s2) % 900000 + 100000
+    "$raw"
+}
+
+priv fn partial_gate_failures(rc: bernie.recipe.Receipt) -> Vec<str> {
+    let errs: Vec<str> = []
+    if rc.gates.needle_all_pass != .Some(true) {
+        errs.push("gates.needle_all_pass must be true")
+    }
+    if rc.gates.zero_nans != .Some(true) {
+        errs.push("gates.zero_nans must be true")
+    }
+    if rc.gates.kfd_evicted_ms_delta is .Some(d) {
+        if d != 0 {
+            errs.push("gates.kfd_evicted_ms_delta must be 0, got $d")
+        }
+    }
+    errs
+}
+
+/// Runs the qualification suite against `opts.url`, captures KFD eviction delta
+/// and ROCm map checks under `root`, validates gates, optionally compares against
+/// `target_recipe`, and persists the result under `<state_dir>/bench/qualify`.
+pub fn run_qualify(
+    opts: QualifyOptions,
+    root: str,
+    target_recipe: Option<bernie.recipe.Recipe>,
+) -> Result<QualifyResult, str> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let base_url = bernie.bench.normalize_base_url(opts.url)
+    if base_url.is_empty() {
+        return .Err("qualify url is required")
+    }
+    if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+        return .Err("qualify url must use http:// or https://")
+    }
+    if !opts.allow_remote && !bernie.support.netx.is_loopback(base_url) {
+        return .Err("refusing non-loopback target '${bernie.support.redact.scrub_text(base_url)}' without allow_remote")
+    }
+    if opts.model.trim().is_empty() {
+        return .Err("qualify model is required")
+    }
+    let max_seq_len = if opts.max_seq_len > 0 { opts.max_seq_len } else { DEFAULT_MAX_SEQ_LEN }
+    let max_seqs = if opts.max_seqs > 0 { opts.max_seqs } else { DEFAULT_MAX_SEQS }
+    let mode = if opts.mode.is_empty() { "host" } else { opts.mode.clone() }
+    let loopback = bernie.support.netx.is_loopback(base_url)
+
+    let kfd_before = sample_kfd(root, opts.server_pid)
+    let gpus = bernie.machine.list_gpus(root)
+    let _tel = bernie.machine.telemetry(root, gpus.view_of())
+    let host_info = bernie.machine.probe_host(root)
+    let _rocm = bernie.machine.probe_rocm(root)
+
+    let gpu_name = ""
+    let gpu_arch = ""
+    let power_cap_sum: f64 = 0.0
+    let power_cap_n: u64 = 0
+    if gpus.len() > 0 {
+        gpu_name = gpus[0].name.clone()
+        gpu_arch = gpus[0].gfx.clone()
+        for i in 0..gpus.len() {
+            if gpus[i].power_cap_w > 0.0 {
+                power_cap_sum += gpus[i].power_cap_w
+                power_cap_n += 1
+            }
+        }
+    }
+    let avg_power_cap = if power_cap_n > 0 { power_cap_sum / power_cap_n.to_f64() } else { 0.0 }
+
+    let tiers = resolve_tiers(opts)
+    let seq: u64 = 0
+    let zero_nans = true
+    let needle_all_pass = true
+    let all_streamed = true
+    let cached_cold: Option<i64> = .None
+    let saw_missing_cached = false
+    let cold_points: Vec<bernie.recipe.ColdPrefillPoint> = []
+
+    for i in 0..tiers.len() {
+        seq += 1
+        let t = tiers[i]
+        let key = pass_key_for(opts.seed, seq)
+        let prompt = needle_prompt(t.prompt_tokens, key, opts.seed + seq)
+        let full = bernie.bench.send_chat_request_full(base_url, opts.model, prompt, 32, false, 1800)
+        let sample = full.sample
+        if !full.streaming {
+            all_streamed = false
+        }
+        if full.cached_tokens is .Some(ct) {
+            cached_cold = match cached_cold {
+                .Some(prev) => .Some(if ct > prev { ct } else { prev }),
+                .None => .Some(ct),
+            }
+        } else {
+            saw_missing_cached = true
+        }
+        if sample.has_nan || !sample.ok {
+            zero_nans = false
+        }
+        let passed = sample.ok && verify_needle(full.reply, key)
+        if !passed {
+            needle_all_pass = false
+        }
+        let pt_tok = if sample.prompt_tokens > 0 { sample.prompt_tokens } else { t.prompt_tokens }
+        let ttft_s = sample.ttft_ms / 1000.0
+        let eff_pf = if ttft_s > 0.0 && pt_tok > 0 { pt_tok.to_f64() / ttft_s } else { 0.0 }
+        cold_points.push(bernie.recipe.ColdPrefillPoint {
+            tier: t.name.clone(),
+            prompt_tok: pt_tok,
+            eff_pf_tok_s: eff_pf,
+            ttft_s,
+            dec_tok_s: sample.decode_tok_s,
+            needle: if passed { "pass" } else { "fail" },
+        })
+    }
+
+    let dec_in: u64 = 256
+    let dec_out: u64 = if opts.quick { 64 } else { 512 }
+    let conc_in: u64 = if opts.quick { 256 } else { 4096 }
+    let conc_out: u64 = if opts.quick { 64 } else { 256 }
+    let mix_fg_in: u64 = if opts.quick { 256 } else { 4096 }
+    let mix_fg_out: u64 = if opts.quick { 64 } else { 256 }
+    let mix_bg_in: u64 = if opts.quick { 1024 } else { 16384 }
+
+    seq += 1
+    let math_prompt = "Solve step by step: ${bernie.bench.build_prompt(dec_in, opts.seed + seq)}"
+    let math_full = bernie.bench.send_chat_request_full(base_url, opts.model, math_prompt, dec_out, true, 600)
+    let math_s = math_full.sample
+    if !math_full.streaming { all_streamed = false }
+    if math_s.has_nan || !math_s.ok {
+        zero_nans = false
+    }
+
+    seq += 1
+    let code_prompt = "Write clean code: ${bernie.bench.build_prompt(dec_in, opts.seed + seq)}"
+    let code_full = bernie.bench.send_chat_request_full(base_url, opts.model, code_prompt, dec_out, true, 600)
+    let code_s = code_full.sample
+    if !code_full.streaming { all_streamed = false }
+    if code_s.has_nan || !code_s.ok {
+        zero_nans = false
+    }
+
+    // True concurrent c=4 execution via `std.tasks.all_n`.
+    let scratch_dir = std.path.join(bernie.support.paths.cache_dir(), "http")
+    let conc_base_seed = opts.seed + seq
+    seq += 4
+    let ct0 = std.sys.Clock.now()
+    let conc_res: Result<Vec<bernie.bench.ChatSampleResult>, str> = std.tasks.all_n(4, 4) { ci =>
+        let cp = bernie.bench.build_prompt(conc_in, conc_base_seed + ci + 1)
+        .Ok(bernie.bench.send_chat_request_in(base_url, opts.model, cp, conc_out, true, 600, scratch_dir))
+    }
+    let ct1 = std.sys.Clock.now()
+    let conc_wall_s = if ct1 > ct0 { (ct1 - ct0).to_f64() / 1_000_000_000.0 } else { 0.0 }
+    let conc_comp: u64 = 0
+    let conc_ok = true
+    if conc_res is .Ok(samples) {
+        for ci in 0..samples.len() {
+            let cf = samples[ci]
+            if !cf.streaming { all_streamed = false }
+            if cf.sample.has_nan || !cf.sample.ok {
+                conc_ok = false
+                zero_nans = false
+            } else {
+                conc_comp += cf.sample.completion_tokens
+            }
+        }
+    } else {
+        conc_ok = false
+    }
+    let c4_agg = if conc_wall_s > 0.0 && conc_comp > 0 {
+        conc_comp.to_f64() / conc_wall_s
+    } else {
+        0.0
+    }
+
+    // True concurrent mixed foreground decode + background cold prefill check.
+    let fg_prompt = "Foreground: ${bernie.bench.build_prompt(mix_fg_in, opts.seed + seq + 1)}"
+    let bg_prompt = "Background: ${bernie.bench.build_prompt(mix_bg_in, opts.seed + seq + 2)}"
+    let mix_res: Result<Vec<bernie.bench.ChatSampleResult>, str> = std.tasks.all_n(2, 2) { mi =>
+        if mi == 0 {
+            .Ok(bernie.bench.send_chat_request_in(base_url, opts.model, fg_prompt, mix_fg_out, true, 600, scratch_dir))
+        } else {
+            .Ok(bernie.bench.send_chat_request_in(base_url, opts.model, bg_prompt, 16, false, 600, scratch_dir))
+        }
+    }
+    let has_mixed = false
+    let stalls_250ms: Option<i64> = .None
+    if mix_res is .Ok(ms) && ms.len() == 2 {
+        let fg_f = ms[0]
+        let bg_f = ms[1]
+        if fg_f.sample.has_nan || bg_f.sample.has_nan || !fg_f.sample.ok || !bg_f.sample.ok {
+            zero_nans = false
+        }
+        if !bg_f.streaming {
+            all_streamed = false
+        }
+        if fg_f.streaming {
+            has_mixed = fg_f.sample.ok && bg_f.sample.ok
+            stalls_250ms = .Some(fg_f.stalls_250ms.to_i64())
+        } else {
+            all_streamed = false
+        }
+    }
+
+    let kfd_after = sample_kfd(root, opts.server_pid)
+    let kfd_delta: Option<i64> = match (kfd_before, kfd_after) {
+        (.Some(b), .Some(a)) => if a >= b && (a - b) <= 9_223_372_036_854_775_807 { .Some((a - b).to_i64()) } else { .None },
+        _ => .None,
+    }
+    let zero_maps: Option<bool> = if opts.server_pid > 0 {
+        bernie.machine.zero_rocm_maps(root, opts.server_pid)
+    } else {
+        .None
+    }
+
+    let now_ts = std.sys.Clock.wall()
+    let now_rfc = std.time.format_rfc3339(now_ts)
+    let date_str = if now_rfc.len() >= 10 { now_rfc[0..10].clone() } else { "" }
+    if saw_missing_cached {
+        cached_cold = .None
+    }
+    let stage = if !opts.quick && all_streamed { "B" } else { "partial" }
+
+    let rc = bernie.recipe.Receipt {
+        date: date_str,
+        stage: stage.clone(),
+        mode,
+        engine_commit: opts.engine_commit.clone(),
+        image_digest: opts.image_digest.clone(),
+        power_cap_w: avg_power_cap,
+        max_seqs,
+        max_seq_len,
+        kv_dtype: opts.kv_dtype.clone(),
+        speculator: opts.speculator.clone(),
+        host: host_info.hostname,
+        gpu: gpu_name,
+        arch: gpu_arch,
+        gpus: gpus.len(),
+        gates: bernie.recipe.ReceiptGates {
+            loopback_only: .Some(loopback),
+            clean_flags: .None,
+            kfd_evicted_ms_delta: kfd_delta,
+            cached_tokens_cold: cached_cold,
+            zero_rocm_maps: zero_maps,
+            zero_nans: .Some(zero_nans),
+            needle_all_pass: .Some(needle_all_pass),
+        },
+        cold_prefill: cold_points,
+        math512_dec_tok_s: math_s.decode_tok_s,
+        code512_dec_tok_s: code_s.decode_tok_s,
+        concurrent_c4_agg_tok_s: c4_agg,
+        has_concurrent_c4: conc_ok && c4_agg > 0.0 && all_streamed,
+        has_mixed,
+        mixed_stalls_250ms: stalls_250ms,
+        notes: opts.tag.clone(),
+    }
+
+    let gate_failures: Vec<str> = if stage == "B" {
+        let gate_recipe = match target_recipe {
+            .Some(tr) => bernie.recipe.clone_recipe(tr),
+            .None => bernie.recipe.empty_recipe(opts.recipe_id),
+        }
+        bernie.recipe.stage_b_receipt_errors(gate_recipe, rc)
+    } else {
+        partial_gate_failures(rc)
+    }
+    let regression: Option<RegressionReport> = match target_recipe {
+        .Some(tr) => compare_to_recipe(rc, tr),
+        .None => .None,
+    }
+    let id = bernie.bench.make_result_id(now_ts, base_url, opts.model, opts.tag)
+    let res = QualifyResult {
+        id,
+        time: now_rfc,
+        url: bernie.support.redact.scrub_text(base_url),
+        model: opts.model.clone(),
+        recipe_id: opts.recipe_id.clone(),
+        run_name: opts.run_name.clone(),
+        stage,
+        pass: gate_failures.len() == 0,
+        gate_failures,
+        receipt: rc,
+        regression,
+    }
+    if save_qualify_result(res) is .Err(e) {
+        return .Err(e)
+    }
+    .Ok(res)
+}

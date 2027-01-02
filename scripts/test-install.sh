@@ -415,7 +415,7 @@ t=$(setup)
 build_release_corrupt "$t/release"
 build_source_tree "$t/release" 1.26.10
 mkdir -p "$t/release/releases/latest"
-cp -r "$t/release/releases/download/$TAG" "$t/release/releases/latest/download"
+cp -R "$t/release/releases/download/$TAG" "$t/release/releases/latest/download"
 mkdir -p "$t/newgo"
 write_fake_go "$t/newgo/go" 1.27.0
 read -r server_pid server_port < <(start_server "$t/release")

@@ -1,0 +1,219 @@
+namespace bernie.benchjobs
+
+/// Job lifecycle status values persisted in BenchJobDoc.
+pub const STATUS_RUNNING: str = "running"
+pub const STATUS_DONE: str = "done"
+pub const STATUS_FAILED: str = "failed"
+
+/// Persistent status document for a background benchmark or qualify job.
+@derive(std.Json)
+pub struct BenchJobDoc {
+    pub id: str,
+    pub kind: str = "run",
+    pub status: str = "running",
+    pub phase: str = "",
+    pub done: u64 = 0,
+    pub total: u64 = 0,
+    pub result_id: str = "",
+    pub error: str = "",
+    pub incomplete: bool = false,
+}
+
+/// Renders a GFM markdown receipt for a benchmark comparison, redacted for secrets.
+pub fn compare_receipt_markdown(v: bernie.bench.CompareVerdict) -> str {
+    let out = "# bernie benchmark comparison\n\n"
+    out.push("- **A:** `${v.a_id}`\n")
+    out.push("- **B:** `${v.b_id}`\n")
+    out.push("- **Verdict:** `${v.status}`\n\n")
+    out.push("| Metric | A | B | Delta % | Status |\n")
+    out.push("| --- | ---: | ---: | ---: | --- |\n")
+    for i in 0..v.deltas.len() {
+        if v.deltas.get_view(i) is .Some(d) {
+            out.push("| ${d.metric} | ${fmt_f64_2(d.a)} | ${fmt_f64_2(d.b)} | ${fmt_f64_2(d.delta_pct)} | ${d.status} |\n")
+        }
+    }
+    bernie.support.redact.scrub_text(out)
+}
+
+/// Parses a decimal rate string such as "5MB", "500kb", "1G", or plain bytes "12345".
+/// Empty or whitespace-only input returns 0 (no limit).
+pub fn parse_bytes_per_second(raw: str) -> Result<u64, str> {
+    let s = std.text.trim(raw)
+    if s.is_empty() {
+        return .Ok(0)
+    }
+    if s.len() > 1 {
+        let last = s.byte(s.len() - 1)
+        if last == 'B' || last == 'b' {
+            let before = s[0..s.len() - 1]
+            if before.ends_with(" ") || before.ends_with("\t") {
+                return .Err("want a size like 5MB or 0")
+            }
+            s = before.clone()
+        }
+    }
+    if s.is_empty() {
+        return .Err("want a size like 5MB or 0")
+    }
+    if s.byte(0) == '-' {
+        return .Err("must not be negative")
+    }
+    let split = s.len()
+    while split > 0 && !std.text.is_ascii_digit(s.byte(split - 1)) {
+        split -= 1
+    }
+    if split == 0 {
+        return .Err("want a size like 5MB or 0")
+    }
+    let digits = s[0..split].clone()
+    let unit = std.text.ascii_upper_str(s[split..s.len()].clone())
+    for i in 0..digits.len() {
+        if !std.text.is_ascii_digit(digits.byte(i)) {
+            return .Err("'$digits' is not a number of bytes")
+        }
+    }
+    let num = std.text.parse_u64(digits) catch {
+        std.Malformed { .. } => return .Err("'$digits' is not a number of bytes"),
+        std.Overflow { .. } => return .Err("'$digits' overflows u64"),
+    }
+    let mult: u64 = match unit {
+        "" => 1,
+        "K" => 1_000,
+        "M" => 1_000_000,
+        "G" => 1_000_000_000,
+        _ => return .Err("unknown unit '$unit' (use B, K, KB, M, MB, G, GB)"),
+    }
+    if num > std.u64.MAX / mult {
+        return .Err("'$raw' overflows u64")
+    }
+    .Ok(num * mult)
+}
+
+/// Returns the directory holding persisted benchmark job status documents.
+pub fn jobs_dir() -> str needs { std.sys.Env } {
+    std.path.join(bernie.support.paths.state_dir(), "bench_jobs")
+}
+
+/// Validates a job ID: non-empty, length <= 96, only [a-zA-Z0-9_-].
+pub fn validate_job_id(id: str) -> Result<(), str> {
+    if id.is_empty() || id.len() > 96 {
+        return .Err("invalid job id: must be 1..=96 bytes")
+    }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = std.text.is_ascii_alnum(b) || b == '_' || b == '-'
+        if !ok {
+            return .Err("invalid job id '$id': use only [a-zA-Z0-9_-]+")
+        }
+    }
+    .Ok(())
+}
+
+/// Resolves the JSON file path for a validated job ID under jobs_dir().
+pub fn job_path(id: str) -> Result<str, str> needs { std.sys.Env } {
+    if validate_job_id(id) is .Err(e) {
+        return .Err(e)
+    }
+    .Ok(std.path.join(jobs_dir(), "$id.json"))
+}
+
+/// Atomically persists a benchmark job document to disk.
+pub fn save_job(doc: BenchJobDoc) -> Result<(), str> needs { std.sys.Env, std.sys.Fs } {
+    if validate_job_id(doc.id) is .Err(e) {
+        return .Err(e)
+    }
+    let dir = jobs_dir()
+    bernie.support.paths.ensure_dir(dir) catch {
+        e => return .Err("ensure $dir: ${std.text.show(e)}"),
+    }
+    let path = std.path.join(dir, "${doc.id}.json")
+    let payload = "${std.json.encode(doc)}\n"
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(payload).view_of()) catch {
+        e => return .Err("write $path: ${std.text.show(e)}"),
+    }
+    .Ok(())
+}
+
+/// Loads and decodes a benchmark job document by ID.
+pub fn load_job(id: str) -> Result<BenchJobDoc, str> needs { std.sys.Env, std.sys.Fs } {
+    if validate_job_id(id) is .Err(e) {
+        return .Err(e)
+    }
+    let path = std.path.join(jobs_dir(), "$id.json")
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .Err("no bench job '$id'"),
+        std.Malformed { .. } => return .Err("bench job '$id' is not valid UTF-8"),
+    }
+    let doc = std.json.decode<BenchJobDoc>(text) catch {
+        std.json.Bad { .. } => return .Err("bench job '$id' has invalid JSON"),
+    }
+    .Ok(doc)
+}
+
+/// Marks a running job as failed/incomplete with error "cancelled" and persists it.
+/// Returns (doc, true) if the job was running and cancelled, else (doc, false).
+pub fn cancel_job(id: str) -> Result<(BenchJobDoc, bool), str> needs { std.sys.Env, std.sys.Fs } {
+    let doc = match load_job(id) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(e),
+    }
+    if doc.status != STATUS_RUNNING {
+        return .Ok((doc, false))
+    }
+    let updated = BenchJobDoc {
+        id: doc.id.clone(),
+        kind: doc.kind.clone(),
+        status: STATUS_FAILED.clone(),
+        phase: doc.phase.clone(),
+        done: doc.done,
+        total: doc.total,
+        result_id: doc.result_id.clone(),
+        error: "cancelled",
+        incomplete: true,
+    }
+    if save_job(updated) is .Err(e) {
+        return .Err(e)
+    }
+    .Ok((updated, true))
+}
+
+/// Generates a unique job ID using a sanitized prefix, wall clock ms, and pid.
+pub fn new_job_id(prefix: str) -> str needs { std.sys.Clock, std.sys.Process } {
+    let safe = ""
+    for i in 0..prefix.len() {
+        if safe.len() >= 48 {
+            break
+        }
+        let b = prefix.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '_' || b == '-' {
+            safe.push(prefix[i..i + 1])
+        }
+    }
+    let safe_prefix = if safe.is_empty() { "job" } else { safe }
+    let ts_ms = std.time.wall_ns() / 1_000_000
+    let pid = std.sys.Process.pid()
+    "${safe_prefix}-${ts_ms}-${pid}"
+}
+
+priv fn fmt_f64_2(v: f64) -> str {
+    if (v - v) != 0.0 {
+        return "n/a"
+    }
+    if v == 0.0 {
+        return "0.00"
+    }
+    let neg = v < 0.0
+    let mag = if neg { -v } else { v }
+    if mag > 1.0e15 {
+        return std.text.show(v)
+    }
+    let scaled = std.f64.floor(mag * 100.0 + 0.5).to_u64()
+    let whole = scaled / 100
+    let frac = scaled % 100
+    let sign = if neg && scaled > 0 { "-" } else { "" }
+    if frac < 10 {
+        "$sign$whole.0$frac"
+    } else {
+        "$sign$whole.$frac"
+    }
+}

@@ -1,0 +1,685 @@
+/// Redacted share report, glossary terms, user preferences, and bench suites/CSV export.
+namespace bernie.flow
+
+@derive(std.Json)
+pub struct ReportSection {
+    pub title: str,
+    pub lines: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct Removal {
+    pub what: str,
+    pub count: u64,
+}
+
+@derive(std.Json)
+pub struct ShareReport {
+    pub report: str,
+    pub sections: Vec<ReportSection>,
+    pub removed: Vec<Removal>,
+}
+
+@derive(std.Json)
+pub struct GlossaryWord {
+    pub term: str,
+    pub meaning: str,
+}
+
+@derive(std.Json)
+pub struct GlossaryDoc {
+    pub words: Vec<GlossaryWord>,
+}
+
+@derive(std.Json)
+pub struct PrefItem {
+    pub name: str,
+    pub value: str,
+    pub source: str,
+    pub resolved: str = "",
+    pub choices: Vec<str> = [],
+    pub hint: str = "",
+}
+
+@derive(std.Json)
+pub struct PrefsReport {
+    pub path: str,
+    pub keys: Vec<str>,
+    pub items: Vec<PrefItem>,
+}
+
+@derive(std.Json)
+pub struct BenchSuiteGroup {
+    pub name: str,
+    pub concurrency: Vec<u64>,
+    pub est_s: u64,
+    pub reps: u64,
+}
+
+@derive(std.Json)
+pub struct BenchSuiteInfo {
+    pub id: str,
+    pub name: str,
+    pub description: str,
+    pub reps: u64,
+    pub warmup: u64,
+    pub cells: u64,
+    pub est_s: u64,
+    pub digest: str,
+    pub groups: Vec<BenchSuiteGroup>,
+}
+
+/// Scrubs hostname (whole-word), username, home path, and credential shapes from raw text.
+/// Returns `(cleaned, host_hits, user_hits, home_hits, secret_hits)`.
+pub fn scrub_report_text(
+    raw: str,
+    hostname: str,
+    user: str,
+    home: str,
+) -> (str, u64, u64, u64, u64) {
+    let s = raw.clone()
+    let home_hits: u64 = 0
+    if home.len() > 1 {
+        let (next_s, n) = replace_counted(s, home, "~")
+        s = next_s
+        home_hits = n
+    }
+    let user_hits: u64 = 0
+    if user.len() >= 2 {
+        let (next_s, n) = replace_whole_word_counted(s, user, "<user>")
+        s = next_s
+        user_hits = n
+    }
+    let host_hits: u64 = 0
+    if hostname.len() >= 2 {
+        let (next_s, n) = replace_whole_word_counted(s, hostname, "<host>")
+        s = next_s
+        host_hits = n
+    }
+    let before_redacted = count_substr(s, "<redacted>")
+    let out = bernie.support.redact.scrub_text(s)
+    let after_redacted = count_substr(out, "<redacted>")
+    let secret_hits: u64 = if after_redacted > before_redacted {
+        after_redacted - before_redacted
+    } else {
+        0
+    }
+    (out, host_hits, user_hits, home_hits, secret_hits)
+}
+
+/// Builds a redacted markdown host report suitable for pasting into an issue.
+pub fn build_share_report(root: str) -> ShareReport needs { std.sys.Env, std.sys.Fs } {
+    let base = if root.is_empty() { "/" } else { root }
+    let host = bernie.machine.probe_host(base)
+    let gpus = bernie.machine.list_gpus(base)
+    let doc = bernie.doctor.run_doctor(base, "")
+
+    let sections: Vec<ReportSection> = []
+
+    let host_lines: Vec<str> = []
+    if !host.os_name.is_empty() {
+        host_lines.push("OS: ${host.os_name}")
+    }
+    if !host.kernel.is_empty() {
+        host_lines.push("Kernel: ${host.kernel}")
+    }
+    if host.ram_bytes > 0 {
+        host_lines.push("RAM: ${format_gib_1(host.ram_bytes)}")
+    }
+    if host.engines.len() > 0 {
+        host_lines.push("Engines: ${std.text.join(host.engines, ", ")}")
+    }
+    if host_lines.len() > 0 {
+        sections.push(ReportSection { title: "The host", lines: host_lines })
+    }
+
+    if gpus.len() > 0 {
+        let gpu_lines: Vec<str> = ["Cards: ${gpus.len()}"]
+        let counts: Map<str, u64> = Map.new()
+        for i in 0..gpus.len() {
+            let key = "${gpus[i].name}|${gpus[i].gfx}"
+            let cur = counts.lookup_str(key) ?? 0
+            counts.insert(key, cur + 1)
+        }
+        let keys = counts.keys()
+        keys.sort()
+        for i in 0..keys.len() {
+            let k = keys[i]
+            let n = counts.lookup_str(k) ?? 0
+            let sep = k.find("|") catch { NotFound {} => k.len() }
+            let name = k[0..sep]
+            let gfx = if sep + 1 < k.len() { k[sep + 1..k.len()] } else { "" }
+            if gfx.is_empty() {
+                gpu_lines.push("$n x $name")
+            } else {
+                gpu_lines.push("$n x $name ($gfx)")
+            }
+        }
+        sections.push(ReportSection { title: "The cards", lines: gpu_lines })
+    }
+
+    let check_lines: Vec<str> = [
+        "Summary: ${doc.summary.ok} ok, ${doc.summary.warn} warn, ${doc.summary.fail} fail, ${doc.summary.skip} skip",
+    ]
+    for i in 0..doc.checks.len() {
+        let c = doc.checks[i]
+        if c.status == "ok" {
+            continue
+        }
+        let line = "[${std.text.ascii_upper_str(c.status)}] ${c.title}: ${c.detail}"
+        if !c.fix.is_empty() {
+            line.push("\n  fix: ${c.fix}")
+        }
+        check_lines.push(line)
+    }
+    sections.push(ReportSection { title: "The checks", lines: check_lines })
+
+    let user = env_var_or_empty("USER")
+    if user.is_empty() {
+        user = env_var_or_empty("LOGNAME")
+    }
+    let home = env_var_or_empty("HOME")
+
+    let host_total: u64 = 0
+    let user_total: u64 = 0
+    let home_total: u64 = 0
+    let secret_total: u64 = 0
+    for i in 0..sections.len() {
+        let cleaned_lines: Vec<str> = []
+        for j in 0..sections[i].lines.len() {
+            let (cleaned, hh, uh, moh, sh) = scrub_report_text(
+                sections[i].lines[j],
+                host.hostname,
+                user,
+                home,
+            )
+            host_total += hh
+            user_total += uh
+            home_total += moh
+            secret_total += sh
+            cleaned_lines.push(cleaned)
+        }
+        sections[i].lines = cleaned_lines
+    }
+
+    let removed: Vec<Removal> = []
+    if host_total > 0 { removed.push(Removal { what: "hostname", count: host_total }) }
+    if user_total > 0 { removed.push(Removal { what: "username", count: user_total }) }
+    if home_total > 0 { removed.push(Removal { what: "home_path", count: home_total }) }
+    if secret_total > 0 { removed.push(Removal { what: "secrets", count: secret_total }) }
+
+    let report = render_share_markdown(sections.view_of(), removed.view_of())
+    ShareReport { report, sections, removed }
+}
+
+/// Returns all 33 glossary terms and plain-language meanings from bernie.
+pub fn glossary_doc() -> GlossaryDoc {
+    let words: Vec<GlossaryWord> = [
+        GlossaryWord { term: "AMD", meaning: "The company that makes the GPUs bernie serves models on." },
+        GlossaryWord { term: "ROCm", meaning: "The AMD software that lets a program use the GPU." },
+        GlossaryWord { term: "HIP", meaning: "The number a program uses to name a GPU (0 is the first one)." },
+        GlossaryWord { term: "KFD", meaning: "The part of the Linux kernel that lets a program open a GPU." },
+        GlossaryWord { term: "amdgpu", meaning: "The Linux driver of the AMD GPUs. It must be loaded before bernie sees a card." },
+        GlossaryWord { term: "gfx1030", meaning: "The name of a generation of AMD GPU (the Radeon PRO V620 is one)." },
+        GlossaryWord { term: "gfx1100", meaning: "The name of a generation of AMD GPU (the Radeon PRO W7800 is one)." },
+        GlossaryWord { term: "hipcc", meaning: "The compiler of ROCm that builds the code for the GPU." },
+        GlossaryWord { term: "rocBLAS", meaning: "The maths library of ROCm: the linear algebra a model needs." },
+        GlossaryWord { term: "rocm-smi", meaning: "The tool that reads the state of the GPUs (temperature, power, memory)." },
+        GlossaryWord { term: "TunableOp", meaning: "A table of tuned settings for the maths of the GPU." },
+        GlossaryWord { term: "VRAM", meaning: "The memory of the GPU. The model has to fit in it." },
+        GlossaryWord { term: "KV cache", meaning: "The memory the server keeps for the text it has read so far." },
+        GlossaryWord { term: "Prompt reading", meaning: "The speed at which the server reads the words you sent. It matters most for long prompts." },
+        GlossaryWord { term: "Active requests", meaning: "The requests the server is answering right now. Another request can wait behind them." },
+        GlossaryWord { term: "First token", meaning: "The wait before the answer starts. It is called the time to the first token. The tile shows the median the server measured since it started and the 95th percentile under it." },
+        GlossaryWord { term: "Prefix cache hits", meaning: "The share of prompt work the server could reuse from an earlier request. The tile shows the share since the server started and the tokens under it." },
+        GlossaryWord { term: "Draft accepted", meaning: "The share of speculative draft tokens the model kept. Higher means the speculation saves work. The tile says that the speculation is off when the server does not publish the counters." },
+        GlossaryWord { term: "ITL", meaning: "The time between two tokens of the same answer. It is called the inter-token latency." },
+        GlossaryWord { term: "End-to-end latency", meaning: "The time of a whole request: from the prompt to the last token." },
+        GlossaryWord { term: "Queue time", meaning: "The time a request waits before the server starts to answer it." },
+        GlossaryWord { term: "Preemption", meaning: "A request the engine took back to run it again. The server had to make room for other work." },
+        GlossaryWord { term: "External cache", meaning: "The cache of another instance of the server: the tokens it fetched from there instead of reading them again." },
+        GlossaryWord { term: "Waiting by reason", meaning: "The waiting requests per reason: the server waits for a free slot, or it defers the request." },
+        GlossaryWord { term: "Finished by reason", meaning: "The requests the server finished per reason: the model stopped, the answer hit the length limit, the request was aborted or it failed." },
+        GlossaryWord { term: "vLLM", meaning: "The server bernie starts: it loads a model and answers requests." },
+        GlossaryWord { term: "venv", meaning: "A Python environment of its own, with its own packages." },
+        GlossaryWord { term: "AWQ", meaning: "A way to keep a model small enough to fit in the memory of the GPU." },
+        GlossaryWord { term: "INT4", meaning: "A model that keeps four bits of every weight." },
+        GlossaryWord { term: "TP", meaning: "Tensor parallelism: one model split over several GPUs." },
+        GlossaryWord { term: "EP", meaning: "Expert parallelism: the parts of a mixture-of-experts model on different GPUs." },
+        GlossaryWord { term: "MTP", meaning: "Multi-token prediction: the model writes several tokens at once." },
+        GlossaryWord { term: "PLE", meaning: "A part of a mixture-of-experts model that only some tokens use." },
+    ]
+    GlossaryDoc { words }
+}
+
+/// Reports whether `key` is an allowlisted user preference key.
+pub fn is_valid_pref_key(key: str) -> bool {
+    match key {
+        "venv" | "mode" | "engine" | "device_access" | "hf_home" | "recipes_source" => true,
+        _ => false,
+    }
+}
+
+/// Validates a preference key and value before saving.
+pub fn validate_pref_value(key: str, value: str) -> Result<(), str> {
+    if !is_valid_pref_key(key) {
+        return .Err("unknown preference key '$key'")
+    }
+    if has_crlf_or_nul(value) {
+        return .Err("preference '$key' must not contain CR, LF, or NUL")
+    }
+    match key {
+        "mode" => {
+            if value != "" && value != "host" && value != "container" {
+                return .Err("mode must be '', 'host', or 'container', got '$value'")
+            }
+        },
+        "engine" => {
+            if value != "" && value != "docker" && value != "podman" {
+                return .Err("engine must be '', 'docker', or 'podman', got '$value'")
+            }
+        },
+        "device_access" => {
+            if value != "" && value != "classic" && value != "cdi" && value != "auto" {
+                return .Err("device_access must be '', 'classic', 'cdi', or 'auto', got '$value'")
+            }
+        },
+        "recipes_source" => {
+            if value.contains("://") {
+                if !(value.starts_with("http://") || value.starts_with("https://")) {
+                    return .Err("recipes_source URL must use http:// or https://")
+                }
+                let sep = value.find("://") catch { NotFound {} => return .Err("invalid recipes_source URL") }
+                let host_start = sep + 3
+                let host_end = host_start
+                while host_end < value.len() {
+                    let b = value.byte(host_end)
+                    if b == '/' || b == '?' || b == '#' || std.text.is_ascii_space(b) {
+                        break
+                    }
+                    host_end += 1
+                }
+                if host_end == host_start {
+                    return .Err("recipes_source URL must include a host")
+                }
+            }
+        },
+        _ => {},
+    }
+    .Ok(())
+}
+
+/// Reads user preferences and annotates each item with its value source.
+pub fn prefs_report() -> PrefsReport needs { std.sys.Env, std.sys.Fs } {
+    let cfg = bernie.support.config.load()
+    let keys: Vec<str> = ["venv", "mode", "engine", "device_access", "hf_home", "recipes_source"]
+    let items: Vec<PrefItem> = []
+    for i in 0..keys.len() {
+        items.push(pref_item_of(keys[i], cfg))
+    }
+    PrefsReport {
+        path: bernie.support.config.config_path(),
+        keys,
+        items,
+    }
+}
+
+/// Validates and persists one preference key/value pair, returning the updated report.
+pub fn set_pref(key: str, value: str) -> Result<PrefsReport, str> needs { std.sys.Env, std.sys.Fs } {
+    if validate_pref_value(key, value) is .Err(e) {
+        return .Err(e)
+    }
+    let cfg = bernie.support.config.load()
+    apply_pref(mut cfg, key, value)
+    try {
+        bernie.support.config.save(cfg)?
+    } catch {
+        e => return .Err("save config: ${std.text.show(e)}"),
+    }
+    .Ok(prefs_report())
+}
+
+/// Clears one allowlisted preference key and returns the updated report.
+pub fn unset_pref(key: str) -> Result<PrefsReport, str> needs { std.sys.Env, std.sys.Fs } {
+    if !is_valid_pref_key(key) {
+        return .Err("unknown preference key '$key'")
+    }
+    set_pref(key, "")
+}
+
+/// Returns built-in benchmark suites with deterministic SHA-256 digests.
+pub fn bench_suites() -> Vec<BenchSuiteInfo> {
+    [
+        make_suite(
+            "quick",
+            "Quick smoke",
+            "One short cell to confirm the server answers and basic throughput looks sane.",
+            1,
+            1,
+            1,
+            30,
+            "v1|quick|reps=1|warmup=1|cells=512x128xc1",
+            [BenchSuiteGroup { name: "short", concurrency: [1], est_s: 30, reps: 1 }],
+        ),
+        make_suite(
+            "standard",
+            "Standard sweep",
+            "Balanced prompt length and concurrency sweep for comparing runs.",
+            2,
+            1,
+            4,
+            240,
+            "v1|standard|reps=2|warmup=1|cells=512x128xc1,512x128xc4,4096x256xc1,4096x256xc4",
+            [
+                BenchSuiteGroup { name: "short", concurrency: [1, 4], est_s: 40, reps: 2 },
+                BenchSuiteGroup { name: "medium", concurrency: [1, 4], est_s: 80, reps: 2 },
+            ],
+        ),
+        make_suite(
+            "qualify",
+            "Stage B qualify",
+            "Long-context recall, decode, concurrent c4, and mixed-load qualification suite.",
+            1,
+            1,
+            6,
+            900,
+            "v1|qualify|reps=1|warmup=1|cells=64k,128k,200k,262k,c4,mixed",
+            [
+                BenchSuiteGroup { name: "recall", concurrency: [1, 1, 1, 1], est_s: 600, reps: 1 },
+                BenchSuiteGroup { name: "concurrent", concurrency: [4], est_s: 150, reps: 1 },
+                BenchSuiteGroup { name: "mixed", concurrency: [1], est_s: 150, reps: 1 },
+            ],
+        ),
+    ]
+}
+
+/// Escapes one CSV cell per RFC 4180 and optionally neutralizes spreadsheet formulas.
+pub fn csv_escape_cell(raw: str, neutralize_formula: bool) -> str {
+    let s = raw.clone()
+    if neutralize_formula && !s.is_empty() {
+        let trimmed = s.trim_start()
+        let b0 = s.byte(0)
+        let tb0 = if !trimmed.is_empty() { trimmed.byte(0) } else { b0 }
+        if b0 == '=' || b0 == '+' || b0 == '-' || b0 == '@' || b0 == '\t' || b0 == '\r'
+            || tb0 == '=' || tb0 == '+' || tb0 == '-' || tb0 == '@' {
+            s = "'$s"
+        }
+    }
+    let needs_quote = s.contains(",") || s.contains("\"") || s.contains("\n") || s.contains("\r")
+    if !needs_quote {
+        return s
+    }
+    let escaped = s.replace("\"", "\"\"")
+    "\"$escaped\""
+}
+
+/// Renders a BenchResult as formula-safe, secret-redacted CSV.
+pub fn bench_result_csv(res: bernie.bench.BenchResult) -> str {
+    let out = "id,timestamp,model,tag,group,input_len,output_len,concurrency,num_prompts,completed,failed,ttft_p50_ms,ttft_p95_ms,median_decode_tok_s,output_tok_s,prefill_tok_s\n"
+    let id_q = csv_escape_cell(res.id, true)
+    let ts_q = csv_escape_cell(res.time, true)
+    let model_q = csv_escape_cell(res.model, true)
+    let tag_q = csv_escape_cell(res.tag, true)
+    for i in 0..res.cells.len() {
+        let c = res.cells[i]
+        let group_q = csv_escape_cell(c.group, true)
+        out.push("$id_q,$ts_q,$model_q,$tag_q,$group_q,")
+        out.push("${c.input_len},${c.output_len},${c.concurrency},${c.num_prompts},${c.completed},${c.failed},")
+        out.push("${fmt_f64_2(c.ttft_p50_ms)},${fmt_f64_2(c.ttft_p95_ms)},${fmt_f64_2(c.median_decode_tok_s)},${fmt_f64_2(c.output_tok_s)},${fmt_f64_2(c.prefill_tok_s)}\n")
+    }
+    bernie.support.redact.scrub_text(out)
+}
+
+priv fn make_suite(
+    id: str,
+    name: str,
+    description: str,
+    reps: u64,
+    warmup: u64,
+    cells: u64,
+    est_s: u64,
+    canonical: str,
+    move groups: Vec<BenchSuiteGroup>,
+) -> BenchSuiteInfo {
+    let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(canonical).view_of()))
+    BenchSuiteInfo {
+        id: id.clone(),
+        name: name.clone(),
+        description: description.clone(),
+        reps,
+        warmup,
+        cells,
+        est_s,
+        digest,
+        groups,
+    }
+}
+
+priv fn apply_pref(mut cfg: bernie.support.config.Config, key: str, value: str) {
+    match key {
+        "venv" => { cfg.venv = value.clone() },
+        "mode" => { cfg.mode = value.clone() },
+        "engine" => { cfg.engine = value.clone() },
+        "device_access" => { cfg.device_access = value.clone() },
+        "hf_home" => { cfg.hf_home = value.clone() },
+        "recipes_source" => { cfg.recipes_source = value.clone() },
+        _ => {},
+    }
+}
+
+priv fn pref_item_of(key: str, cfg: bernie.support.config.Config) -> PrefItem needs { std.sys.Env } {
+    match key {
+        "venv" => {
+            let env_bv = env_var_or_empty("BERNIE_VENV")
+            let env_vv = env_var_or_empty("VIRTUAL_ENV")
+            let (resolved, src) = if !cfg.venv.is_empty() {
+                (cfg.venv.clone(), "config")
+            } else if !env_bv.is_empty() {
+                (env_bv, "$$BERNIE_VENV")
+            } else if !env_vv.is_empty() {
+                (env_vv, "$$VIRTUAL_ENV")
+            } else {
+                ("", "default")
+            }
+            PrefItem {
+                name: key.clone(),
+                value: cfg.venv.clone(),
+                source: src,
+                resolved,
+                hint: "Path of the host-mode Python venv.",
+            }
+        },
+        "mode" => PrefItem {
+            name: key.clone(),
+            value: cfg.mode.clone(),
+            source: if cfg.mode.is_empty() { "default" } else { "config" },
+            resolved: if cfg.mode.is_empty() { "auto" } else { cfg.mode.clone() },
+            choices: ["host", "container"],
+            hint: "Default run mode for bernie serve.",
+        },
+        "engine" => PrefItem {
+            name: key.clone(),
+            value: cfg.engine.clone(),
+            source: if cfg.engine.is_empty() { "default" } else { "config" },
+            resolved: cfg.engine.clone(),
+            choices: ["docker", "podman"],
+            hint: "Default container engine for --mode container.",
+        },
+        "device_access" => PrefItem {
+            name: key.clone(),
+            value: cfg.device_access.clone(),
+            source: if cfg.device_access.is_empty() { "default" } else { "config" },
+            resolved: cfg.device_access.clone(),
+            choices: ["classic", "cdi", "auto"],
+            hint: "How a container accesses the GPU.",
+        },
+        "hf_home" => {
+            let env_hf = env_var_or_empty("HF_HOME")
+            let (resolved, src) = if !cfg.hf_home.is_empty() {
+                (cfg.hf_home.clone(), "config")
+            } else if !env_hf.is_empty() {
+                (env_hf, "$$HF_HOME")
+            } else {
+                ("", "default")
+            }
+            PrefItem {
+                name: key.clone(),
+                value: cfg.hf_home.clone(),
+                source: src,
+                resolved,
+                hint: "Root of the Hugging Face cache (HF_HOME).",
+            }
+        },
+        _ => PrefItem {
+            name: key.clone(),
+            value: cfg.recipes_source.clone(),
+            source: if cfg.recipes_source.is_empty() { "default" } else { "config" },
+            resolved: cfg.recipes_source.clone(),
+            hint: "Override source URL or local directory for recipe sync.",
+        },
+    }
+}
+
+priv fn render_share_markdown(sections: [ReportSection], removed: [Removal]) -> str {
+    let out = "# bernie host report\n"
+    for i in 0..sections.len() {
+        out.push("\n## ${sections[i].title}\n")
+        for j in 0..sections[i].lines.len() {
+            out.push("${sections[i].lines[j]}\n")
+        }
+    }
+    out.push("\nThis report carries no hostname, no username, no home path and no token.\n")
+    let parts: Vec<str> = []
+    for i in 0..removed.len() {
+        if removed[i].count > 0 {
+            parts.push("${removed[i].count} ${removed[i].what}")
+        }
+    }
+    if parts.is_empty() {
+        out.push("Removed: nothing.\n")
+    } else {
+        out.push("Removed: ${std.text.join(parts, ", ")}.\n")
+    }
+    out
+}
+
+priv fn replace_counted(s: str, old: str, repl: str) -> (str, u64) {
+    if old.is_empty() {
+        return (s.clone(), 0)
+    }
+    let out = ""
+    let count: u64 = 0
+    let from: u64 = 0
+    while from < s.len() {
+        let idx = try {
+            std.text.find_from(s, old, from)?
+        } catch {
+            NotFound {} => {
+                out.push(s[from..s.len()])
+                break
+            },
+        }
+        out.push(s[from..idx])
+        out.push(repl)
+        count += 1
+        from = idx + old.len()
+    }
+    (out, count)
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+priv fn replace_whole_word_counted(s: str, word: str, repl: str) -> (str, u64) {
+    if word.is_empty() {
+        return (s.clone(), 0)
+    }
+    let out = ""
+    let count: u64 = 0
+    let from: u64 = 0
+    while from < s.len() {
+        let idx = try {
+            std.text.find_from(s, word, from)?
+        } catch {
+            NotFound {} => {
+                out.push(s[from..s.len()])
+                break
+            },
+        }
+        let end = idx + word.len()
+        let left_ok = idx == 0 || !is_word_byte(s.byte(idx - 1))
+        let right_ok = end == s.len() || !is_word_byte(s.byte(end))
+        if left_ok && right_ok {
+            out.push(s[from..idx])
+            out.push(repl)
+            count += 1
+            from = end
+        } else {
+            let next_pos = idx + 1
+            while next_pos < s.len() && !s.is_char_boundary(next_pos) {
+                next_pos += 1
+            }
+            out.push(s[from..next_pos])
+            from = next_pos
+        }
+    }
+    (out, count)
+}
+
+priv fn count_substr(s: str, needle: str) -> u64 {
+    if needle.is_empty() {
+        return 0
+    }
+    let count: u64 = 0
+    let from: u64 = 0
+    while from < s.len() {
+        let idx = try {
+            std.text.find_from(s, needle, from)?
+        } catch {
+            NotFound {} => break,
+        }
+        count += 1
+        from = idx + needle.len()
+    }
+    count
+}
+
+priv fn has_crlf_or_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\r' || b == '\n' || b == 0 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn env_var_or_empty(name: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) {
+        v
+    } else {
+        ""
+    }
+}
+
+priv fn fmt_f64_2(v: f64) -> str {
+    if std.f64.is_nan(v) {
+        return "0.00"
+    }
+    let finite = v - v == 0.0
+    if !finite {
+        return "0.00"
+    }
+    let neg = v < 0.0
+    let mag = if neg { -v } else { v }
+    let scaled = std.f64.floor(mag * 100.0 + 0.5).to_u64()
+    let whole = scaled / 100
+    let frac = scaled % 100
+    let sign = if neg && scaled > 0 { "-" } else { "" }
+    if frac < 10 {
+        "$sign$whole.0$frac"
+    } else {
+        "$sign$whole.$frac"
+    }
+}

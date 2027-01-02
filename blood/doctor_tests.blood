@@ -1,0 +1,185 @@
+/// Tests for bernie.doctor using in-memory fixture trees via std.sys.MemFs.
+namespace bernie.doctor.tests
+
+priv fn put_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent(path) ?? ""
+    if !dir.is_empty() {
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    std.sys.write_text(path, text)?
+}
+
+priv fn expect_check(report: bernie.doctor.Report, id: str) -> bernie.doctor.Check fails { NotFound } {
+    for i in 0..report.checks.len() {
+        if report.checks[i].id == id {
+            return bernie.doctor.Check {
+                id: report.checks[i].id.clone(),
+                category: report.checks[i].category.clone(),
+                status: report.checks[i].status.clone(),
+                title: report.checks[i].title.clone(),
+                detail: report.checks[i].detail.clone(),
+                fix: report.checks[i].fix.clone(),
+                doc: report.checks[i].doc.clone(),
+            }
+        }
+    }
+    fail NotFound {}
+}
+
+priv fn summary_total(s: bernie.doctor.Summary) -> u64 {
+    s.ok + s.warn + s.fail + s.skip
+}
+
+priv fn seed_gpu(
+    root: str,
+    node: u64,
+    minor: u64,
+    location_id: u64,
+    vram_bytes: u64,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let props = "simd_count 72\ngfx_target_version 100300\ndrm_render_minor $minor\ndomain 0\nlocation_id $location_id\ndevice_id 29521\n"
+    put_file("$root/sys/class/kfd/kfd/topology/nodes/$node/properties", props)?
+    put_file("$root/sys/class/drm/renderD$minor/device/mem_info_vram_total", "$vram_bytes\n")?
+}
+
+priv fn seed_healthy_host(root: str, venv: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let vram_32g: u64 = 34359738368
+    put_file("$root/dev/kfd", "")?
+    put_file("$root/sys/class/kfd/kfd/proc/100/stats_1/evicted_ms", "0\n")?
+    seed_gpu(root, 1, 128, 768, vram_32g)?
+    seed_gpu(root, 2, 129, 1024, vram_32g)?
+    put_file("$root/proc/meminfo", "MemTotal:       67108864 kB\n")?
+    put_file("$root/opt/rocm/.info/version", "7.2.0\n")?
+    put_file("$venv/bin/python", "")?
+}
+
+test "status_str matches contract" {
+    assert bernie.doctor.status_str(.Ok) == "ok"
+    assert bernie.doctor.status_str(.Warn) == "warn"
+    assert bernie.doctor.status_str(.Fail) == "fail"
+    assert bernie.doctor.status_str(.Skip) == "skip"
+}
+
+test "healthy host passes doctor checks" {
+    provide { std.sys.MemFs } {
+        seed_healthy_host("/host", "/venv")?
+        let r = bernie.doctor.run_doctor("/host", "/venv")
+        assert r.checks.len() == 9
+        assert summary_total(r.summary) == r.checks.len()
+        assert !r.failed()
+
+        let gpu_det = expect_check(r, "gpu.detected")?
+        assert gpu_det.category == "gpu"
+        assert gpu_det.status == "ok"
+        assert gpu_det.detail.contains("2 GPUs")
+
+        let kfd = expect_check(r, "kfd.device")?
+        assert kfd.category == "kfd"
+        assert kfd.status == "ok"
+
+        let ram = expect_check(r, "memory.ram")?
+        assert ram.category == "memory"
+        assert ram.status == "ok"
+
+        let topo = expect_check(r, "topo.pcie")?
+        assert topo.category == "topo"
+        assert topo.status == "ok"
+
+        let py = expect_check(r, "system.venv")?
+        assert py.category == "system"
+        assert py.status == "ok"
+    }
+}
+
+test "missing KFD fails doctor" {
+    provide { std.sys.MemFs } {
+        let vram_32g: u64 = 34359738368
+        seed_gpu("/no-kfd", 1, 128, 768, vram_32g)?
+        put_file("/no-kfd/proc/meminfo", "MemTotal:       67108864 kB\n")?
+
+        let r = bernie.doctor.run_doctor("/no-kfd", "")
+        assert r.failed()
+        assert r.summary.fail >= 1
+
+        let kfd = expect_check(r, "kfd.device")?
+        assert kfd.category == "kfd"
+        assert kfd.status == "fail"
+        assert kfd.detail.contains("missing")
+    }
+}
+
+test "KFD eviction warns" {
+    provide { std.sys.MemFs } {
+        seed_healthy_host("/evict", "/venv")?
+        put_file("/evict/sys/class/kfd/kfd/proc/100/stats_1/evicted_ms", "42\n")?
+
+        let r = bernie.doctor.run_doctor("/evict", "/venv")
+        assert !r.failed()
+
+        let kfd = expect_check(r, "kfd.device")?
+        assert kfd.status == "warn"
+        assert kfd.detail.contains("42")
+    }
+}
+
+test "low RAM fails and mid RAM warns" {
+    provide { std.sys.MemFs } {
+        seed_healthy_host("/low-ram", "/venv")?
+        put_file("/low-ram/proc/meminfo", "MemTotal:        8388608 kB\n")?
+        let r_low = bernie.doctor.run_doctor("/low-ram", "/venv")
+        assert r_low.failed()
+        let ram_low = expect_check(r_low, "memory.ram")?
+        assert ram_low.status == "fail"
+
+        seed_healthy_host("/mid-ram", "/venv")?
+        put_file("/mid-ram/proc/meminfo", "MemTotal:       25165824 kB\n")?
+        let r_mid = bernie.doctor.run_doctor("/mid-ram", "/venv")
+        assert !r_mid.failed()
+        let ram_mid = expect_check(r_mid, "memory.ram")?
+        assert ram_mid.status == "warn"
+    }
+}
+
+test "GPU-less host fails detected and skips vram and topo" {
+    provide { std.sys.MemFs } {
+        put_file("/empty/dev/kfd", "")?
+        put_file("/empty/proc/meminfo", "MemTotal:       67108864 kB\n")?
+
+        let r = bernie.doctor.run_doctor("/empty", "")
+        assert r.failed()
+        assert summary_total(r.summary) == r.checks.len()
+
+        let gpu_det = expect_check(r, "gpu.detected")?
+        assert gpu_det.status == "fail"
+
+        let vram = expect_check(r, "gpu.vram")?
+        assert vram.status == "skip"
+
+        let topo = expect_check(r, "topo.pcie")?
+        assert topo.status == "skip"
+
+        let py = expect_check(r, "system.venv")?
+        assert py.status == "skip"
+    }
+}
+
+test "missing venv python fails system.venv" {
+    provide { std.sys.MemFs } {
+        seed_healthy_host("/bad-venv", "/ok-venv")?
+        let r = bernie.doctor.run_doctor("/bad-venv", "/missing-venv")
+        assert r.failed()
+        let py = expect_check(r, "system.venv")?
+        assert py.status == "fail"
+    }
+}
+
+test "report encodes to JSON" {
+    provide { std.sys.MemFs } {
+        seed_healthy_host("/json-host", "/venv")?
+        let r = bernie.doctor.run_doctor("/json-host", "/venv")
+        let encoded = std.json.encode(r)
+        assert encoded.contains("\"summary\"")
+        assert encoded.contains("\"checks\"")
+        assert encoded.contains("\"gpu.detected\"")
+    }
+}

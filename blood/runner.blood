@@ -1,0 +1,1071 @@
+/// Run lifecycle, command/compose rendering, log tailing, smoke test, and single-turn chat.
+namespace bernie.runner
+
+priv const MAX_CHAT_PROMPT_BYTES: u64 = 8192
+priv const MAX_CURL_FILESIZE: u64 = 262_144
+priv const CURL_TIMEOUT_NS: u64 = 35_000_000_000
+priv const MAX_TAIL_LINES: u64 = 5000
+
+priv fn is_safe_container_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 {
+        return false
+    }
+    let first = name.byte(0)
+    if first == '-' || first == '.' {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_container_engine(engine: str) -> Result<str, str> {
+    let eng = engine.trim()
+    if eng.is_empty() {
+        return .Ok("docker")
+    }
+    if eng == "docker" || eng == "podman" {
+        return .Ok(eng.clone())
+    }
+    .Err("unsupported container engine '$eng' (expected docker or podman)")
+}
+
+priv fn sorted_env_entries(env: Map<str, str>) -> Vec<str> {
+    let ks = env.keys()
+    ks.sort()
+    let out: Vec<str> = Vec.with_capacity(ks.len())
+    for i in 0..ks.len() {
+        let k = ks[i]
+        let .Some(v) = env.get_view_str(k) else { continue }
+        let owned = v.to_owned()
+        if owned == bernie.recipe.NULL_SENTINEL {
+            continue
+        }
+        out.push("$k=$owned")
+    }
+    out
+}
+
+/// Resolves the host vLLM virtualenv directory in priority order:
+/// explicit `--venv` -> `$BERNIE_VENV` -> `config.yaml` `venv` -> `$VIRTUAL_ENV`.
+pub fn resolve_venv(explicit: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let e = explicit.trim()
+    if !e.is_empty() {
+        return e.clone()
+    }
+    if std.sys.Env.var("BERNIE_VENV") is .Some(v) && !v.trim().is_empty() {
+        return v.trim().clone()
+    }
+    let cfg = bernie.support.config.load()
+    if !cfg.venv.trim().is_empty() {
+        return cfg.venv.trim().clone()
+    }
+    if std.sys.Env.var("VIRTUAL_ENV") is .Some(v) && !v.trim().is_empty() {
+        return v.trim().clone()
+    }
+    ""
+}
+
+/// Builds `(argv, env_entries)` for launching a host-mode plan.
+/// Uses `plan.command` directly when present (e.g. `hix2 serve` or `radiance`),
+/// otherwise defaults to vLLM (`<venv>/bin/python3 -m vllm.entrypoints.cli.main serve`
+/// when `venv` is provided, or `vllm serve` otherwise). Never emits `sudo`.
+pub fn host_command(plan: bernie.recipe.Plan, venv: str) -> Result<(Vec<str>, Vec<str>), str> {
+    if validate_run_name(plan.name) is .Err(e) {
+        return .Err(e)
+    }
+    let env_entries = sorted_env_entries(plan.env)
+    let argv: Vec<str> = []
+    if plan.command.len() > 0 {
+        let bin = plan.command[0].trim()
+        if bin.is_empty() {
+            return .Err("plan.command[0] is empty")
+        }
+        if bin == "sudo" || bin.ends_with("/sudo") {
+            return .Err("sudo is not allowed in host commands")
+        }
+        if bin.starts_with("-") {
+            return .Err("plan.command[0] must not start with '-'")
+        }
+        for i in 0..plan.command.len() {
+            argv.push(plan.command[i].clone())
+        }
+        for i in 0..plan.args.len() {
+            argv.push(plan.args[i].clone())
+        }
+        return .Ok((argv, env_entries))
+    }
+    let venv_trim = venv.trim()
+    if !venv_trim.is_empty() {
+        let py = std.path.join(std.path.join(venv_trim, "bin"), "python3")
+        argv.push(py)
+        argv.push("-m")
+        argv.push("vllm.entrypoints.cli.main")
+        argv.push("serve")
+    } else {
+        argv.push("vllm")
+        argv.push("serve")
+    }
+    for i in 0..plan.args.len() {
+        argv.push(plan.args[i].clone())
+    }
+    .Ok((argv, env_entries))
+}
+
+/// Builds the `<engine> run -d ...` argv for a container-mode plan.
+/// Defaults `engine` to `"docker"` and accepts only `"docker"` or `"podman"`.
+pub fn container_command(plan: bernie.recipe.Plan, engine: str) -> Result<Vec<str>, str> {
+    if validate_run_name(plan.name) is .Err(e) {
+        return .Err(e)
+    }
+    let image = plan.image.trim()
+    if image.is_empty() {
+        return .Err("container plan '${plan.recipe}' has no image")
+    }
+    if image.starts_with("-") {
+        return .Err("container image '$image' must not start with '-'")
+    }
+    let eng = match validate_container_engine(engine) {
+        .Ok(e) => e,
+        .Err(e) => return .Err(e),
+    }
+    let argv: Vec<str> = [
+        eng,
+        "run",
+        "-d",
+        "--name",
+        container_name(plan.name),
+        "--label",
+        "bernie.run=${plan.name}",
+    ]
+    if plan.port > 0 {
+        if plan.port > 65535 {
+            return .Err("invalid port ${plan.port}")
+        }
+        argv.push("-p")
+        argv.push("127.0.0.1:${plan.port}:${plan.port}")
+    }
+    let shm = if !plan.shm_size.trim().is_empty() {
+        plan.shm_size.trim().clone()
+    } else {
+        bernie.recipe.DEFAULT_SHM_SIZE.clone()
+    }
+    argv.push("--shm-size")
+    argv.push(shm)
+    argv.push("--device")
+    argv.push("/dev/kfd")
+    argv.push("--device")
+    argv.push("/dev/dri")
+    argv.push("--security-opt")
+    argv.push("seccomp=unconfined")
+    argv.push("--security-opt")
+    argv.push("label=disable")
+    if plan.model.starts_with("/") && !plan.model.contains(":") {
+        argv.push("-v")
+        argv.push("${plan.model}:${plan.model}:ro")
+    }
+    let env_entries = sorted_env_entries(plan.env)
+    for i in 0..env_entries.len() {
+        argv.push("-e")
+        argv.push(env_entries[i].clone())
+    }
+    if plan.command.len() > 0 {
+        let entry = plan.command[0].trim()
+        if entry.is_empty() {
+            return .Err("plan.command[0] is empty")
+        }
+        argv.push("--entrypoint")
+        argv.push(entry.clone())
+        argv.push(image.clone())
+        for i in 1..plan.command.len() {
+            argv.push(plan.command[i].clone())
+        }
+        for i in 0..plan.args.len() {
+            argv.push(plan.args[i].clone())
+        }
+    } else {
+        argv.push(image.clone())
+        if plan.args.len() > 0 {
+            argv.push("serve")
+            for i in 0..plan.args.len() {
+                argv.push(plan.args[i].clone())
+            }
+        }
+    }
+    .Ok(argv)
+}
+
+priv fn is_pure_template_placeholder(v: str) -> bool {
+    let t = v.trim()
+    if !t.starts_with("$${") || !t.ends_with("}") || t.len() < 4 {
+        return false
+    }
+    let inner = t[2..t.len() - 1]
+    if inner.is_empty() {
+        return false
+    }
+    for i in 0..inner.len() {
+        let b = inner.byte(i)
+        let ok = std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == ':' || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_env_key(k: str) -> bool {
+    if k.is_empty() {
+        return false
+    }
+    let b0 = k.byte(0)
+    if !(std.text.is_ascii_alpha(b0) || b0 == '_') {
+        return false
+    }
+    for i in 1..k.len() {
+        let b = k.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn redact_compose_args(args: [str]) -> Vec<str> {
+    let dummy_env: Map<str, str> = Map.new()
+    let p = bernie.recipe.Plan {
+        recipe: "compose",
+        name: "compose",
+        mode: bernie.recipe.MODE_CONTAINER,
+        engine: "vllm",
+        model: "",
+        env: dummy_env,
+        args: bernie.recipe.clone_vec_str(args),
+        command: [],
+        warnings: [],
+    }
+    bernie.recipe.redact_plan(p).args
+}
+
+priv fn compose_yaml_quote(s: str) -> str {
+    let esc = s.replace("\\", "\\\\")
+    esc = esc.replace("\"", "\\\"")
+    esc = esc.replace("\r", "\\r")
+    esc = esc.replace("\n", "\\n")
+    if !is_pure_template_placeholder(s) {
+        esc = esc.replace("$", "$$$")
+    }
+    "\"$esc\""
+}
+
+/// Renders a deterministic `docker-compose.yml` for a container plan.
+/// Scrubs secret environment entries and arg/command values while preserving
+/// pure `$${VAR}` template placeholders. Refuses a missing image.
+pub fn render_compose(plan: bernie.recipe.Plan) -> Result<str, str> {
+    if validate_run_name(plan.name) is .Err(e) {
+        return .Err(e)
+    }
+    let image = plan.image.trim()
+    if image.is_empty() {
+        return .Err("recipe '${plan.recipe}' has no container image; compose needs a container plan")
+    }
+    let env = bernie.recipe.scrub_env(plan.env)
+    let raw_keys = plan.env.keys()
+    for i in 0..raw_keys.len() {
+        let k = raw_keys[i]
+        if env.contains_str(k) {
+            continue
+        }
+        let .Some(rv) = plan.env.get_view_str(k) else { continue }
+        let owned = rv.to_owned()
+        if is_pure_template_placeholder(owned) {
+            env.insert(k.clone(), owned)
+        }
+    }
+    let env_keys = env.keys()
+    env_keys.sort()
+    let safe_cmd = redact_compose_args(plan.command.view_of())
+    let safe_args = redact_compose_args(plan.args.view_of())
+
+    let cname = container_name(plan.name)
+    let safe_recipe = strip_ctl_bytes(plan.recipe)
+    let out = "# Generated by bernie from recipe $safe_recipe (run ${plan.name}).\n"
+    out.push("name: ${compose_yaml_quote(cname)}\n")
+    out.push("services:\n")
+    out.push("  vllm:\n")
+    out.push("    image: ${compose_yaml_quote(image)}\n")
+    out.push("    container_name: ${compose_yaml_quote(cname)}\n")
+    out.push("    labels:\n")
+    out.push("      bernie.run: ${compose_yaml_quote(plan.name)}\n")
+    if plan.port > 0 && plan.port <= 65535 {
+        out.push("    ports:\n")
+        out.push("      - ${compose_yaml_quote("127.0.0.1:${plan.port}:${plan.port}")}\n")
+    }
+    let shm = if !plan.shm_size.trim().is_empty() {
+        plan.shm_size.trim().clone()
+    } else {
+        bernie.recipe.DEFAULT_SHM_SIZE.clone()
+    }
+    out.push("    ipc: host\n")
+    out.push("    shm_size: ${compose_yaml_quote(shm)}\n")
+    out.push("    devices:\n")
+    out.push("      - /dev/kfd\n")
+    out.push("      - /dev/dri\n")
+    out.push("    security_opt:\n")
+    out.push("      - seccomp=unconfined\n")
+    out.push("      - label=disable\n")
+    if plan.model.starts_with("/") && !plan.model.contains(":") {
+        out.push("    volumes:\n")
+        out.push("      - ${compose_yaml_quote("${plan.model}:${plan.model}:ro")}\n")
+    }
+    if env_keys.len() > 0 {
+        out.push("    environment:\n")
+        for i in 0..env_keys.len() {
+            let k = env_keys[i]
+            if !is_valid_env_key(k) {
+                return .Err("invalid env key in compose plan")
+            }
+            let .Some(rv) = env.get_view_str(k) else { continue }
+            let val = rv.to_owned()
+            if val == bernie.recipe.NULL_SENTINEL {
+                continue
+            }
+            out.push("      $k: ${compose_yaml_quote(val)}\n")
+        }
+    }
+    if safe_cmd.len() > 0 {
+        out.push("    entrypoint:\n")
+        for i in 0..safe_cmd.len() {
+            out.push("      - ${compose_yaml_quote(safe_cmd[i])}\n")
+        }
+        if safe_args.len() > 0 {
+            out.push("    command:\n")
+            for i in 0..safe_args.len() {
+                out.push("      - ${compose_yaml_quote(safe_args[i])}\n")
+            }
+        }
+    } else if safe_args.len() > 0 {
+        out.push("    command:\n")
+        out.push("      - \"serve\"\n")
+        for i in 0..safe_args.len() {
+            out.push("      - ${compose_yaml_quote(safe_args[i])}\n")
+        }
+    }
+    out.push("    restart: \"no\"\n")
+    .Ok(out)
+}
+
+priv fn record_path(name: str) -> str needs { std.sys.Env } {
+    std.path.join(run_dir(name), "run.json")
+}
+
+/// Atomically writes `rec` to `<state>/runs/<name>/run.json`.
+pub fn save_record(rec: Record) -> Result<(), str> needs { std.sys.Env, std.sys.Fs } {
+    if validate_run_name(rec.name) is .Err(e) {
+        return .Err(e)
+    }
+    let dir = run_dir(rec.name)
+    bernie.support.paths.ensure_dir(dir) catch {
+        e => return .Err("create run dir '$dir': ${std.text.show(e)}"),
+    }
+    let json = std.json.encode_pretty(rec)
+    let path = record_path(rec.name)
+    let payload = std.bytes.of_str("$json\n")
+    std.sys.Fs.write_atomic(path, payload.view_of()) catch {
+        e => return .Err("write '$path': ${std.text.show(e)}"),
+    }
+    .Ok(())
+}
+
+/// Reads and decodes `<state>/runs/<name>/run.json`.
+pub fn read_record(name: str) -> Result<Record, str> needs { std.sys.Env, std.sys.Fs } {
+    if validate_run_name(name) is .Err(e) {
+        return .Err(e)
+    }
+    let path = record_path(name)
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .Err("read '$path': io error"),
+        std.Malformed { .. } => return .Err("read '$path': invalid utf-8"),
+    }
+    let rec = std.json.decode<Record>(text) catch {
+        e => return .Err("decode '$path': ${std.text.show(e)}"),
+    }
+    .Ok(rec)
+}
+
+priv fn host_pid_alive(pid: u64) -> bool needs { std.sys.Fs } {
+    if pid == 0 {
+        return false
+    }
+    let cmdline = std.sys.Fs.read_text("/proc/$pid/cmdline") catch { _ => return false }
+    !cmdline.is_empty()
+}
+
+priv fn derive_status(rec: Record) -> Status needs { std.sys.Fs } {
+    if rec.foreign {
+        return status_from_record(rec, STATE_RUNNING, "")
+    }
+    if rec.mode == bernie.recipe.MODE_HOST && host_pid_alive(rec.pid) {
+        return status_from_record(rec, STATE_RUNNING, "")
+    }
+    status_from_record(rec, STATE_EXITED, "")
+}
+
+priv fn sort_statuses(mut list: Vec<Status>) {
+    list.sort_by { a, b =>
+        std.text.cmp(a.started_at, b.started_at).then(std.text.cmp(a.name, b.name))
+    }
+}
+
+/// Lists all valid run records under `<state>/runs/*/run.json`.
+/// Foreign runs report `running`; host runs check `/proc/<pid>/cmdline` when readable;
+/// otherwise `exited`.
+pub fn list_runs() -> Vec<Status> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<Status> = []
+    let runs_root = std.path.join(bernie.support.paths.state_dir(), "runs")
+    let entries = std.sys.Fs.list(runs_root) catch { _ => return out }
+    for i in 0..entries.len() {
+        let ent = entries[i]
+        if ent.kind != .Dir {
+            continue
+        }
+        if read_record(ent.name) is .Ok(rec) {
+            out.push(derive_status(rec))
+        }
+    }
+    sort_statuses(mut out)
+    out
+}
+
+/// Removes the run directory `<state>/runs/<name>` without touching any live process.
+pub fn forget_run(name: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs } {
+    if validate_run_name(name) is .Err(e) {
+        return .Err(e)
+    }
+    let dir = run_dir(name)
+    let exists = std.sys.Fs.exists(dir) catch {
+        e => return .Err("check '$dir': ${std.text.show(e)}"),
+    }
+    if !exists {
+        return .Err("no run named '$name'")
+    }
+    std.sys.Fs.remove_tree(dir) catch {
+        e => return .Err("remove '$dir': ${std.text.show(e)}"),
+    }
+    .Ok(())
+}
+
+priv fn has_ctl_or_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32 || b == 127 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn strip_ctl_bytes(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 32 && b != 127 {
+            let end = i + 1
+            while end < s.len() && !s.is_char_boundary(end) {
+                end += 1
+            }
+            out.push(s[i..end])
+            i = end
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn validate_http_url(raw: str) -> Result<(str, str, u64, str), str> {
+    if has_ctl_or_nul(raw) {
+        return .Err("url contains control characters or NUL bytes")
+    }
+    let cleaned = raw.trim()
+    if cleaned.is_empty() {
+        return .Err("url is empty")
+    }
+    let parsed = std.url.parse(cleaned) catch {
+        e => return .Err("invalid url '$cleaned': ${std.text.show(e)}"),
+    }
+    let scheme = std.text.ascii_lower_str(parsed.scheme)
+    if scheme != "http" && scheme != "https" {
+        return .Err("url scheme '$scheme' is not supported (expected http or https)")
+    }
+    let host = parsed.host.trim().clone()
+    if host.is_empty() {
+        return .Err("url '$cleaned' has no host")
+    }
+    let port: u64 = match parsed.port {
+        .Some(p) => p.to_u64(),
+        .None => if scheme == "https" { 443 } else { 80 },
+    }
+    let norm = cleaned.clone()
+    while norm.ends_with("/") && norm.len() > scheme.len() + 3 {
+        norm = norm[0..norm.len() - 1].clone()
+    }
+    .Ok((scheme, host, port, norm))
+}
+
+priv fn sanitize_run_name_fragment(raw: str) -> str {
+    let out = ""
+    for i in 0..raw.len() {
+        if out.len() >= 64 {
+            break
+        }
+        let b = raw.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-' {
+            out.push(raw[i..i + 1])
+        } else {
+            out.push("-")
+        }
+    }
+    while !out.is_empty() && (out.byte(0) == '.' || out.byte(0) == '-') {
+        out = out[1..out.len()].clone()
+    }
+    out
+}
+
+/// Registers an already running HTTP(S) inference server as a foreign run record.
+pub fn attach_server(url: str, name: str, model: str) -> Result<Record, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let (scheme, host, port, _norm) = match validate_http_url(url) {
+        .Ok(parts) => parts,
+        .Err(e) => return .Err(e),
+    }
+    let run_name = name.trim().clone()
+    if run_name.is_empty() {
+        let host_part = sanitize_run_name_fragment(host)
+        if host_part.is_empty() {
+            host_part = "server"
+        }
+        let candidate = "attach-$host_part-$port"
+        if candidate.len() > 64 {
+            candidate = candidate[0..64].clone()
+        }
+        run_name = candidate
+    }
+    if validate_run_name(run_name) is .Err(e) {
+        return .Err(e)
+    }
+    let started_at = std.time.format_rfc3339(std.sys.Clock.wall())
+    let rec = Record {
+        name: run_name,
+        recipe: "",
+        mode: "",
+        pid: 0,
+        container: "",
+        engine: "",
+        host,
+        port,
+        started_at,
+        log: "",
+        image: "",
+        image_digest: "",
+        foreign: true,
+        server_engine: "openai",
+        scheme,
+        model: strip_ctl_bytes(model.trim()),
+    }
+    if save_record(rec) is .Err(e) {
+        return .Err(e)
+    }
+    .Ok(rec)
+}
+
+pub fn exit_ok(status: std.sys.Exit) -> bool {
+    match status {
+        .Code { code } => code == 0,
+        .Signal { .. } => false,
+        .Unknown => false,
+    }
+}
+
+pub fn sh_quote(s: str) -> Result<str, str> {
+    for i in 0..s.len() {
+        if s.byte(i) == 0 {
+            return .Err("shell argument contains NUL byte")
+        }
+    }
+    let escaped = s.replace("'", "'\\''")
+    .Ok("'$escaped'")
+}
+
+pub fn run_command_vec(argv: [str], timeout_ns: u64) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    if argv.len() == 0 {
+        return .Err("command argv is empty")
+    }
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() {
+        std.sys.arg(mut cmd, argv[i])
+    }
+    std.sys.timeout(mut cmd, timeout_ns)
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => return .Err("run '${argv[0]}': ${std.text.show(e)}"),
+    }
+    .Ok(out)
+}
+
+/// Starts a recipe plan in container mode (`<engine> run -d`) or host mode
+/// (detached via `/bin/sh -c` with strictly quoted arguments and output in `serve.log`).
+pub fn start_run(
+    plan: bernie.recipe.Plan,
+    opts: StartOptions,
+) -> Result<Record, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if validate_run_name(plan.name) is .Err(e) {
+        return .Err(e)
+    }
+    let dir = run_dir(plan.name)
+    bernie.support.paths.ensure_dir(dir) catch {
+        e => return .Err("create run dir '$dir': ${std.text.show(e)}"),
+    }
+    let log_path = std.path.join(dir, "serve.log")
+    let started_at = std.time.format_rfc3339(std.sys.Clock.wall())
+
+    if plan.mode == bernie.recipe.MODE_CONTAINER {
+        let eng = match validate_container_engine(opts.engine) {
+            .Ok(e) => e,
+            .Err(e) => return .Err(e),
+        }
+        let argv = match container_command(plan, eng) {
+            .Ok(a) => a,
+            .Err(e) => return .Err(e),
+        }
+        let (hf_home, _hf_src) = bernie.models.resolve_hf_home()
+        if hf_home.starts_with("/") && !hf_home.contains(":") && (std.sys.Fs.exists(hf_home) catch { _ => false }) {
+            let injected: Vec<str> = []
+            let inserted = false
+            for i in 0..argv.len() {
+                injected.push(argv[i].clone())
+                if !inserted && argv[i] == "label=disable" {
+                    injected.push("-v")
+                    injected.push("${hf_home}:/root/.cache/huggingface")
+                    inserted = true
+                }
+            }
+            argv = injected
+        }
+        let out = match run_command_vec(argv.view_of(), 60_000_000_000) {
+            .Ok(o) => o,
+            .Err(e) => return .Err(e),
+        }
+        if out.timed_out || !exit_ok(out.status) {
+            return .Err("$eng run failed: ${bernie.support.redact.scrub_text(out.stderr.trim())}")
+        }
+        let rec = Record {
+            name: plan.name.clone(),
+            recipe: plan.recipe.clone(),
+            mode: bernie.recipe.MODE_CONTAINER,
+            pid: 0,
+            container: container_name(plan.name),
+            engine: eng,
+            host: "127.0.0.1",
+            port: plan.port,
+            started_at,
+            log: "",
+            image: plan.image.clone(),
+            image_digest: plan.image_digest.clone(),
+            foreign: false,
+            server_engine: plan.engine.clone(),
+            scheme: "http",
+            model: plan.model.clone(),
+        }
+        if save_record(rec) is .Err(e) {
+            return .Err(e)
+        }
+        return .Ok(rec)
+    }
+
+    let eff_venv = resolve_venv(opts.venv)
+    let (argv, env_entries) = match host_command(plan, eff_venv) {
+        .Ok(res) => res,
+        .Err(e) => return .Err(e),
+    }
+    let q_dir = match sh_quote(dir) {
+        .Ok(q) => q,
+        .Err(e) => return .Err(e),
+    }
+    let q_log = match sh_quote(log_path) {
+        .Ok(q) => q,
+        .Err(e) => return .Err(e),
+    }
+    let parts: Vec<str> = []
+    if env_entries.len() > 0 {
+        parts.push("env")
+        parts.push("--")
+        for i in 0..env_entries.len() {
+            let q = match sh_quote(env_entries[i]) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            parts.push(q)
+        }
+    }
+    for i in 0..argv.len() {
+        let q = match sh_quote(argv[i]) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        parts.push(q)
+    }
+    let cmd_str = std.text.join(parts, " ")
+    let script = "cd $q_dir && nohup -- $cmd_str >$q_log 2>&1 </dev/null & echo $$!"
+    let sh_argv: Vec<str> = ["/bin/sh", "-c", script]
+    let out = match run_command_vec(sh_argv.view_of(), 15_000_000_000) {
+        .Ok(o) => o,
+        .Err(e) => return .Err(e),
+    }
+    if out.timed_out || !exit_ok(out.status) {
+        return .Err("start host run '${plan.name}' failed: ${bernie.support.redact.scrub_text(out.stderr.trim())}")
+    }
+    let pid_text = out.stdout.trim()
+    let pid = std.num.parse_u64(pid_text) catch {
+        _ => return .Err("start host run '${plan.name}': invalid pid '$pid_text'"),
+    }
+    if pid == 0 {
+        return .Err("start host run '${plan.name}': launcher returned pid 0")
+    }
+    let rec = Record {
+        name: plan.name.clone(),
+        recipe: plan.recipe.clone(),
+        mode: bernie.recipe.MODE_HOST,
+        pid,
+        container: "",
+        engine: "",
+        host: "127.0.0.1",
+        port: plan.port,
+        started_at,
+        log: log_path,
+        image: "",
+        image_digest: "",
+        foreign: false,
+        server_engine: plan.engine.clone(),
+        scheme: "http",
+        model: plan.model.clone(),
+    }
+    if save_record(rec) is .Err(e) {
+        return .Err(e)
+    }
+    .Ok(rec)
+}
+
+/// Stops a run. Foreign runs are only forgotten (never stopped).
+/// Container runs call `<engine> stop -t 20 -- <container>` and `rm -f -- <container>`.
+/// Host runs send `kill -TERM -- <pid>`. Never calls `sudo`.
+pub fn stop_run(name: str) -> Result<Record, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let rec = match read_record(name) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    if rec.foreign {
+        if forget_run(name) is .Err(e) {
+            return .Err(e)
+        }
+        return .Ok(rec)
+    }
+    if rec.mode == bernie.recipe.MODE_CONTAINER {
+        let eng = match validate_container_engine(rec.engine) {
+            .Ok(e) => e,
+            .Err(e) => return .Err(e),
+        }
+        if !is_safe_container_name(rec.container) {
+            return .Err("run '$name' has invalid container name '${rec.container}'")
+        }
+        let stop_argv: Vec<str> = [eng.clone(), "stop", "-t", "$STOP_TIMEOUT_S", "--", rec.container.clone()]
+        let out = match run_command_vec(stop_argv.view_of(), 30_000_000_000) {
+            .Ok(o) => o,
+            .Err(e) => return .Err(e),
+        }
+        let err_low = std.text.ascii_lower_str(out.stderr)
+        if (out.timed_out || !exit_ok(out.status)) && !err_low.contains("no such container") {
+            return .Err("$eng stop ${rec.container} failed: ${out.stderr.trim()}")
+        }
+        let rm_argv: Vec<str> = [eng, "rm", "-f", "--", rec.container.clone()]
+        let _ = run_command_vec(rm_argv.view_of(), 15_000_000_000)
+        return .Ok(rec)
+    }
+    if rec.pid > 0 {
+        let cmdline_path = "/proc/${rec.pid}/cmdline"
+        let has_proc = std.sys.Fs.exists(cmdline_path) catch { _ => false }
+        if has_proc {
+            let raw_cmd = std.sys.Fs.read_text(cmdline_path) catch { _ => "" }
+            let low = std.text.ascii_lower_str(raw_cmd)
+            let matches_engine = low.contains("vllm") || low.contains("python") || low.contains("hix2")
+                || low.contains("radiance") || low.contains("strata") || low.contains("tensorfold")
+                || low.contains("llama")
+                || (!rec.server_engine.is_empty() && low.contains(std.text.ascii_lower_str(rec.server_engine)))
+            if !raw_cmd.is_empty() && !matches_engine {
+                return .Err("refusing to signal pid ${rec.pid}: cmdline does not match an inference server")
+            }
+        }
+        let kill_argv: Vec<str> = ["kill", "-TERM", "--", "${rec.pid}"]
+        let out = match run_command_vec(kill_argv.view_of(), 5_000_000_000) {
+            .Ok(o) => o,
+            .Err(e) => return .Err(e),
+        }
+        if out.timed_out || !exit_ok(out.status) {
+            let err_low = std.text.ascii_lower_str(out.stderr)
+            if !err_low.contains("no such process") {
+                return .Err("kill -TERM ${rec.pid} failed: ${bernie.support.redact.scrub_text(out.stderr.trim())}")
+            }
+        }
+    }
+    .Ok(rec)
+}
+
+priv fn last_n_lines(text: str, n: u64) -> str {
+    if text.is_empty() {
+        return ""
+    }
+    let lines = text.lines()
+    if lines.len() == 0 {
+        return ""
+    }
+    let start: u64 = if lines.len() > n { lines.len() - n } else { 0 }
+    let kept: Vec<str> = []
+    for i in start..lines.len() {
+        kept.push(lines[i].clone())
+    }
+    let joined = std.text.join(kept, "\n")
+    if text.ends_with("\n") {
+        "$joined\n"
+    } else {
+        joined
+    }
+}
+
+priv fn read_safe_log_file(run_base: str, candidate: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    let max_log_bytes: u64 = 1_048_576
+    let exists = std.sys.Fs.exists(candidate) catch { _ => false }
+    if !exists {
+        return .Ok(.None)
+    }
+    let resolved_base = std.path.resolve(run_base) catch {
+        std.sys.IoError { .. } => return .Err("resolve run dir failed"),
+    }
+    let resolved_log = std.path.resolve(candidate) catch {
+        std.sys.IoError { .. } => return .Err("resolve log path failed"),
+    }
+    let prefix = if resolved_base == "/" { "/" } else { "$resolved_base/" }
+    if !resolved_log.starts_with(prefix) {
+        return .Err("refusing to read log path outside run directory")
+    }
+    let st = std.sys.Fs.lstat(candidate) catch {
+        std.sys.IoError { .. } => return .Err("lstat log path failed"),
+    }
+    if st.kind != .File {
+        return .Err("refusing to read non-regular or symlinked log file")
+    }
+    let bounded = std.sys.Fs.read_regular_bounded_nofollow(candidate, max_log_bytes) catch {
+        std.sys.IoError { .. } => return .Err("read log file failed or exceeds 1 MiB limit"),
+    }
+    let text = std.text.from_utf8_lossy(bounded.view_of())
+    .Ok(.Some(text))
+}
+
+/// Returns the last `lines` lines of a run's log from `serve.log` if present,
+/// otherwise falls back to `<engine> logs --tail <n> -- <container>`.
+pub fn tail_logs(name: str, lines: u64) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if validate_run_name(name) is .Err(e) {
+        return .Err(e)
+    }
+    let n: u64 = if lines == 0 {
+        200
+    } else if lines > MAX_TAIL_LINES {
+        MAX_TAIL_LINES
+    } else {
+        lines
+    }
+    let rec_res = read_record(name)
+    let base_dir = run_dir(name)
+    let fallback_log = std.path.join(base_dir, "serve.log")
+    if rec_res is .Ok(rec) {
+        if !rec.log.is_empty() {
+            match read_safe_log_file(base_dir, rec.log) {
+                .Ok(.Some(text)) => return .Ok(last_n_lines(text, n)),
+                .Ok(.None) => (),
+                .Err(e) => return .Err(e),
+            }
+        }
+    }
+    match read_safe_log_file(base_dir, fallback_log) {
+        .Ok(.Some(text)) => return .Ok(last_n_lines(text, n)),
+        .Ok(.None) => (),
+        .Err(e) => return .Err(e),
+    }
+    match rec_res {
+        .Ok(rec) => {
+            if rec.mode == bernie.recipe.MODE_CONTAINER && !rec.container.is_empty() {
+                let eng = match validate_container_engine(rec.engine) {
+                    .Ok(e) => e,
+                    .Err(e) => return .Err(e),
+                }
+                if !is_safe_container_name(rec.container) {
+                    return .Err("run '$name' has invalid container name '${rec.container}'")
+                }
+                let argv: Vec<str> = [eng.clone(), "logs", "--tail", "$n", "--", rec.container.clone()]
+                let out = match run_command_vec(argv.view_of(), 15_000_000_000) {
+                    .Ok(o) => o,
+                    .Err(e) => return .Err(e),
+                }
+                if out.timed_out || !exit_ok(out.status) {
+                    return .Err("$eng logs ${rec.container} failed: ${bernie.support.redact.scrub_text(out.stderr.trim())}")
+                }
+                let combined = if out.stdout.is_empty() {
+                    out.stderr
+                } else if out.stderr.is_empty() {
+                    out.stdout
+                } else {
+                    "${out.stdout}${out.stderr}"
+                }
+                return .Ok(last_n_lines(combined, n))
+            }
+            if rec.foreign {
+                return .Err("run '$name' is attached and has no local log")
+            }
+            .Err("no log file found for run '$name'")
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn build_chat_payload(model: str, prompt: str, max_tokens: u64) -> str {
+    let prompt_json = std.json.encode(prompt)
+    if model.is_empty() {
+        "{\"messages\":[{\"role\":\"user\",\"content\":$prompt_json}],\"max_tokens\":$max_tokens,\"stream\":true,\"stream_options\":{\"include_usage\":true}}"
+    } else {
+        let model_json = std.json.encode(model)
+        "{\"model\":$model_json,\"messages\":[{\"role\":\"user\",\"content\":$prompt_json}],\"max_tokens\":$max_tokens,\"stream\":true,\"stream_options\":{\"include_usage\":true}}"
+    }
+}
+
+/// Sends a minimal streaming completion (`2+2`) via `bernie.httpstream` to verify a server answers.
+pub fn smoke_test(
+    url: str,
+    model: str,
+) -> Result<SmokeResult, str> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let (_scheme, _host, _port, base) = match validate_http_url(url) {
+        .Ok(parts) => parts,
+        .Err(e) => return .Err(e),
+    }
+    let clean_model = strip_ctl_bytes(model.trim())
+    let payload = build_chat_payload(clean_model, "What is 2+2? Reply with just the number.", 32)
+    let sr = bernie.httpstream.post_chat_stream(base, "/v1/chat/completions", payload, 30, 262_144)
+    let reply = if sr.text.is_empty() { sr.reasoning.clone() } else { sr.text.clone() }
+    let has_four = reply.contains("4")
+    let check_msg = if !sr.ok {
+        "request failed"
+    } else if has_four {
+        "2+2=4 confirmed"
+    } else {
+        "expected '4' in reply"
+    }
+    .Ok(SmokeResult {
+        ok: sr.ok && has_four,
+        url: base,
+        model: clean_model,
+        latency_ms: sr.latency_ms.to_u64(),
+        ttft_ms: sr.ttft_ms,
+        output_tokens: sr.completion_tokens,
+        tok_s: sr.decode_tok_s,
+        check: check_msg.clone(),
+        reply,
+        error: sr.error,
+    })
+}
+
+/// Sends one streaming chat completion request via `bernie.httpstream` (never puts prompt on argv).
+/// Rejects empty or >8192-byte prompts, invalid URLs, non-http(s) schemes, and control bytes.
+pub fn chat_once(
+    url: str,
+    model: str,
+    prompt: str,
+    max_tokens: u64,
+) -> Result<ChatResult, str> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let (_scheme, _host, _port, base) = match validate_http_url(url) {
+        .Ok(parts) => parts,
+        .Err(e) => return .Err(e),
+    }
+    if prompt.trim().is_empty() {
+        return .Err("prompt is empty")
+    }
+    if prompt.len() > MAX_CHAT_PROMPT_BYTES {
+        return .Err("prompt exceeds $MAX_CHAT_PROMPT_BYTES bytes")
+    }
+    let clean_model = strip_ctl_bytes(model.trim())
+    let mt: u64 = if max_tokens == 0 {
+        512
+    } else if max_tokens > 4096 {
+        4096
+    } else {
+        max_tokens
+    }
+    let payload = build_chat_payload(clean_model, prompt, mt)
+    let sr = bernie.httpstream.post_chat_stream(base, "/v1/chat/completions", payload, 60, 262_144)
+    .Ok(ChatResult {
+        ok: sr.ok,
+        url: base,
+        model: clean_model,
+        text: sr.text,
+        reasoning: sr.reasoning,
+        prompt_tokens: sr.prompt_tokens,
+        completion_tokens: sr.completion_tokens,
+        latency_ms: sr.latency_ms.to_u64(),
+        ttft_ms: sr.ttft_ms,
+        tok_s: sr.decode_tok_s,
+        error: sr.error,
+    })
+}
+
+/// Streams a chat completion request live onto `out_fd` as chunked HTTP/1.1 SSE frames.
+pub fn chat_stream_to_fd(
+    url: str,
+    model: str,
+    prompt: str,
+    max_tokens: u64,
+    out_fd: std.os.Fd,
+) -> Result<ChatResult, str> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let (_scheme, _host, _port, base) = match validate_http_url(url) {
+        .Ok(parts) => parts,
+        .Err(e) => return .Err(e),
+    }
+    if prompt.trim().is_empty() {
+        return .Err("prompt is empty")
+    }
+    if prompt.len() > MAX_CHAT_PROMPT_BYTES {
+        return .Err("prompt exceeds $MAX_CHAT_PROMPT_BYTES bytes")
+    }
+    let clean_model = strip_ctl_bytes(model.trim())
+    let mt: u64 = if max_tokens == 0 {
+        512
+    } else if max_tokens > 4096 {
+        4096
+    } else {
+        max_tokens
+    }
+    let payload = build_chat_payload(clean_model, prompt, mt)
+    let sr = bernie.httpstream.post_chat_stream_to_fd(base, "/v1/chat/completions", payload, 60, 262_144, out_fd)
+    .Ok(ChatResult {
+        ok: sr.ok,
+        url: base,
+        model: clean_model,
+        text: sr.text,
+        reasoning: sr.reasoning,
+        prompt_tokens: sr.prompt_tokens,
+        completion_tokens: sr.completion_tokens,
+        latency_ms: sr.latency_ms.to_u64(),
+        ttft_ms: sr.ttft_ms,
+        tok_s: sr.decode_tok_s,
+        error: sr.error,
+    })
+}

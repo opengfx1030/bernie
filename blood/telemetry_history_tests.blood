@@ -1,0 +1,304 @@
+/// Unit tests for `bernie.history`.
+namespace bernie.history.tests
+
+priv fn sample_card(hip: u64, busy: f64, temp: f64, power: f64, vram: u64) -> bernie.machine.GpuSample {
+    bernie.machine.GpuSample {
+        hip_index: hip,
+        busy_pct: busy,
+        temp_c: temp,
+        power_w: power,
+        power_cap_w: 200.0,
+        vram_used: vram,
+        vram_total: 32_000_000_000,
+    }
+}
+
+test "new_ring zero capacity defaults and record_sample evicts oldest" {
+    let def = bernie.history.new_ring(0)
+    assert def.capacity == bernie.history.DEFAULT_CAPACITY
+    assert def.samples.len() == 0
+    assert def.last_ts_ms == 0
+
+    let ring = bernie.history.new_ring(3)
+    for i in 0u64..5u64 {
+        let ts: i64 = 10_000 + std.u64.to_i64(i) * bernie.history.STEP_MS
+        let cards: Vec<bernie.machine.GpuSample> = [sample_card(0, std.u64.to_f64(i * 10), 60.0, 100.0, i + 1)]
+        bernie.history.record_sample(mut ring, ts, cards.view_of())
+    }
+    assert ring.samples.len() == 3
+    if ring.samples.get_view(0) is .Some(s0) {
+        assert s0.ts_ms == 14_000
+    } else {
+        assert false
+    }
+    if ring.samples.get_view(2) is .Some(s2) {
+        assert s2.ts_ms == 18_000
+    } else {
+        assert false
+    }
+    assert ring.last_ts_ms == 18_000
+}
+
+test "record_sample enforces 2s cadence deduplication" {
+    let ring = bernie.history.new_ring(10)
+    let cards: Vec<bernie.machine.GpuSample> = [sample_card(0, 50.0, 65.0, 120.0, 1024)]
+    bernie.history.record_sample(mut ring, 10_000, cards.view_of())
+    bernie.history.record_sample(mut ring, 10_500, cards.view_of())
+    bernie.history.record_sample(mut ring, 11_999, cards.view_of())
+    bernie.history.record_sample(mut ring, 12_000, cards.view_of())
+    bernie.history.record_sample(mut ring, 13_999, cards.view_of())
+    bernie.history.record_sample(mut ring, 14_000, cards.view_of())
+    assert ring.samples.len() == 3
+    assert ring.last_ts_ms == 14_000
+}
+
+test "render_window_json filters windows, normalizes empty, and rejects invalid" {
+    let ring = bernie.history.new_ring(10)
+    let now_ms: i64 = 5_000_000
+    let c_old: Vec<bernie.machine.GpuSample> = [sample_card(2, 10.0, 50.0, 80.0, 100)]
+    let c_mid: Vec<bernie.machine.GpuSample> = [sample_card(0, 20.0, 55.0, 90.0, 200)]
+    let c_new: Vec<bernie.machine.GpuSample> = [sample_card(2, 30.0, 60.0, 100.0, 300), sample_card(0, 40.0, 65.0, 110.0, 400)]
+    // 40m ago (only in 1h)
+    bernie.history.record_sample(mut ring, now_ms - 2_400_000, c_old.view_of())
+    // 10m ago (in 15m and 1h)
+    bernie.history.record_sample(mut ring, now_ms - 600_000, c_mid.view_of())
+    // 1m ago (in 5m, 15m, 1h)
+    bernie.history.record_sample(mut ring, now_ms - 60_000, c_new.view_of())
+
+    let .Ok(j_5m) = bernie.history.render_window_json(ring, now_ms, "5m") else {
+        assert false
+        return
+    }
+    let doc_5m = std.json.Doc.parse(j_5m) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    let r5 = doc_5m.root()
+    let .Some(w5) = r5.get("window") else {
+        assert false
+        return
+    }
+    assert w5.as_str() == .Some("5m")
+    let .Some(p5) = r5.get("points") else {
+        assert false
+        return
+    }
+    assert p5.as_u64() == .Some(1)
+    let .Some(i5) = r5.get("interval_s") else {
+        assert false
+        return
+    }
+    assert i5.as_u64() == .Some(2)
+    // Series sorted by hip_index: 0 then 2.
+    let .Some(s5) = r5.get("series") else {
+        assert false
+        return
+    }
+    let .Some(s5_0) = s5.at(0) else {
+        assert false
+        return
+    }
+    let .Some(h5_0) = s5_0.get("hip_index") else {
+        assert false
+        return
+    }
+    assert h5_0.as_u64() == .Some(0)
+    let .Some(s5_1) = s5.at(1) else {
+        assert false
+        return
+    }
+    let .Some(h5_1) = s5_1.get("hip_index") else {
+        assert false
+        return
+    }
+    assert h5_1.as_u64() == .Some(2)
+
+    let .Ok(j_def) = bernie.history.render_window_json(ring, now_ms, "") else {
+        assert false
+        return
+    }
+    let doc_def = std.json.Doc.parse(j_def) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    let rd = doc_def.root()
+    let .Some(wd) = rd.get("window") else {
+        assert false
+        return
+    }
+    assert wd.as_str() == .Some("15m")
+    let .Some(pd) = rd.get("points") else {
+        assert false
+        return
+    }
+    assert pd.as_u64() == .Some(2)
+    // In the first of the 2 points, card 2 is absent -> temp_c null, busy 0.0, vram 0.
+    let .Some(sd) = rd.get("series") else {
+        assert false
+        return
+    }
+    let .Some(c2) = sd.at(1) else {
+        assert false
+        return
+    }
+    let .Some(c2_temp) = c2.get("temp_c") else {
+        assert false
+        return
+    }
+    let .Some(c2_temp0) = c2_temp.at(0) else {
+        assert false
+        return
+    }
+    assert c2_temp0.is_null()
+    let .Some(c2_vram) = c2.get("vram_used") else {
+        assert false
+        return
+    }
+    let .Some(c2_vram0) = c2_vram.at(0) else {
+        assert false
+        return
+    }
+    assert c2_vram0.as_u64() == .Some(0)
+    let .Some(c2_sclk) = c2.get("sclk_mhz") else {
+        assert false
+        return
+    }
+    let .Some(c2_sclk1) = c2_sclk.at(1) else {
+        assert false
+        return
+    }
+    assert c2_sclk1.is_null()
+    let .Some(c2_mclk) = c2.get("mclk_mhz") else {
+        assert false
+        return
+    }
+    let .Some(c2_mclk1) = c2_mclk.at(1) else {
+        assert false
+        return
+    }
+    assert c2_mclk1.is_null()
+
+    let .Ok(j_1h) = bernie.history.render_window_json(ring, now_ms, "1h") else {
+        assert false
+        return
+    }
+    let doc_1h = std.json.Doc.parse(j_1h) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    let .Some(p1h) = doc_1h.root().get("points") else {
+        assert false
+        return
+    }
+    assert p1h.as_u64() == .Some(3)
+
+    let bad = bernie.history.render_window_json(ring, now_ms, "2h")
+    assert bad.is_err()
+    assert bernie.history.render_window_json(ring, now_ms, "10m").is_err()
+}
+
+test "render_window_json downsamples above 240 points" {
+    let ring = bernie.history.new_ring(900)
+    let base: i64 = 10_000_000
+    for i in 0u64..500u64 {
+        let ts = base + std.u64.to_i64(i) * bernie.history.STEP_MS
+        let cards: Vec<bernie.machine.GpuSample> = [sample_card(0, 50.0, 62.5, 150.0, 2048)]
+        bernie.history.record_sample(mut ring, ts, cards.view_of())
+    }
+    let now_ms = base + 500 * bernie.history.STEP_MS
+    let .Ok(json) = bernie.history.render_window_json(ring, now_ms, "1h") else {
+        assert false
+        return
+    }
+    let doc = std.json.Doc.parse(json) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    let r = doc.root()
+    let .Some(pn) = r.get("points") else {
+        assert false
+        return
+    }
+    let pts = pn.as_u64() ?? 0
+    let .Some(iv) = r.get("interval_s") else {
+        assert false
+        return
+    }
+    let interval_s = iv.as_u64() ?? 0
+    // stride = ceil(500 / 240) = 3 -> 167 points, interval_s = 6.
+    assert pts == 167
+    assert pts <= bernie.history.MAX_SERIES_POINTS
+    assert interval_s == 6
+}
+
+test "render_window_json emits null for NaN and Inf floats" {
+    let ring = bernie.history.new_ring(10)
+    let cards: Vec<bernie.machine.GpuSample> = [
+        sample_card(0, std.f64.NAN, std.f64.INFINITY, std.f64.NEG_INFINITY, 4096),
+    ]
+    bernie.history.record_sample(mut ring, 100_000, cards.view_of())
+    let .Ok(json) = bernie.history.render_window_json(ring, 100_000, "5m") else {
+        assert false
+        return
+    }
+    let doc = std.json.Doc.parse(json) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    let .Some(ser) = doc.root().get("series") else {
+        assert false
+        return
+    }
+    let .Some(s0) = ser.at(0) else {
+        assert false
+        return
+    }
+    let .Some(busy) = s0.get("busy_pct") else {
+        assert false
+        return
+    }
+    let .Some(b0) = busy.at(0) else {
+        assert false
+        return
+    }
+    assert b0.is_null()
+    let .Some(temp) = s0.get("temp_c") else {
+        assert false
+        return
+    }
+    let .Some(t0) = temp.at(0) else {
+        assert false
+        return
+    }
+    assert t0.is_null()
+    let .Some(power) = s0.get("power_w") else {
+        assert false
+        return
+    }
+    let .Some(p0) = power.at(0) else {
+        assert false
+        return
+    }
+    assert p0.is_null()
+    let .Some(vram) = s0.get("vram_used") else {
+        assert false
+        return
+    }
+    let .Some(v0) = vram.at(0) else {
+        assert false
+        return
+    }
+    assert v0.as_u64() == .Some(4096)
+    assert !json.contains("NaN")
+    assert !json.contains("Infinity")
+}

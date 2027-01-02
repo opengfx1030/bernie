@@ -1,0 +1,1327 @@
+/// Parsing for schema-2 YAML recipes, legacy community `.env` bundles, and community catalog dirs.
+namespace bernie.recipe
+
+priv fn path_basename(p: str) -> str {
+    let last: i64 = -1
+    for i in 0..p.len() {
+        let b = p.byte(i)
+        if b == '/' || b == '\\' {
+            last = i.to_i64()
+        }
+    }
+    if last < 0 { p.clone() } else { p[(last + 1).to_u64()..p.len()].clone() }
+}
+
+priv fn strip_recipe_suffix(name: str) -> str {
+    if name.ends_with(".recipe.yaml") { return name[0..name.len() - 12].clone() }
+    if name.ends_with(".recipe.yml") { return name[0..name.len() - 11].clone() }
+    if name.ends_with(".yaml") { return name[0..name.len() - 5].clone() }
+    if name.ends_with(".yml") { return name[0..name.len() - 4].clone() }
+    if name.ends_with(".env") { return name[0..name.len() - 4].clone() }
+    name.clone()
+}
+
+priv fn sanitize_id(raw: str) -> str {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    let out: str = ""
+    let prev_dash = false
+    for i in 0..lower.len() {
+        let b = lower.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+        if ok && b < 128 {
+            std.text.push_byte(mut out, b)
+            prev_dash = false
+        } else if !prev_dash && !out.is_empty() {
+            out.push("-")
+            prev_dash = true
+        }
+    }
+    let start: u64 = 0
+    while start < out.len() && out.byte(start) == '-' { start += 1 }
+    let end: u64 = out.len()
+    while end > start && out.byte(end - 1) == '-' { end -= 1 }
+    let cleaned = out[start..end].clone()
+    if cleaned.is_empty() { "recipe" } else { cleaned }
+}
+
+priv fn is_var_char(b: u8, first: bool) -> bool {
+    let alpha = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+    if first { alpha } else { alpha || (b >= '0' && b <= '9') }
+}
+
+priv fn is_valid_var_name(s: str) -> bool {
+    if s.is_empty() || !is_var_char(s.byte(0), true) {
+        return false
+    }
+    for i in 1..s.len() {
+        if !is_var_char(s.byte(i), false) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn y_get(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> Option<yaml.NodeId> {
+    let .Some(raw) = doc.get(map_id, key) else { return .None }
+    doc.resolve(raw)
+}
+
+priv fn y_str(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> str {
+    let .Some(id) = y_get(doc, map_id, key) else { return "" }
+    if doc.is_null(id) { return "" }
+    doc.as_str(id) ?? ""
+}
+
+priv fn y_bool(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> Option<bool> {
+    let .Some(id) = y_get(doc, map_id, key) else { return .None }
+    if doc.is_null(id) { return .None }
+    doc.as_bool(id)
+}
+
+priv fn y_u64(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> Option<u64> {
+    let .Some(id) = y_get(doc, map_id, key) else { return .None }
+    if doc.is_null(id) { return .None }
+    if doc.as_u64(id) is .Some(u) { return .Some(u) }
+    if doc.as_str(id) is .Some(s) {
+        return try { .Some(std.num.parse_u64(s.trim())?) } catch { _ => .None }
+    }
+    .None
+}
+
+priv fn y_i64(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> Option<i64> {
+    let .Some(id) = y_get(doc, map_id, key) else { return .None }
+    if doc.is_null(id) { return .None }
+    if doc.as_i64(id) is .Some(v) { return .Some(v) }
+    if doc.as_str(id) is .Some(s) {
+        return try { .Some(std.num.parse_i64(s.trim())?) } catch { _ => .None }
+    }
+    .None
+}
+
+priv fn y_f64(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> Option<f64> {
+    let .Some(id) = y_get(doc, map_id, key) else { return .None }
+    if doc.is_null(id) { return .None }
+    if doc.as_f64(id) is .Some(f) { return .Some(f) }
+    if doc.as_u64(id) is .Some(u) { return .Some(u.to_f64()) }
+    if doc.as_i64(id) is .Some(i) { return .Some(i.to_f64()) }
+    if doc.as_str(id) is .Some(s) {
+        return try { .Some(std.num.parse_f64(s.trim())?) } catch { _ => .None }
+    }
+    .None
+}
+
+priv fn y_str_seq(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(seq_id) = y_get(doc, map_id, key) else { return out }
+    if doc.kind(seq_id) != .Seq { return out }
+    let n = doc.child_count(seq_id)
+    for i in 0..n {
+        if doc.at(seq_id, i) is .Some(raw) {
+            if doc.resolve(raw) is .Some(item) {
+                if doc.as_str(item) is .Some(s) {
+                    out.push(s.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn y_scalar_to_str(doc: yaml.Doc, raw_id: yaml.NodeId) -> str {
+    let .Some(id) = doc.resolve(raw_id) else { return "" }
+    if doc.is_null(id) { return NULL_SENTINEL.clone() }
+    match doc.kind(id) {
+        .Scalar => doc.as_str(id) ?? "",
+        .Seq => {
+            let items: Vec<str> = []
+            for i in 0..doc.child_count(id) {
+                if doc.at(id, i) is .Some(c) {
+                    items.push(y_scalar_to_str(doc, c))
+                }
+            }
+            let joined = std.text.join(items, ",")
+            "[$joined]"
+        }
+        _ => "",
+    }
+}
+
+priv fn y_str_map(doc: yaml.Doc, map_id: yaml.NodeId) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if doc.kind(map_id) != .Map { return out }
+    let cur = doc.first_child(map_id)
+    while cur is .Some(k_id) {
+        let .Some(v_id) = doc.next_child(map_id, k_id) else { break }
+        if doc.as_str(k_id) is .Some(k) {
+            out.insert(k.clone(), y_scalar_to_str(doc, v_id))
+        }
+        cur = doc.next_child(map_id, v_id)
+    }
+    out
+}
+
+priv fn parse_cold_prefill(doc: yaml.Doc, rc_id: yaml.NodeId) -> Vec<ColdPrefillPoint> {
+    let out: Vec<ColdPrefillPoint> = []
+    let .Some(seq_id) = y_get(doc, rc_id, "cold_prefill") else { return out }
+    if doc.kind(seq_id) != .Seq { return out }
+    for i in 0..doc.child_count(seq_id) {
+        let .Some(raw) = doc.at(seq_id, i) else { continue }
+        let .Some(id) = doc.resolve(raw) else { continue }
+        if doc.kind(id) != .Map { continue }
+        let prompt_tok = y_u64(doc, id, "prompt_tok") ?? (y_u64(doc, id, "prompt_tokens") ?? 0)
+        let eff_pf = y_f64(doc, id, "eff_pf_tok_s") ?? (y_f64(doc, id, "tok_s") ?? 0.0)
+        let ttft_s = y_f64(doc, id, "ttft_s") ?? (match y_f64(doc, id, "ttft_ms") {
+            .Some(ms) => ms / 1000.0,
+            .None => 0.0,
+        })
+        out.push(ColdPrefillPoint {
+            tier: y_str(doc, id, "tier"),
+            prompt_tok,
+            eff_pf_tok_s: eff_pf,
+            ttft_s,
+            dec_tok_s: y_f64(doc, id, "dec_tok_s") ?? 0.0,
+            needle: y_str(doc, id, "needle"),
+        })
+    }
+    out
+}
+
+priv fn parse_decode_cell_rate(doc: yaml.Doc, parent: yaml.NodeId, key: str) -> f64 {
+    let .Some(cell_id) = y_get(doc, parent, key) else { return 0.0 }
+    if doc.kind(cell_id) != .Map { return 0.0 }
+    y_f64(doc, cell_id, "dec_tok_s") ?? (y_f64(doc, cell_id, "tok_s") ?? 0.0)
+}
+
+priv fn parse_receipt(doc: yaml.Doc, id: yaml.NodeId) -> Receipt {
+    let rc = Receipt { gates: empty_gates(), cold_prefill: [] }
+    rc.date = y_str(doc, id, "date")
+    rc.stage = y_str(doc, id, "stage")
+    rc.mode = y_str(doc, id, "mode")
+    rc.engine_commit = y_str(doc, id, "engine_commit")
+    rc.image_digest = y_str(doc, id, "image_digest")
+    rc.notes = y_str(doc, id, "notes")
+    rc.power_cap_w = y_f64(doc, id, "power_cap_w") ?? 0.0
+    rc.max_seqs = y_u64(doc, id, "max_seqs") ?? 0
+    rc.kv_dtype = y_str(doc, id, "kv_dtype")
+    rc.speculator = y_str(doc, id, "speculator")
+    rc.host = y_str(doc, id, "host")
+    rc.gpu = y_str(doc, id, "host_gpu")
+    if rc.gpu.is_empty() { rc.gpu = y_str(doc, id, "gpu") }
+    rc.arch = y_str(doc, id, "arch")
+    rc.gpus = y_u64(doc, id, "gpus") ?? 0
+
+    if y_get(doc, id, "envelope") is .Some(env_id) {
+        if doc.kind(env_id) == .Map {
+            if y_f64(doc, env_id, "power_cap_w") is .Some(pw) { rc.power_cap_w = pw }
+            if y_u64(doc, env_id, "max_seqs") is .Some(ms) { rc.max_seqs = ms }
+            if y_u64(doc, env_id, "max_seq_len") is .Some(ml) { rc.max_seq_len = ml }
+            let kv = y_str(doc, env_id, "kv_dtype")
+            if !kv.is_empty() { rc.kv_dtype = kv }
+            let sp = y_str(doc, env_id, "speculator")
+            if !sp.is_empty() { rc.speculator = sp }
+            let hs = y_str(doc, env_id, "host")
+            if !hs.is_empty() { rc.host = hs }
+            let gp = y_str(doc, env_id, "gpu")
+            if !gp.is_empty() { rc.gpu = gp }
+            let ar = y_str(doc, env_id, "arch")
+            if !ar.is_empty() { rc.arch = ar }
+            if y_u64(doc, env_id, "gpus") is .Some(gn) { rc.gpus = gn }
+        }
+    }
+    if y_get(doc, id, "gates") is .Some(g_id) {
+        if doc.kind(g_id) == .Map {
+            rc.gates = ReceiptGates {
+                loopback_only: y_bool(doc, g_id, "loopback_only"),
+                clean_flags: y_bool(doc, g_id, "clean_flags"),
+                kfd_evicted_ms_delta: y_i64(doc, g_id, "kfd_evicted_ms_delta"),
+                cached_tokens_cold: y_i64(doc, g_id, "cached_tokens_cold"),
+                zero_rocm_maps: y_bool(doc, g_id, "zero_rocm_maps"),
+                zero_nans: y_bool(doc, g_id, "zero_nans"),
+                needle_all_pass: y_bool(doc, g_id, "needle_all_pass"),
+            }
+        }
+    }
+    rc.cold_prefill = parse_cold_prefill(doc, id)
+    rc.math512_dec_tok_s = y_f64(doc, id, "math512_dec_tok_s") ?? 0.0
+    rc.code512_dec_tok_s = y_f64(doc, id, "code512_dec_tok_s") ?? 0.0
+    if y_get(doc, id, "decode_c1") is .Some(dc_id) {
+        if doc.kind(dc_id) == .Map {
+            let m = parse_decode_cell_rate(doc, dc_id, "math512")
+            if m > 0.0 { rc.math512_dec_tok_s = m }
+            let c = parse_decode_cell_rate(doc, dc_id, "code512")
+            if c > 0.0 { rc.code512_dec_tok_s = c }
+        }
+    }
+    rc.concurrent_c4_agg_tok_s = y_f64(doc, id, "concurrent_c4_agg_tok_s") ?? 0.0
+    rc.has_concurrent_c4 = y_bool(doc, id, "has_concurrent_c4") ?? false
+    if y_get(doc, id, "concurrent") is .Some(cc_id) {
+        if doc.kind(cc_id) == .Seq {
+            for i in 0..doc.child_count(cc_id) {
+                let .Some(raw) = doc.at(cc_id, i) else { continue }
+                let .Some(pt) = doc.resolve(raw) else { continue }
+                if doc.kind(pt) != .Map { continue }
+                let lvl = y_u64(doc, pt, "c") ?? (y_u64(doc, pt, "concurrency") ?? 0)
+                let agg = y_f64(doc, pt, "agg_tok_s") ?? 0.0
+                if lvl >= 4 {
+                    rc.has_concurrent_c4 = true
+                }
+                if agg > rc.concurrent_c4_agg_tok_s {
+                    rc.concurrent_c4_agg_tok_s = agg
+                }
+            }
+        }
+    }
+    rc.has_mixed = y_bool(doc, id, "has_mixed") ?? false
+    rc.mixed_stalls_250ms = y_i64(doc, id, "mixed_stalls_250ms")
+    if y_get(doc, id, "mixed") is .Some(mx_id) {
+        if doc.kind(mx_id) == .Map {
+            rc.has_mixed = true
+            if y_i64(doc, mx_id, "stalls_250ms") is .Some(st) {
+                rc.mixed_stalls_250ms = .Some(st)
+            }
+        }
+    }
+    rc
+}
+
+priv fn parse_docker_node(doc: yaml.Doc, dk_id: yaml.NodeId) -> DockerRuntime {
+    let shm = y_str(doc, dk_id, "shm_size")
+    let da = y_str(doc, dk_id, "device_access")
+    DockerRuntime {
+        image: y_str(doc, dk_id, "image"),
+        digest: y_str(doc, dk_id, "digest"),
+        shm_size: if shm.is_empty() { DEFAULT_SHM_SIZE } else { shm },
+        device_access: if da.is_empty() { "auto" } else { da },
+        pull: y_bool(doc, dk_id, "pull") ?? true,
+    }
+}
+
+/// Parses a schema-2 (or compatible schema-1) recipe YAML document.
+/// Supports `model.download_gb` and normalizes `vllm-rdna` -> `vllm`, `llama-cpp` -> `llama.cpp`.
+pub fn parse_v2_yaml(source: str, text: str) -> Result<Recipe, str> {
+    let raw_bytes = std.bytes.of_str(text)
+    let doc = yaml.Doc.parse(raw_bytes.view_of()) catch {
+        e => return .Err("yaml parse error in $source: ${std.text.show(e)}"),
+    }
+    let .Some(root_raw) = doc.root_id() else {
+        return .Err("$source: empty YAML document")
+    }
+    let .Some(root) = doc.resolve(root_raw) else {
+        return .Err("$source: unresolved YAML root")
+    }
+    if doc.kind(root) != .Map {
+        return .Err("$source: recipe root must be a YAML map")
+    }
+
+    let id = y_str(doc, root, "id")
+    if id.is_empty() {
+        id = strip_recipe_suffix(path_basename(source))
+    }
+    let r = empty_recipe(id)
+    r.source = source.clone()
+    r.schema = y_u64(doc, root, "schema") ?? 2
+    r.name = y_str(doc, root, "name")
+    r.description = y_str(doc, root, "description")
+    let st = y_str(doc, root, "status")
+    r.status = if st.is_empty() { "reference" } else { st }
+    r.extends = y_str_seq(doc, root, "extends")
+    r.fragment = r.id.starts_with("_")
+
+    if y_get(doc, root, "engine") is .Some(eng_id) {
+        match doc.kind(eng_id) {
+            .Scalar => {
+                let name = doc.as_str(eng_id) ?? ""
+                r.engine = normalize_engine_name(name)
+                r.engine_pin = EnginePin { name: name.clone() }
+            }
+            .Map => {
+                let name = y_str(doc, eng_id, "name")
+                r.engine = normalize_engine_name(name)
+                r.engine_pin = EnginePin {
+                    name,
+                    repo: y_str(doc, eng_id, "repo"),
+                    git_ref: y_str(doc, eng_id, "ref"),
+                    commit: y_str(doc, eng_id, "commit"),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if y_get(doc, root, "model") is .Some(m_id) {
+        if doc.kind(m_id) == .Map {
+            r.model = Model {
+                source: y_str(doc, m_id, "source"),
+                hf_repo: y_str(doc, m_id, "hf_repo"),
+                revision: y_str(doc, m_id, "revision"),
+                format: y_str(doc, m_id, "format"),
+                served_name: y_str(doc, m_id, "served_name"),
+                max_seq_len: y_u64(doc, m_id, "max_seq_len") ?? 0,
+                download_gb: y_f64(doc, m_id, "download_gb") ?? 0.0,
+            }
+        }
+    }
+
+    if y_get(doc, root, "hardware") is .Some(hw_id) {
+        if doc.kind(hw_id) == .Map {
+            r.hardware = Hardware {
+                arch: y_str_seq(doc, hw_id, "arch"),
+                gpus: y_u64(doc, hw_id, "gpus") ?? 1,
+                min_vram_gib_per_gpu: y_f64(doc, hw_id, "min_vram_gib_per_gpu") ?? 0.0,
+                min_ram_gib: y_f64(doc, hw_id, "min_ram_gib") ?? 0.0,
+                rocm_min: y_str(doc, hw_id, "rocm_min"),
+                topology: y_str(doc, hw_id, "topology"),
+                tested_gpus: y_str_seq(doc, hw_id, "tested_gpus"),
+            }
+        }
+    }
+    if y_get(doc, root, "requires") is .Some(req_id) {
+        if doc.kind(req_id) == .Map {
+            if r.hardware.arch.len() == 0 {
+                r.hardware.arch = y_str_seq(doc, req_id, "arch")
+            }
+            if r.hardware.gpus == 1 {
+                if y_u64(doc, req_id, "gpus") is .Some(g) { r.hardware.gpus = g }
+            }
+            if r.hardware.min_vram_gib_per_gpu == 0.0 {
+                r.hardware.min_vram_gib_per_gpu = y_f64(doc, req_id, "vram_gib") ?? 0.0
+            }
+            if r.hardware.min_ram_gib == 0.0 {
+                r.hardware.min_ram_gib = y_f64(doc, req_id, "ram_gib") ?? 0.0
+            }
+            if r.hardware.rocm_min.is_empty() {
+                r.hardware.rocm_min = y_str(doc, req_id, "rocm_min")
+            }
+            if r.hardware.topology.is_empty() {
+                r.hardware.topology = y_str(doc, req_id, "topology")
+            }
+            if r.model.download_gb == 0.0 {
+                r.model.download_gb = y_f64(doc, req_id, "download_gb") ?? 0.0
+            }
+        }
+    }
+
+    if y_get(doc, root, "runtime") is .Some(rt_id) {
+        if doc.kind(rt_id) == .Map {
+            r.runtime.default_mode = y_str(doc, rt_id, "default_mode")
+            if y_get(doc, rt_id, "docker") is .Some(dk_id) {
+                if doc.kind(dk_id) == .Map {
+                    r.runtime.docker = .Some(parse_docker_node(doc, dk_id))
+                }
+            }
+            if y_get(doc, rt_id, "bare") is .Some(br_id) {
+                if doc.kind(br_id) == .Map {
+                    r.runtime.bare = .Some(BareRuntime {
+                        command: y_str_seq(doc, br_id, "command"),
+                        entrypoint: y_str(doc, br_id, "entrypoint"),
+                        backend: y_str(doc, br_id, "backend"),
+                        requires_venv: y_bool(doc, br_id, "requires_venv") ?? false,
+                    })
+                }
+            }
+        }
+    }
+    if r.runtime.docker.is_none() {
+        if y_get(doc, root, "container") is .Some(c_id) {
+            if doc.kind(c_id) == .Map {
+                r.runtime.docker = .Some(parse_docker_node(doc, c_id))
+            }
+        }
+    }
+    if r.runtime.bare.is_none() {
+        let cmd = y_str_seq(doc, root, "command")
+        let ep = y_str(doc, root, "entrypoint")
+        if cmd.len() > 0 || !ep.is_empty() {
+            r.runtime.bare = .Some(BareRuntime { command: cmd, entrypoint: ep })
+        }
+    }
+
+    if y_get(doc, root, "inputs") is .Some(in_id) {
+        if doc.kind(in_id) == .Map {
+            let cur = doc.first_child(in_id)
+            while cur is .Some(k_id) {
+                let .Some(v_id) = doc.next_child(in_id, k_id) else { break }
+                if doc.as_str(k_id) is .Some(k) {
+                    if doc.resolve(v_id) is .Some(spec_id) {
+                        if doc.kind(spec_id) == .Map {
+                            r.inputs.insert(k.clone(), InputSpec {
+                                description: y_str(doc, spec_id, "description"),
+                                required: y_bool(doc, spec_id, "required") ?? false,
+                                is_path: y_bool(doc, spec_id, "path") ?? (y_bool(doc, spec_id, "is_path") ?? false),
+                                default_val: y_str(doc, spec_id, "default"),
+                            })
+                        }
+                    }
+                }
+                cur = doc.next_child(in_id, v_id)
+            }
+        }
+    }
+
+    if y_get(doc, root, "env") is .Some(env_id) {
+        r.env = y_str_map(doc, env_id)
+    }
+    if y_get(doc, root, "args") is .Some(args_id) {
+        r.args = y_str_map(doc, args_id)
+    }
+
+    if y_get(doc, root, "variants") is .Some(var_id) {
+        if doc.kind(var_id) == .Map {
+            let cur = doc.first_child(var_id)
+            while cur is .Some(k_id) {
+                let .Some(v_id) = doc.next_child(var_id, k_id) else { break }
+                if doc.as_str(k_id) is .Some(k) {
+                    if doc.resolve(v_id) is .Some(spec_id) {
+                        if doc.kind(spec_id) == .Map {
+                            let venv: Map<str, str> = Map.new()
+                            if y_get(doc, spec_id, "env") is .Some(ve) {
+                                venv = y_str_map(doc, ve)
+                            }
+                            let vargs: Map<str, str> = Map.new()
+                            if y_get(doc, spec_id, "args") is .Some(va) {
+                                vargs = y_str_map(doc, va)
+                            }
+                            r.variants.insert(k.clone(), VariantSpec {
+                                description: y_str(doc, spec_id, "description"),
+                                env: venv,
+                                args: vargs,
+                            })
+                        }
+                    }
+                }
+                cur = doc.next_child(var_id, v_id)
+            }
+        }
+    }
+
+    if y_get(doc, root, "receipts") is .Some(rc_seq) {
+        if doc.kind(rc_seq) == .Seq {
+            for i in 0..doc.child_count(rc_seq) {
+                let .Some(raw) = doc.at(rc_seq, i) else { continue }
+                let .Some(rc_id) = doc.resolve(raw) else { continue }
+                if doc.kind(rc_id) == .Map {
+                    r.receipts.push(parse_receipt(doc, rc_id))
+                }
+            }
+        }
+    }
+
+    let has_cmd = match r.runtime.bare {
+        .Some(b) => b.command.len() > 0,
+        .None => false,
+    }
+    if !has_cmd && r.extends.is_empty() {
+        if !r.model.source.is_empty() {
+            if r.args.get_view_str("model") is .Some(v) {
+                if v.to_owned() == r.model.source {
+                    let _ = r.args.remove("model")
+                }
+            }
+        }
+        if !r.model.served_name.is_empty() {
+            if r.args.get_view_str("served-model-name") is .Some(v) {
+                if v.to_owned() == r.model.served_name {
+                    let _ = r.args.remove("served-model-name")
+                }
+            }
+        }
+        if !r.model.revision.is_empty() {
+            if r.args.get_view_str("revision") is .Some(v) {
+                if v.to_owned() == r.model.revision {
+                    let _ = r.args.remove("revision")
+                }
+            }
+        }
+    }
+
+    .Ok(r)
+}
+
+priv fn is_control_key(k: str) -> bool {
+    match k {
+        "SERVED_NAME" | "HOST" | "PORT" | "TP" | "PP" | "CARDS" | "GPUS"
+        | "SERVE_ENTRY" | "TUNED_CONFIG" | "PP_PARTITION" | "REQUIRED_VARS"
+        | "PLE" | "PCI_BUSES" | "RUST_FRONTEND" | "TOKENIZER_COMPAT"
+        | "TUNABLEOP_PREFER" => true,
+        _ => false,
+    }
+}
+
+priv fn parse_env_text(env_text: str) -> Result<(str, Map<str, str>), str> {
+    let vals: Map<str, str> = Map.new()
+    let desc: Vec<str> = []
+    let seen_data = false
+    let lines = env_text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() { continue }
+        if line.starts_with("#") {
+            if !seen_data {
+                let c = line[1..line.len()].trim()
+                if !c.is_empty() { desc.push(c.clone()) }
+            }
+            continue
+        }
+        seen_data = true
+        let eq = line.find("=") catch {
+            NotFound {} => return .Err("line ${i + 1}: expected KEY=VALUE"),
+        }
+        let k = line[0..eq].trim()
+        let v = line[(eq + 1)..line.len()].trim()
+        if v.len() >= 2 && ((v.byte(0) == '"' && v.byte(v.len() - 1) == '"') || (v.byte(0) == '\'' && v.byte(v.len() - 1) == '\'')) {
+            v = v[1..(v.len() - 1)].clone()
+        }
+        if !is_valid_var_name(k) {
+            return .Err("line ${i + 1}: invalid key '$k'")
+        }
+        vals.insert(k.clone(), v.clone())
+    }
+    .Ok((std.text.join(desc, " "), vals))
+}
+
+/// Expands `${VAR:-DEFAULT}` and `${VAR}` placeholders in legacy sidecar files.
+priv fn expand_env_placeholders(s: str, env: Map<str, str>, mut defaults: Map<str, str>) -> str {
+    let out: str = ""
+    let last: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if i + 1 < s.len() && s.byte(i) == '$' && s.byte(i + 1) == '{' {
+            let close = s.find_from("}", i + 2) catch { NotFound {} => s.len() }
+            if close < s.len() {
+                let body = s[(i + 2)..close]
+                let sep = body.find(":-") catch { NotFound {} => body.len() }
+                let name = body[0..sep]
+                let def = if sep + 2 <= body.len() { body[(sep + 2)..body.len()] } else { "" }
+                if is_valid_var_name(name) {
+                    if i > last { out.push(s[last..i]) }
+                    if env.get_view_str(name) is .Some(v) {
+                        if !v.is_empty() {
+                            out.push(v.to_owned())
+                            i = close + 1
+                            last = i
+                            continue
+                        }
+                    }
+                    if !def.is_empty() && !defaults.contains_str(name) {
+                        defaults.insert(name.clone(), def.clone())
+                    }
+                    out.push("$${$name}")
+                    i = close + 1
+                    last = i
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    if last < s.len() { out.push(s[last..s.len()]) }
+    out
+}
+
+priv fn count_csv_items(s: str) -> u64 {
+    let parts = s.split(",")
+    let n: u64 = 0
+    for i in 0..parts.len() {
+        if !parts[i].trim().is_empty() { n += 1 }
+    }
+    n
+}
+
+priv fn infer_legacy_gpus(env: Map<str, str>, args: Map<str, str>, fallback: u64) -> u64 {
+    let tp = match args.get_view_str("tensor-parallel-size") {
+        .Some(v) => std.num.parse_u64(v.trim()) ?? 0,
+        .None => 0,
+    }
+    let pp = match args.get_view_str("pipeline-parallel-size") {
+        .Some(v) => std.num.parse_u64(v.trim()) ?? 0,
+        .None => 0,
+    }
+    let dp = match args.get_view_str("data-parallel-size") {
+        .Some(v) => std.num.parse_u64(v.trim()) ?? 0,
+        .None => 0,
+    }
+    if tp > 0 || pp > 0 || dp > 0 {
+        let t = if tp > 0 { tp } else { 1 }
+        let p = if pp > 0 { pp } else { 1 }
+        let d = if dp > 0 { dp } else { 1 }
+        return t * p * d
+    }
+    let etp = match env.get_view_str("TP") {
+        .Some(v) => std.num.parse_u64(v.trim()) ?? 0,
+        .None => 0,
+    }
+    let epp = match env.get_view_str("PP") {
+        .Some(v) => std.num.parse_u64(v.trim()) ?? 0,
+        .None => 0,
+    }
+    if etp > 0 && epp > 0 { return etp * epp }
+    if etp > 0 { return etp }
+    if fallback > 0 { fallback } else { 1 }
+}
+
+priv fn set_imported_arg(mut r: Recipe, k: str, val: str) {
+    match k {
+        "model" => { if !val.is_empty() { r.model.source = val.clone() } }
+        "served-model-name" => { if !val.is_empty() { r.model.served_name = val.clone() } }
+        "revision" => { if !val.is_empty() { r.model.revision = val.clone() } }
+        _ => { r.args.insert(k.clone(), val.clone()) }
+    }
+}
+
+priv fn import_hix2_sidecar(mut r: Recipe, sidecar_text: str, env: Map<str, str>, mut defaults: Map<str, str>) {
+    let toks: Vec<str> = []
+    let lines = sidecar_text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        toks.push(expand_env_placeholders(line, env, mut defaults))
+    }
+    let i: u64 = 0
+    while i < toks.len() && !toks[i].starts_with("--") {
+        i += 1
+    }
+    let cmd: Vec<str> = ["hix2"]
+    if i > 0 {
+        for j in 0..i { cmd.push(toks[j].clone()) }
+    } else {
+        cmd.push("serve")
+    }
+    r.runtime.bare = .Some(BareRuntime { command: cmd, entrypoint: "command" })
+    while i < toks.len() {
+        let tok = toks[i]
+        i += 1
+        if !tok.starts_with("--") { continue }
+        let flag = tok[2..tok.len()].clone()
+        let val: str = "true"
+        if i < toks.len() && !toks[i].starts_with("--") {
+            val = toks[i].clone()
+            i += 1
+        }
+        if flag == "arch" && val.starts_with("gfx") {
+            r.hardware.arch = [val.clone()]
+        }
+        set_imported_arg(mut r, flag, val)
+    }
+    let n: u64 = match env.get_view_str("GPUS") {
+        .Some(v) => count_csv_items(v.to_owned()),
+        .None => 0,
+    }
+    if n == 0 {
+        n = match r.args.get_view_str("gpus") {
+            .Some(v) => count_csv_items(v.to_owned()),
+            .None => 0,
+        }
+    }
+    r.hardware.gpus = infer_legacy_gpus(env, r.args, n)
+}
+
+priv fn import_yaml_sidecar(mut r: Recipe, sidecar_text: str, env: Map<str, str>, mut defaults: Map<str, str>, radiance: bool) -> Result<(), str> {
+    let expanded = expand_env_placeholders(sidecar_text, env, mut defaults)
+    let raw_bytes = std.bytes.of_str(expanded)
+    let doc = yaml.Doc.parse(raw_bytes.view_of()) catch {
+        e => return .Err("sidecar yaml error: ${std.text.show(e)}"),
+    }
+    let .Some(root_raw) = doc.root_id() else { return .Ok(()) }
+    let .Some(root) = doc.resolve(root_raw) else { return .Ok(()) }
+    if doc.kind(root) != .Map { return .Err("sidecar yaml root must be a map") }
+    let card_count: u64 = 0
+    if !radiance {
+        let cur = doc.first_child(root)
+        while cur is .Some(k_id) {
+            let .Some(v_id) = doc.next_child(root, k_id) else { break }
+            if doc.as_str(k_id) is .Some(k) {
+                set_imported_arg(mut r, k, y_scalar_to_str(doc, v_id))
+            }
+            cur = doc.next_child(root, v_id)
+        }
+    } else {
+        if y_get(doc, root, "server") is .Some(srv) {
+            if doc.kind(srv) == .Map {
+                let h = y_str(doc, srv, "host")
+                if !h.is_empty() { r.args.insert("host", h) }
+                if y_get(doc, srv, "port") is .Some(p_id) {
+                    r.args.insert("port", y_scalar_to_str(doc, p_id))
+                }
+            }
+        }
+        let cards = y_str_seq(doc, root, "cards")
+        if cards.len() > 0 {
+            card_count = cards.len()
+            r.args.insert("cards", std.text.join(cards, ","))
+        }
+        if y_get(doc, root, "models") is .Some(models) {
+            if doc.kind(models) == .Map {
+                if doc.first_child(models) is .Some(first_k) {
+                    if doc.next_child(models, first_k) is .Some(first_v) {
+                        if doc.as_str(first_k) is .Some(mname) {
+                            if r.model.served_name.is_empty() {
+                                r.model.served_name = mname.clone()
+                            }
+                        }
+                        if doc.resolve(first_v) is .Some(mc) {
+                            if doc.kind(mc) == .Map {
+                                let cur = doc.first_child(mc)
+                                while cur is .Some(mk_id) {
+                                    let .Some(mv_id) = doc.next_child(mc, mk_id) else { break }
+                                    if doc.as_str(mk_id) is .Some(mk) {
+                                        let key = if mk == "tp" { "tensor-parallel-size" } else { mk.clone() }
+                                        set_imported_arg(mut r, key, y_scalar_to_str(doc, mv_id))
+                                    }
+                                    cur = doc.next_child(mc, mv_id)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    r.hardware.gpus = infer_legacy_gpus(env, r.args, card_count)
+    .Ok(())
+}
+
+/// Parses a legacy community `.env` recipe plus its `.yaml` or `.args` sidecar.
+pub fn parse_env_recipe(
+    env_path: str,
+    engine_dir: str,
+    env_text: str,
+    sidecar_ext: str,
+    sidecar_text: str,
+    default_image: str,
+) -> Result<Recipe, str> {
+    let base = path_basename(env_path)
+    let stem = strip_recipe_suffix(base)
+    let (desc, vals) = match parse_env_text(env_text) {
+        .Ok(pair) => pair,
+        .Err(e) => return .Err(e),
+    }
+    let id = sanitize_id(stem)
+    let r = empty_recipe(id)
+    r.source = env_path.clone()
+    r.schema = 1
+    r.name = stem
+    r.description = desc
+    r.status = "reference"
+    r.model = Model {
+        source: "$${MODEL}",
+        served_name: vals.lookup_str("SERVED_NAME") ?? "",
+    }
+    r.hardware.arch = ["gfx1030"]
+    if !default_image.is_empty() {
+        r.runtime.docker = .Some(DockerRuntime { image: default_image.clone() })
+    }
+    if vals.get_view_str("REQUIRED_VARS") is .Some(rv_raw) {
+        let parts = rv_raw.to_owned().split(" ")
+        for i in 0..parts.len() {
+            let rv = parts[i].trim()
+            if is_valid_var_name(rv) {
+                r.inputs.insert(rv.clone(), InputSpec {
+                    description: rv.clone(),
+                    required: true,
+                    is_path: rv.ends_with("_DIR") || rv.ends_with("_PATH"),
+                })
+            }
+        }
+    }
+    let ks = vals.keys()
+    for i in 0..ks.len() {
+        let k = ks[i]
+        if !is_control_key(k) {
+            if vals.get_view_str(k) is .Some(v) {
+                r.env.insert(k.clone(), v.to_owned())
+            }
+        }
+    }
+    let defaults: Map<str, str> = Map.new()
+    match engine_dir {
+        "vllm-rdna" => {
+            r.engine = "vllm"
+            let ep = vals.lookup_str("SERVE_ENTRY") ?? "cli"
+            let final_ep = if ep == "api" { "api" } else { "cli" }
+            r.runtime.bare = .Some(BareRuntime { command: [], entrypoint: final_ep })
+            if (vals.lookup_str("TUNED_CONFIG") ?? "") == "1" {
+                r.env.insert("VLLM_TUNED_CONFIG_FOLDER", IMAGE_TUNED_MOE.clone())
+            }
+            if vals.get_view_str("PP_PARTITION") is .Some(pp) {
+                if !pp.is_empty() {
+                    r.env.insert("VLLM_PP_LAYER_PARTITION", pp.to_owned())
+                }
+            }
+            if (vals.lookup_str("RUST_FRONTEND") ?? "") == "1" {
+                r.env.insert("VLLM_USE_RUST_FRONTEND", "1")
+            }
+            if !sidecar_text.trim().is_empty() {
+                if import_yaml_sidecar(mut r, sidecar_text, vals, mut defaults, false) is .Err(e) {
+                    return .Err(e)
+                }
+            }
+        }
+        "radiance" => {
+            r.engine = "radiance"
+            r.runtime.bare = .Some(BareRuntime { command: ["radiance"], entrypoint: "command" })
+            if !sidecar_text.trim().is_empty() {
+                if import_yaml_sidecar(mut r, sidecar_text, vals, mut defaults, true) is .Err(e) {
+                    return .Err(e)
+                }
+            }
+        }
+        "hix2" => {
+            r.engine = "hix2"
+            r.runtime.bare = .Some(BareRuntime { command: ["hix2", "serve"], entrypoint: "command" })
+            if !sidecar_text.trim().is_empty() || sidecar_ext == ".args" {
+                import_hix2_sidecar(mut r, sidecar_text, vals, mut defaults)
+            }
+        }
+        _ => return .Err("unsupported community engine '$engine_dir'"),
+    }
+    let dks = defaults.keys()
+    for i in 0..dks.len() {
+        let dk = dks[i]
+        if !r.inputs.contains_str(dk) {
+            r.inputs.insert(dk.clone(), InputSpec {
+                default_val: defaults.lookup_str(dk) ?? "",
+            })
+        }
+    }
+    if r.model.source.contains("$${MODEL}") && !r.inputs.contains_str("MODEL") {
+        r.inputs.insert("MODEL", InputSpec {
+            description: "Path to model checkpoint or Hugging Face repo id",
+            required: true,
+        })
+    }
+    .Ok(r)
+}
+
+priv fn parse_engines_lock(path: str) -> Map<str, str> needs { std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    let text = std.sys.Fs.read_text(path) catch { _ => return out }
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let fields = line.split("\t")
+        if fields.len() >= 4 {
+            let eng = fields[0].trim()
+            let img = fields[3].trim()
+            if !eng.is_empty() && !img.is_empty() {
+                out.insert(eng.clone(), img.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn first_subdir_under(root: str, full_path: str) -> str {
+    let prefix = if root.ends_with("/") { root.clone() } else { "$root/" }
+    let rel = std.text.strip_prefix(full_path, prefix) catch { NotFound {} => return "" }
+    let slash = rel.find("/") catch { NotFound {} => return "" }
+    rel[0..slash].clone()
+}
+
+/// Loads `profiles/*.yaml`, `recipes/**/*.recipe.yaml`, and legacy `recipes/**/*.env`
+/// (with sibling sidecars and `engines.lock`) from a community catalog root directory.
+pub fn load_community_dir(root: str) -> (Vec<Recipe>, Vec<LoadError>) needs { std.sys.Fs } {
+    let recipes: Vec<Recipe> = []
+    let errors: Vec<LoadError> = []
+    let seen: Map<str, str> = Map.new()
+
+    let profiles_dir = std.path.join(root, "profiles")
+    let has_profiles = std.sys.Fs.exists(profiles_dir) catch { _ => false }
+    if has_profiles {
+        let entries = std.fs_ops.walk_dir(profiles_dir) catch {
+            e => {
+                errors.push(LoadError { source: profiles_dir.clone(), error: std.text.show(e) })
+                []
+            }
+        }
+        for i in 0..entries.len() {
+            let ent = entries[i]
+            if ent.is_dir { continue }
+            if !ent.path.ends_with(".yaml") && !ent.path.ends_with(".yml") { continue }
+            let text = std.sys.Fs.read_text(ent.path) catch {
+                std.sys.IoError { .. } => {
+                    errors.push(LoadError { source: ent.path.clone(), error: "io error reading profile" })
+                    continue
+                }
+                std.Malformed { .. } => {
+                    errors.push(LoadError { source: ent.path.clone(), error: "invalid utf-8 in profile" })
+                    continue
+                }
+            }
+            match parse_v2_yaml(ent.path, text) {
+                .Ok(r) => {
+                    r.fragment = true
+                    if seen.get_view_str(r.id) is .Some(prev) {
+                        errors.push(LoadError {
+                            source: ent.path.clone(),
+                            error: "duplicate recipe id '${r.id}': also defined in ${prev.to_owned()}",
+                        })
+                    } else {
+                        seen.insert(r.id.clone(), ent.path.clone())
+                        recipes.push(r)
+                    }
+                }
+                .Err(e) => errors.push(LoadError { source: ent.path.clone(), error: e }),
+            }
+        }
+    }
+
+    let recipes_dir = std.path.join(root, "recipes")
+    let has_recipes = std.sys.Fs.exists(recipes_dir) catch { _ => false }
+    if !has_recipes {
+        return (recipes, errors)
+    }
+    let images = parse_engines_lock(std.path.join(root, "engines.lock"))
+    let entries = std.fs_ops.walk_dir(recipes_dir) catch {
+        e => {
+            errors.push(LoadError { source: recipes_dir.clone(), error: std.text.show(e) })
+            return (recipes, errors)
+        }
+    }
+    for i in 0..entries.len() {
+        let ent = entries[i]
+        if ent.is_dir { continue }
+        let p = ent.path
+        if p.ends_with(".recipe.yaml") || p.ends_with(".recipe.yml") {
+            let text = std.sys.Fs.read_text(p) catch {
+                std.sys.IoError { .. } => {
+                    errors.push(LoadError { source: p.clone(), error: "io error reading recipe" })
+                    continue
+                }
+                std.Malformed { .. } => {
+                    errors.push(LoadError { source: p.clone(), error: "invalid utf-8 in recipe" })
+                    continue
+                }
+            }
+            match parse_v2_yaml(p, text) {
+                .Ok(r) => {
+                    if seen.get_view_str(r.id) is .Some(prev) {
+                        errors.push(LoadError {
+                            source: p.clone(),
+                            error: "duplicate recipe id '${r.id}': also defined in ${prev.to_owned()}",
+                        })
+                    } else {
+                        seen.insert(r.id.clone(), p.clone())
+                        recipes.push(r)
+                    }
+                }
+                .Err(e) => errors.push(LoadError { source: p.clone(), error: e }),
+            }
+        } else if p.ends_with(".env") {
+            let env_text = std.sys.Fs.read_text(p) catch {
+                std.sys.IoError { .. } => {
+                    errors.push(LoadError { source: p.clone(), error: "io error reading env recipe" })
+                    continue
+                }
+                std.Malformed { .. } => {
+                    errors.push(LoadError { source: p.clone(), error: "invalid utf-8 in env recipe" })
+                    continue
+                }
+            }
+            let engine_dir = first_subdir_under(recipes_dir, p)
+            let base = p[0..(p.len() - 4)]
+            let side_ext = if engine_dir == "hix2" { ".args" } else { ".yaml" }
+            let side_path = "$base$side_ext"
+            let side_text = std.sys.Fs.read_text(side_path) catch { _ => "" }
+            let img = images.lookup_str(engine_dir) ?? ""
+            match parse_env_recipe(p, engine_dir, env_text, side_ext, side_text, img) {
+                .Ok(r) => {
+                    if seen.get_view_str(r.id) is .Some(prev) {
+                        errors.push(LoadError {
+                            source: p.clone(),
+                            error: "duplicate recipe id '${r.id}': also defined in ${prev.to_owned()}",
+                        })
+                    } else {
+                        seen.insert(r.id.clone(), p.clone())
+                        recipes.push(r)
+                    }
+                }
+                .Err(e) => errors.push(LoadError { source: p.clone(), error: e }),
+            }
+        }
+    }
+    let (resolved, ext_errs) = resolve_extends(recipes.view_of())
+    for i in 0..ext_errs.len() {
+        errors.push(LoadError {
+            source: ext_errs[i].source.clone(),
+            error: ext_errs[i].error.clone(),
+        })
+    }
+    (resolved, errors)
+}
+
+priv fn merge_hardware(base: Hardware, overlay: Hardware) -> Hardware {
+    let gpus = if overlay.gpus > 1 || base.gpus == 0 {
+        overlay.gpus
+    } else {
+        base.gpus
+    }
+    Hardware {
+        arch: if overlay.arch.len() > 0 {
+            clone_vec_str(overlay.arch.view_of())
+        } else {
+            clone_vec_str(base.arch.view_of())
+        },
+        gpus,
+        min_vram_gib_per_gpu: if overlay.min_vram_gib_per_gpu > 0.0 {
+            overlay.min_vram_gib_per_gpu
+        } else {
+            base.min_vram_gib_per_gpu
+        },
+        min_ram_gib: if overlay.min_ram_gib > 0.0 {
+            overlay.min_ram_gib
+        } else {
+            base.min_ram_gib
+        },
+        rocm_min: if !overlay.rocm_min.is_empty() {
+            overlay.rocm_min.clone()
+        } else {
+            base.rocm_min.clone()
+        },
+        topology: if !overlay.topology.is_empty() {
+            overlay.topology.clone()
+        } else {
+            base.topology.clone()
+        },
+        tested_gpus: if overlay.tested_gpus.len() > 0 {
+            clone_vec_str(overlay.tested_gpus.view_of())
+        } else {
+            clone_vec_str(base.tested_gpus.view_of())
+        },
+    }
+}
+
+priv fn merge_docker(base: DockerRuntime, overlay: DockerRuntime) -> DockerRuntime {
+    let shm_size = if !overlay.shm_size.is_empty() && overlay.shm_size != DEFAULT_SHM_SIZE {
+        overlay.shm_size.clone()
+    } else if !base.shm_size.is_empty() {
+        base.shm_size.clone()
+    } else {
+        overlay.shm_size.clone()
+    }
+    let device_access = if !overlay.device_access.is_empty() && overlay.device_access != "auto" {
+        overlay.device_access.clone()
+    } else if !base.device_access.is_empty() {
+        base.device_access.clone()
+    } else {
+        overlay.device_access.clone()
+    }
+    DockerRuntime {
+        image: if !overlay.image.is_empty() { overlay.image.clone() } else { base.image.clone() },
+        digest: if !overlay.digest.is_empty() { overlay.digest.clone() } else { base.digest.clone() },
+        shm_size,
+        device_access,
+        pull: overlay.pull,
+    }
+}
+
+priv fn merge_bare(base: BareRuntime, overlay: BareRuntime) -> BareRuntime {
+    BareRuntime {
+        command: if overlay.command.len() > 0 {
+            clone_vec_str(overlay.command.view_of())
+        } else {
+            clone_vec_str(base.command.view_of())
+        },
+        entrypoint: if !overlay.entrypoint.is_empty() {
+            overlay.entrypoint.clone()
+        } else {
+            base.entrypoint.clone()
+        },
+        backend: if !overlay.backend.is_empty() {
+            overlay.backend.clone()
+        } else {
+            base.backend.clone()
+        },
+        requires_venv: overlay.requires_venv || base.requires_venv,
+    }
+}
+
+priv fn merge_runtime(base: Runtime, overlay: Runtime) -> Runtime {
+    let dk: Option<DockerRuntime> = match (base.docker, overlay.docker) {
+        (.Some(bd), .Some(od)) => .Some(merge_docker(bd, od)),
+        (.None, .Some(od)) => .Some(clone_docker(od)),
+        (.Some(bd), .None) => .Some(clone_docker(bd)),
+        (.None, .None) => .None,
+    }
+    let br: Option<BareRuntime> = match (base.bare, overlay.bare) {
+        (.Some(bb), .Some(ob)) => .Some(merge_bare(bb, ob)),
+        (.None, .Some(ob)) => .Some(clone_bare(ob)),
+        (.Some(bb), .None) => .Some(clone_bare(bb)),
+        (.None, .None) => .None,
+    }
+    Runtime {
+        default_mode: if !overlay.default_mode.is_empty() {
+            overlay.default_mode.clone()
+        } else {
+            base.default_mode.clone()
+        },
+        docker: dk,
+        bare: br,
+    }
+}
+
+priv fn merge_recipe(base: Recipe, overlay: Recipe) -> Recipe {
+    let out = clone_recipe(base)
+    if !overlay.id.is_empty() { out.id = overlay.id.clone() }
+    if !overlay.source.is_empty() { out.source = overlay.source.clone() }
+    if overlay.schema > 0 { out.schema = overlay.schema }
+    if !overlay.name.is_empty() { out.name = overlay.name.clone() }
+    if !overlay.description.is_empty() { out.description = overlay.description.clone() }
+    if !overlay.status.is_empty() { out.status = overlay.status.clone() }
+    out.fragment = overlay.fragment
+    out.extends = clone_vec_str(overlay.extends.view_of())
+
+    if !overlay.engine.is_empty() { out.engine = overlay.engine.clone() }
+    if !overlay.engine_pin.name.is_empty() { out.engine_pin.name = overlay.engine_pin.name.clone() }
+    if !overlay.engine_pin.repo.is_empty() { out.engine_pin.repo = overlay.engine_pin.repo.clone() }
+    if !overlay.engine_pin.git_ref.is_empty() { out.engine_pin.git_ref = overlay.engine_pin.git_ref.clone() }
+    if !overlay.engine_pin.commit.is_empty() { out.engine_pin.commit = overlay.engine_pin.commit.clone() }
+
+    if !overlay.model.source.is_empty() { out.model.source = overlay.model.source.clone() }
+    if !overlay.model.hf_repo.is_empty() { out.model.hf_repo = overlay.model.hf_repo.clone() }
+    if !overlay.model.revision.is_empty() { out.model.revision = overlay.model.revision.clone() }
+    if !overlay.model.format.is_empty() { out.model.format = overlay.model.format.clone() }
+    if !overlay.model.served_name.is_empty() { out.model.served_name = overlay.model.served_name.clone() }
+    if overlay.model.max_seq_len > 0 { out.model.max_seq_len = overlay.model.max_seq_len }
+    if overlay.model.download_gb > 0.0 { out.model.download_gb = overlay.model.download_gb }
+
+    out.hardware = merge_hardware(base.hardware, overlay.hardware)
+    out.runtime = merge_runtime(base.runtime, overlay.runtime)
+
+    let eks = overlay.env.keys()
+    for i in 0..eks.len() {
+        let k = eks[i]
+        if overlay.env.get_view_str(k) is .Some(rv) {
+            let v = rv.to_owned()
+            if v == NULL_SENTINEL {
+                let _ = out.env.remove(k)
+            } else {
+                out.env.insert(k.clone(), v)
+            }
+        }
+    }
+    let aks = overlay.args.keys()
+    for i in 0..aks.len() {
+        let k = aks[i]
+        if overlay.args.get_view_str(k) is .Some(rv) {
+            let v = rv.to_owned()
+            if v == NULL_SENTINEL {
+                let _ = out.args.remove(k)
+            } else {
+                out.args.insert(k.clone(), v)
+            }
+        }
+    }
+    let iks = overlay.inputs.keys()
+    for i in 0..iks.len() {
+        let k = iks[i]
+        if overlay.inputs.get_view_str(k) is .Some(v) {
+            out.inputs.insert(k.clone(), InputSpec {
+                description: v.description.clone(),
+                required: v.required,
+                is_path: v.is_path,
+                default_val: v.default_val.clone(),
+            })
+        }
+    }
+    let vks = overlay.variants.keys()
+    for i in 0..vks.len() {
+        let k = vks[i]
+        if overlay.variants.get_view_str(k) is .Some(v) {
+            out.variants.insert(k.clone(), VariantSpec {
+                description: v.description.clone(),
+                env: clone_map_str(v.env),
+                args: clone_map_str(v.args),
+            })
+        }
+    }
+    if overlay.receipts.len() > 0 {
+        out.receipts = clone_receipts(overlay.receipts.view_of())
+    }
+    out
+}
+
+priv fn resolve_one(
+    recipes: [Recipe],
+    index: Map<str, u64>,
+    mut visiting: Map<str, bool>,
+    mut resolved_idx: Map<str, u64>,
+    mut resolved_list: Vec<Recipe>,
+    idx: u64,
+) -> Result<Recipe, LoadError> {
+    let r = recipes[idx]
+    if resolved_idx.lookup_str(r.id) is .Some(ri) {
+        return .Ok(clone_recipe(resolved_list[ri]))
+    }
+    if visiting.lookup_str(r.id) ?? false {
+        return .Err(LoadError {
+            source: r.source.clone(),
+            error: "extends cycle involving '${r.id}'",
+        })
+    }
+    if r.extends.len() == 0 {
+        let pos = resolved_list.len()
+        let copy = clone_recipe(r)
+        resolved_list.push(clone_recipe(copy))
+        resolved_idx.insert(r.id.clone(), pos)
+        return .Ok(copy)
+    }
+
+    visiting.insert(r.id.clone(), true)
+    let acc_set = false
+    let acc = empty_recipe(r.id)
+    for i in 0..r.extends.len() {
+        let parent_id = r.extends[i]
+        let .Some(p_idx) = index.lookup_str(parent_id) else {
+            let _ = visiting.remove(r.id)
+            return .Err(LoadError {
+                source: r.source.clone(),
+                error: "extends unknown recipe '$parent_id'",
+            })
+        }
+        let parent_resolved = match resolve_one(recipes, index, mut visiting, mut resolved_idx, mut resolved_list, p_idx) {
+            .Ok(pr) => pr,
+            .Err(e) => {
+                let _ = visiting.remove(r.id)
+                return .Err(e)
+            }
+        }
+        if !acc_set {
+            acc = parent_resolved
+            acc_set = true
+        } else {
+            acc = merge_recipe(acc, parent_resolved)
+        }
+    }
+    let _ = visiting.remove(r.id)
+
+    let merged = merge_recipe(acc, r)
+    let pos = resolved_list.len()
+    resolved_list.push(clone_recipe(merged))
+    resolved_idx.insert(r.id.clone(), pos)
+    .Ok(merged)
+}
+
+/// Resolves `extends` inheritance chains across `recipes` left-to-right with cycle detection.
+/// Fragments stay in the returned list with `fragment: true`.
+pub fn resolve_extends(recipes: [Recipe]) -> (Vec<Recipe>, Vec<LoadError>) {
+    let index: Map<str, u64> = Map.with_capacity(recipes.len())
+    for i in 0..recipes.len() {
+        let id = recipes[i].id
+        if !index.contains_str(id) {
+            index.insert(id.clone(), i)
+        }
+    }
+    let visiting: Map<str, bool> = Map.new()
+    let resolved_idx: Map<str, u64> = Map.with_capacity(recipes.len())
+    let resolved_list: Vec<Recipe> = Vec.with_capacity(recipes.len())
+    let out: Vec<Recipe> = Vec.with_capacity(recipes.len())
+    let errors: Vec<LoadError> = []
+    for i in 0..recipes.len() {
+        match resolve_one(recipes, index, mut visiting, mut resolved_idx, mut resolved_list, i) {
+            .Ok(res) => out.push(res),
+            .Err(err) => errors.push(err),
+        }
+    }
+    (out, errors)
+}

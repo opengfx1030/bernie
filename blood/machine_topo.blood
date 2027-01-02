@@ -1,0 +1,340 @@
+namespace bernie.machine
+
+priv const KFD_LINK_ENABLED: i64 = 1
+priv const KFD_LINK_NO_P2PDMA: i64 = 16
+
+/// Relation between two GPUs (a < b) with RCCL link class.
+@derive(std.Json)
+pub struct TopoPair {
+    pub a: u64,
+    pub b: u64,
+    pub class: str,
+    pub hops: u64,
+    pub p2p: bool,
+    pub gbps: f64 = 0.0,
+}
+
+/// PCIe position of one GPU.
+@derive(std.Json)
+pub struct TopoNode {
+    pub hip_index: u64,
+    pub pci: str,
+    pub switch_id: str = "",
+    pub root_port: str = "",
+    pub root: str = "",
+}
+
+/// Discovered PCIe topology and pair classifications.
+@derive(std.Json)
+pub struct Topology {
+    pub nodes: Vec<TopoNode>,
+    pub pairs: Vec<TopoPair>,
+    pub bandwidth: str = "",
+}
+
+priv struct SwitchHop {
+    us: str,
+    id: str,
+}
+
+priv struct NodeInfo {
+    node: TopoNode,
+    path: Vec<str>,
+    switches: Vec<SwitchHop>,
+}
+
+/// Builds the PCIe position of each GPU and classifies every GPU pair.
+pub fn discover_topo(root: str, gpus: [Gpu]) -> Topology needs { std.sys.Fs } {
+    let base0 = if root.is_empty() { "/" } else { root }
+    let base = topo_resolve_opt(base0) ?? base0.clone()
+    let nodes: Vec<TopoNode> = []
+    let pairs: Vec<TopoPair> = []
+    let paths: Vec<Vec<str>> = []
+    let chains: Vec<Vec<SwitchHop>> = []
+
+    for g in gpus {
+        let info = discover_node(base, g)
+        nodes.push(info.node)
+        paths.push(info.path)
+        chains.push(info.switches)
+    }
+
+    let links = discover_p2p_links(base)
+    for i in 0..gpus.len() {
+        let start = i + 1
+        for j in start..gpus.len() {
+            let class = classify_nodes(
+                nodes[i].root,
+                nodes[j].root,
+                chains[i].view_of(),
+                chains[j].view_of(),
+                gpus[i].numa_node,
+                gpus[j].numa_node,
+            )
+            let hop_count = count_hops(
+                nodes[i].root,
+                nodes[j].root,
+                paths[i].view_of(),
+                paths[j].view_of(),
+            )
+            let ka = gpus[i].kfd_node
+            let kb = gpus[j].kfd_node
+            let p2p = has_p2p_link(links, ka, kb) || has_p2p_link(links, kb, ka)
+            pairs.push(TopoPair {
+                a: nodes[i].hip_index,
+                b: nodes[j].hip_index,
+                class: class,
+                hops: hop_count,
+                p2p: p2p,
+                gbps: 0.0,
+            })
+        }
+    }
+
+    Topology {
+        nodes: nodes,
+        pairs: pairs,
+        bandwidth: "",
+    }
+}
+
+/// Reports whether all requested GPU HIP indices exist in topo and share the
+/// same non-empty PCIe switch_id.
+pub fn same_switch(topo: Topology, gpus: [u64]) -> bool {
+    if gpus.is_empty() {
+        return false
+    }
+    let expected = ""
+    for idx in gpus {
+        let found = ""
+        let ok = false
+        for n in topo.nodes {
+            if n.hip_index == idx {
+                found = n.switch_id.clone()
+                ok = true
+                break
+            }
+        }
+        if !ok || found.is_empty() {
+            return false
+        }
+        if expected.is_empty() {
+            expected = found
+        } else if found != expected {
+            return false
+        }
+    }
+    true
+}
+
+priv fn discover_node(root: str, g: Gpu) -> NodeInfo needs { std.sys.Fs } {
+    let node = TopoNode {
+        hip_index: g.hip_index,
+        pci: g.pci.clone(),
+        switch_id: "",
+        root_port: "",
+        root: "",
+    }
+    let path_bdfs: Vec<str> = []
+    let real = resolve_pci_device(root, g)
+    if real.is_empty() {
+        return NodeInfo { node: node, path: path_bdfs, switches: [] }
+    }
+    let sys_devices = std.path.join(root, "sys/devices")
+    let rel = std.path.relative(sys_devices, real)
+    if rel.starts_with("..") {
+        return NodeInfo { node: node, path: path_bdfs, switches: [] }
+    }
+    let parts = rel.split("/")
+    if parts.len() < 2 || !parts[0].starts_with("pci") {
+        return NodeInfo { node: node, path: path_bdfs, switches: [] }
+    }
+    node.root = parts[0].clone()
+    for i in 1..parts.len() {
+        if is_bdf(parts[i]) {
+            path_bdfs.push(parts[i].clone())
+        }
+    }
+    if path_bdfs.len() > 1 {
+        node.root_port = path_bdfs[0].clone()
+    }
+    let chain = find_switches(root, node.root, path_bdfs)
+    if chain.len() > 0 {
+        node.switch_id = chain[chain.len() - 1].us.clone()
+    }
+    NodeInfo { node: node, path: path_bdfs, switches: chain }
+}
+
+priv fn resolve_pci_device(root: str, g: Gpu) -> str needs { std.sys.Fs } {
+    if !g.pci.is_empty() {
+        let link = std.path.join(std.path.join(root, "sys/bus/pci/devices"), g.pci)
+        if topo_resolve_opt(link) is .Some(real) {
+            return real
+        }
+    }
+    if !g.sysfs_path.is_empty() {
+        let rel = if g.sysfs_path.starts_with("/") {
+            g.sysfs_path[1..g.sysfs_path.len()].clone()
+        } else {
+            g.sysfs_path.clone()
+        }
+        let p = std.path.join(root, rel)
+        if topo_resolve_opt(p) is .Some(real) {
+            return real
+        }
+        return p
+    }
+    ""
+}
+
+priv fn find_switches(root: str, pci_root: str, path_bdfs: Vec<str>) -> Vec<SwitchHop> needs { std.sys.Fs } {
+    let dir = std.path.join(std.path.join(root, "sys/devices"), pci_root)
+    let dirs: Vec<str> = []
+    for p in path_bdfs {
+        dir = std.path.join(dir, p)
+        dirs.push(dir.clone())
+    }
+    let chain: Vec<SwitchHop> = []
+    let i: u64 = 1
+    while i + 2 < path_bdfs.len() {
+        let us = dirs[i]
+        let ds = dirs[i + 1]
+        if !is_bridge(us) || !is_bridge(ds) {
+            break
+        }
+        let vendor = topo_read_trimmed(std.path.join(us, "vendor"))
+        let device = topo_read_trimmed(std.path.join(us, "device"))
+        let id = "$vendor:$device"
+        chain.push(SwitchHop { us: path_bdfs[i].clone(), id: id })
+        i += 2
+    }
+    // Drop GPU-integrated AMD switches directly above the GPU.
+    while chain.len() > 0 && chain[chain.len() - 1].id.starts_with("0x1002:") {
+        let _ = try {
+            chain.pop()?
+            true
+        } catch {
+            NotFound {} => false,
+        }
+    }
+    // Fold hierarchical Broadcom/PLX switch chips (PEX88000 / PEX89000).
+    let out: Vec<SwitchHop> = []
+    for s in move chain {
+        if out.len() > 0 && is_hierarchical_switch(s.id) && out[out.len() - 1].id == s.id {
+            continue
+        }
+        out.push(move s)
+    }
+    out
+}
+
+priv fn is_bridge(dir: str) -> bool needs { std.sys.Fs } {
+    topo_read_trimmed(std.path.join(dir, "class")).starts_with("0x0604")
+}
+
+priv fn is_hierarchical_switch(id: str) -> bool {
+    id == "0x1000:0xc010" || id == "0x1000:0xc030"
+}
+
+priv fn classify_nodes(
+    root_a: str,
+    root_b: str,
+    ca: [SwitchHop],
+    cb: [SwitchHop],
+    numa_a: i64,
+    numa_b: i64,
+) -> str {
+    if root_a != root_b {
+        if numa_a >= 0 && numa_b >= 0 && numa_a != numa_b {
+            return "SYS"
+        }
+        return "PHB"
+    }
+    let common: u64 = 0
+    while common < ca.len() && common < cb.len() && ca[common].us == cb[common].us {
+        common += 1
+    }
+    if common == 0 {
+        return "PHB"
+    }
+    if common == ca.len() && common == cb.len() {
+        return "PIX"
+    }
+    "PXB"
+}
+
+priv fn count_hops(root_a: str, root_b: str, pa: [str], pb: [str]) -> u64 {
+    if root_a != root_b {
+        return pa.len() + pb.len() + 2
+    }
+    let c: u64 = 0
+    while c < pa.len() && c < pb.len() && pa[c] == pb[c] {
+        c += 1
+    }
+    (pa.len() - c) + (pb.len() - c)
+}
+
+priv fn discover_p2p_links(root: str) -> Set<str> needs { std.sys.Fs } {
+    let out: Set<str> = Set.new()
+    let nodes_dir = std.path.join(root, "sys/class/kfd/kfd/topology/nodes")
+    for nd in topo_list_opt(nodes_dir) {
+        let nd_path = std.path.join(nodes_dir, nd.name)
+        let kinds: [str; 2] = ["io_links", "p2p_links"]
+        for kind in kinds {
+            let kind_dir = std.path.join(nd_path, kind)
+            for link in topo_list_opt(kind_dir) {
+                let pf = std.path.join(std.path.join(kind_dir, link.name), "properties")
+                let p = read_properties(pf)
+                if p.lookup("flags") is .Some(flags) {
+                    if (flags & KFD_LINK_ENABLED) == 0 || (flags & KFD_LINK_NO_P2PDMA) != 0 {
+                        continue
+                    }
+                }
+                let from_id = p.lookup("node_from") ?? -1
+                let to_id = p.lookup("node_to") ?? -1
+                if from_id >= 0 && to_id >= 0 {
+                    out.insert(link_key(from_id.to_u64(), to_id.to_u64()))
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn link_key(a: u64, b: u64) -> str {
+    let out = ""
+    std.text.push_u64(mut out, a)
+    out.push(":")
+    std.text.push_u64(mut out, b)
+    out
+}
+
+priv fn has_p2p_link(links: Set<str>, a: u64, b: u64) -> bool {
+    links.contains(link_key(a, b))
+}
+
+priv fn topo_read_trimmed(path: str) -> str needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => { return "" },
+        std.Malformed { .. } => { return "" },
+    }
+    text.trim().clone()
+}
+
+priv fn topo_list_opt(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => [],
+    }
+}
+
+priv fn topo_resolve_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.resolve(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}

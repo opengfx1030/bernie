@@ -1,0 +1,631 @@
+/// Community recipe catalog sync, safe tar.gz extraction, and sync manifest handling.
+namespace bernie.recipe
+
+priv const SYNC_MANIFEST_NAME: str = "sync.json"
+priv const SYNC_TIMEOUT_NS: u64 = 30_000_000_000
+priv const MAX_TARBALL_BYTES: u64 = 33_554_432
+priv const MAX_FILE_BYTES: u64 = 2_097_152
+priv const MAX_EXTRACTED_BYTES: u64 = 67_108_864
+priv const MAX_EXTRACTED_ENTRIES: u64 = 2048
+
+/// Returns the on-disk location of the synced `opengfx1030/recipes` catalog.
+pub fn sync_dir() -> str needs { std.sys.Env } {
+    std.path.join(bernie.support.paths.data_dir(), "recipes")
+}
+
+/// Reads `sync.json` from `sync_dir()`. Missing or invalid state reports `active = false`.
+pub fn read_sync_status() -> SyncStatus needs { std.sys.Env, std.sys.Fs } {
+    let dir = sync_dir()
+    let manifest_path = std.path.join(dir, SYNC_MANIFEST_NAME)
+    let empty = SyncStatus {
+        default_source: DEFAULT_SYNC_URL,
+        engines: [],
+        errors: [],
+    }
+    let text = std.sys.Fs.read_text(manifest_path) catch { _ => return empty }
+    let st = std.json.decode<SyncStatus>(text) catch {
+        e => {
+            return SyncStatus {
+                default_source: DEFAULT_SYNC_URL,
+                engines: [],
+                errors: ["sync.json: ${std.text.show(e)}"],
+            }
+        }
+    }
+    let has_recipes_dir = std.sys.Fs.exists(std.path.join(dir, "recipes")) catch { _ => false }
+    st.default_source = DEFAULT_SYNC_URL
+    st.active = st.active && st.recipe_count > 0 && has_recipes_dir
+    st
+}
+
+priv fn is_allowed_sync_path(rel: str) -> bool {
+    rel == "engines.lock"
+        || rel == "engines" || rel.starts_with("engines/")
+        || rel == "profiles" || rel.starts_with("profiles/")
+        || rel == "recipes" || rel.starts_with("recipes/")
+}
+
+priv fn normalize_tar_path(raw_in: str) -> Result<str, str> {
+    let raw = raw_in.replace("\\", "/")
+    if raw.starts_with("/") {
+        return .Err("tar entry '$raw_in': absolute paths are not allowed")
+    }
+    let parts = raw.split("/")
+    let clean: Vec<str> = []
+    for i in 0..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            return .Err("tar entry '$raw_in': path traversal is not allowed")
+        }
+        clean.push(seg.clone())
+    }
+    if clean.len() == 0 {
+        .Ok(".")
+    } else {
+        .Ok(std.text.join(clean, "/"))
+    }
+}
+
+priv fn first_segment(clean: str) -> (str, bool) {
+    let slash = clean.find("/") catch { NotFound {} => return (clean.clone(), false) }
+    (clean[0..slash].clone(), true)
+}
+
+priv fn is_top_level_catalog_entry(seg: str) -> bool {
+    seg == "recipes" || seg == "profiles" || seg == "engines" || seg == "engines.lock"
+}
+
+priv fn push_bytes_slice(mut dst: Vec<u8>, src: [u8]) {
+    for i in 0..src.len() {
+        dst.push(src[i])
+    }
+}
+
+/// Decompresses a gzipped tar archive (capped at 64 MiB) and extracts only allowlisted
+/// community recipe files (`engines.lock`, `engines/`, `profiles/`, `recipes/`).
+/// Rejects `..`, absolute paths, symlinks, hardlinks, >2048 entries, and >2 MiB files.
+pub fn extract_tar_gz_safe(archive: [u8], dest: str) -> Result<u64, str> needs { std.sys.Fs } {
+    if archive.len() > MAX_TARBALL_BYTES {
+        return .Err("tar archive exceeds $MAX_TARBALL_BYTES bytes compressed")
+    }
+    let tar_bytes = std.compress.gzip.decompress(archive, MAX_EXTRACTED_BYTES) catch {
+        e => return .Err("gzip: ${std.text.show(e)}"),
+    }
+    let reader = tar.Reader.with_options(tar.Options.raw())
+    reader.push(tar_bytes.view_of())
+    reader.finish()
+
+    let strip_prefix: str = ""
+    let prefix_set = false
+    let entries: u64 = 0
+    let total_bytes: u64 = 0
+    let extracted_files: u64 = 0
+
+    let cur_keep = false
+    let cur_path: str = ""
+    let cur_buf: Vec<u8> = []
+
+    loop {
+        let step = reader.next() catch {
+            e => return .Err("tar: ${std.text.show(e)}"),
+        }
+        match step {
+            .Entry { header } => {
+                entries += 1
+                if entries > MAX_EXTRACTED_ENTRIES {
+                    return .Err("tar archive exceeds $MAX_EXTRACTED_ENTRIES entries")
+                }
+                match header.kind {
+                    .Symlink | .Hardlink => {
+                        return .Err("tar entry '${header.path}': symlinks and hard links are not allowed")
+                    }
+                    .Regular | .Directory => {}
+                }
+                let clean = match normalize_tar_path(header.path) {
+                    .Ok(c) => c,
+                    .Err(e) => return .Err(e),
+                }
+                cur_keep = false
+                cur_path = ""
+                cur_buf.clear()
+                if clean == "." {
+                    continue
+                }
+                if !prefix_set {
+                    prefix_set = true
+                    let (first, has_slash) = first_segment(clean)
+                    let is_dir = header.kind == .Directory
+                    if !is_top_level_catalog_entry(first) && (has_slash || is_dir) {
+                        strip_prefix = "$first/"
+                    }
+                }
+                let rel: str = clean.clone()
+                if !strip_prefix.is_empty() {
+                    if "$clean/" == strip_prefix {
+                        continue
+                    }
+                    rel = std.text.strip_prefix(clean, strip_prefix) catch {
+                        NotFound {} => continue,
+                    }
+                }
+                if !is_allowed_sync_path(rel) {
+                    continue
+                }
+                let out_path = std.path.join(dest, rel)
+                if header.kind == .Directory {
+                    std.sys.Fs.make_dir_all(out_path) catch {
+                        e => return .Err("mkdir $out_path: ${std.text.show(e)}"),
+                    }
+                    continue
+                }
+                if header.size > MAX_FILE_BYTES {
+                    return .Err("tar entry '${header.path}': file exceeds $MAX_FILE_BYTES bytes")
+                }
+                cur_keep = true
+                cur_path = out_path
+            }
+            .Data { at, len } => {
+                if cur_keep {
+                    if cur_buf.len() + len > MAX_FILE_BYTES {
+                        return .Err("tar entry '$cur_path': file exceeds $MAX_FILE_BYTES bytes")
+                    }
+                    if total_bytes + len > MAX_EXTRACTED_BYTES {
+                        return .Err("tar archive exceeds $MAX_EXTRACTED_BYTES bytes extracted")
+                    }
+                    let buf = reader.buffer()
+                    push_bytes_slice(mut cur_buf, buf[at..(at + len)])
+                    total_bytes += len
+                }
+            }
+            .EntryEnd => {
+                if cur_keep {
+                    let parent = std.path.parent(cur_path) catch { NotFound {} => dest }
+                    std.sys.Fs.make_dir_all(parent) catch {
+                        e => return .Err("mkdir $parent: ${std.text.show(e)}"),
+                    }
+                    let data = std.mem.take(mut cur_buf)
+                    std.sys.Fs.write(cur_path, data) catch {
+                        e => return .Err("write $cur_path: ${std.text.show(e)}"),
+                    }
+                    extracted_files += 1
+                    cur_keep = false
+                    cur_path = ""
+                }
+            }
+            .End | .NeedMore => break,
+        }
+    }
+    .Ok(extracted_files)
+}
+
+priv fn is_http_url(s: str) -> bool {
+    s.starts_with("http://") || s.starts_with("https://")
+}
+
+priv fn sha256_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+priv fn parse_etag_from_headers(headers: str) -> str {
+    let etag: str = ""
+    let lines = headers.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.len() > 5 {
+            let prefix = line[0..5]
+            if std.text.eq_ignore_ascii_case(prefix, "etag:") {
+                etag = line[5..line.len()].trim().clone()
+            }
+        }
+    }
+    etag
+}
+
+priv fn parse_http_status(stdout: str) -> u64 {
+    let trimmed = stdout.trim()
+    let lines = trimmed.lines()
+    if lines.len() == 0 { return 0 }
+    std.num.parse_u64(lines[lines.len() - 1].trim()) ?? 0
+}
+
+priv fn copy_community_dir(src: str, dst: str) -> Result<str, str> needs { std.sys.Fs } {
+    let recipes_src = std.path.join(src, "recipes")
+    let has_recipes = std.sys.Fs.exists(recipes_src) catch { _ => false }
+    if !has_recipes {
+        return .Err("$src contains no recipes/ directory")
+    }
+    let rels: Vec<str> = []
+    let files: Map<str, Vec<u8>> = Map.new()
+    let total_bytes: u64 = 0
+    let entries_count: u64 = 0
+
+    let lock_src = std.path.join(src, "engines.lock")
+    let has_lock = std.sys.Fs.exists(lock_src) catch { _ => false }
+    if has_lock {
+        entries_count += 1
+        let st = std.sys.Fs.lstat(lock_src) catch {
+            e => return .Err("lstat engines.lock: ${std.text.show(e)}"),
+        }
+        if st.kind != .File {
+            return .Err("engines.lock must be a regular file")
+        }
+        if st.len > MAX_FILE_BYTES {
+            return .Err("engines.lock exceeds $MAX_FILE_BYTES bytes")
+        }
+        let data = std.sys.Fs.read_regular_bounded_nofollow(lock_src, MAX_FILE_BYTES) catch {
+            e => return .Err("read engines.lock: ${std.text.show(e)}"),
+        }
+        let data_vec = std.bytes.Bytes.into_vec(move data)
+        if data_vec.len() > MAX_FILE_BYTES {
+            return .Err("engines.lock exceeds $MAX_FILE_BYTES bytes")
+        }
+        total_bytes += data_vec.len()
+        rels.push("engines.lock")
+        files.insert("engines.lock", data_vec)
+    }
+
+    let subs: [str] = ["recipes", "profiles", "engines"]
+    let src_prefix = if src.ends_with("/") { src.clone() } else { "$src/" }
+    for si in 0..subs.len() {
+        let sub_dir = std.path.join(src, subs[si])
+        let exists = std.sys.Fs.exists(sub_dir) catch { _ => false }
+        if !exists { continue }
+        let entries = std.fs_ops.walk_dir(sub_dir) catch {
+            e => return .Err("walk $sub_dir: ${std.text.show(e)}"),
+        }
+        for i in 0..entries.len() {
+            let ent = entries[i]
+            if ent.is_dir { continue }
+            entries_count += 1
+            if entries_count > MAX_EXTRACTED_ENTRIES {
+                return .Err("$src exceeds $MAX_EXTRACTED_ENTRIES entries")
+            }
+            let st = std.sys.Fs.lstat(ent.path) catch {
+                e => return .Err("lstat ${ent.path}: ${std.text.show(e)}"),
+            }
+            if st.kind != .File {
+                return .Err("${ent.path}: symlinks and non-regular files are not allowed")
+            }
+            if st.len > MAX_FILE_BYTES {
+                return .Err("${ent.path}: file exceeds $MAX_FILE_BYTES bytes")
+            }
+            if total_bytes + st.len > MAX_EXTRACTED_BYTES {
+                return .Err("$src exceeds $MAX_EXTRACTED_BYTES bytes")
+            }
+            let rel = std.text.strip_prefix(ent.path, src_prefix) catch {
+                NotFound {} => continue,
+            }
+            let data = std.sys.Fs.read_regular_bounded_nofollow(ent.path, MAX_FILE_BYTES) catch {
+                e => return .Err("read ${ent.path}: ${std.text.show(e)}"),
+            }
+            let data_vec = std.bytes.Bytes.into_vec(move data)
+            if data_vec.len() > MAX_FILE_BYTES {
+                return .Err("${ent.path}: file exceeds $MAX_FILE_BYTES bytes")
+            }
+            total_bytes += data_vec.len()
+            if total_bytes > MAX_EXTRACTED_BYTES {
+                return .Err("$src exceeds $MAX_EXTRACTED_BYTES bytes")
+            }
+            rels.push(rel.clone())
+            files.insert(rel, data_vec)
+        }
+    }
+
+    rels.sort()
+    let digest_buf: Vec<u8> = []
+    for i in 0..rels.len() {
+        let rel = rels[i]
+        let out_path = std.path.join(dst, rel)
+        let parent = std.path.parent(out_path) catch { NotFound {} => dst }
+        std.sys.Fs.make_dir_all(parent) catch {
+            e => return .Err("mkdir $parent: ${std.text.show(e)}"),
+        }
+        let .Some(data) = files.remove(rel) else { continue }
+        push_bytes_slice(mut digest_buf, std.bytes.of_str(rel).view_of())
+        digest_buf.push(0)
+        push_bytes_slice(mut digest_buf, data.view_of())
+        digest_buf.push(0)
+        std.sys.Fs.write(out_path, data) catch {
+            e => return .Err("write $out_path: ${std.text.show(e)}"),
+        }
+    }
+    .Ok(sha256_hex(digest_buf.view_of()))
+}
+
+priv struct FetchResult {
+    pub source: str
+    pub sha256: str = ""
+    pub etag: str = ""
+    pub not_modified: bool = false
+    pub retry_fallback: bool = false
+}
+
+priv fn is_safe_header_val(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\r' || b == '\n' || b == 0 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn fetch_url_curl(
+    url: str,
+    prev: SyncStatus,
+    body_path: str,
+    hdr_path: str,
+) -> Result<(FetchResult, Vec<u8>), str> needs { std.sys.Fs, std.sys.Process } {
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-sS")
+    std.sys.arg(mut cmd, "-L")
+    std.sys.arg(mut cmd, "--proto")
+    std.sys.arg(mut cmd, "=http,https")
+    std.sys.arg(mut cmd, "--proto-redir")
+    std.sys.arg(mut cmd, "=http,https")
+    std.sys.arg(mut cmd, "--max-redirs")
+    std.sys.arg(mut cmd, "5")
+    std.sys.arg(mut cmd, "--max-filesize")
+    std.sys.arg(mut cmd, "$MAX_TARBALL_BYTES")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "30")
+    std.sys.arg(mut cmd, "-w")
+    std.sys.arg(mut cmd, "\n%{http_code}")
+    std.sys.arg(mut cmd, "-D")
+    std.sys.arg(mut cmd, hdr_path)
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, body_path)
+    if prev.active && prev.source == url && !prev.etag.is_empty() && is_safe_header_val(prev.etag) {
+        std.sys.arg(mut cmd, "-H")
+        std.sys.arg(mut cmd, "If-None-Match: ${prev.etag}")
+    }
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, url)
+    std.sys.timeout(mut cmd, SYNC_TIMEOUT_NS)
+
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => return .Err("curl failed for $url: ${std.text.show(e)}"),
+    }
+    let exit_ok = match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    if out.timed_out || !exit_ok {
+        return .Err("fetch $url failed: ${out.stderr.trim()}")
+    }
+    let code = parse_http_status(out.stdout)
+    let headers = std.sys.Fs.read_text(hdr_path) catch { _ => "" }
+    let etag = parse_etag_from_headers(headers)
+    if !is_safe_header_val(etag) {
+        etag = ""
+    }
+    if code == 304 {
+        if !prev.active {
+            return .Err("fetch $url: unexpected HTTP 304 without an active local catalog")
+        }
+        return .Ok((FetchResult { source: url.clone(), etag, not_modified: true }, []))
+    }
+    if code >= 500 {
+        return .Ok((FetchResult { source: url.clone(), etag, retry_fallback: true }, []))
+    }
+    if code != 200 {
+        return .Err("fetch $url: HTTP $code")
+    }
+    let st = std.sys.Fs.lstat(body_path) catch {
+        e => return .Err("stat downloaded archive: ${std.text.show(e)}"),
+    }
+    if st.kind != .File || st.len > MAX_TARBALL_BYTES {
+        return .Err("fetch $url: archive exceeds $MAX_TARBALL_BYTES bytes")
+    }
+    let bounded = std.sys.Fs.read_regular_bounded_nofollow(body_path, MAX_TARBALL_BYTES) catch {
+        e => return .Err("read downloaded archive: ${std.text.show(e)}"),
+    }
+    let data = std.bytes.Bytes.into_vec(move bounded)
+    if data.len() > MAX_TARBALL_BYTES {
+        return .Err("fetch $url: archive exceeds $MAX_TARBALL_BYTES bytes")
+    }
+    .Ok((FetchResult { source: url.clone(), sha256: sha256_hex(data.view_of()), etag }, data))
+}
+
+priv fn write_sync_manifest(dir: str, st: SyncStatus) -> Result<(), str> needs { std.sys.Fs } {
+    let json = std.json.encode_pretty(st)
+    let dst = std.path.join(dir, SYNC_MANIFEST_NAME)
+    let bytes = std.bytes.of_str("$json\n")
+    std.sys.Fs.write_atomic(dst, bytes.view_of()) catch {
+        e => return .Err("write $dst: ${std.text.show(e)}"),
+    }
+    .Ok(())
+}
+
+priv fn swap_dir(stage: str, target: str, now_ns: i64) -> Result<(), str> needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(target) catch { _ => false }
+    if !exists {
+        std.sys.Fs.rename(stage, target) catch {
+            e => return .Err("activate synced catalog: ${std.text.show(e)}"),
+        }
+        return .Ok(())
+    }
+    let backup = "$target.old-$now_ns"
+    std.sys.Fs.rename(target, backup) catch {
+        e => return .Err("backup existing catalog: ${std.text.show(e)}"),
+    }
+    let moved = std.sys.Fs.rename(stage, target) catch {
+        e => {
+            let _ = std.sys.Fs.rename(backup, target) catch { _ => () }
+            return .Err("swap synced catalog: ${std.text.show(e)}")
+        }
+    }
+    let _ = moved
+    let _ = std.sys.Fs.remove_tree(backup) catch { _ => () }
+    .Ok(())
+}
+
+priv fn cleanup_path(p: str) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.remove(p) catch { _ => () }
+}
+
+priv fn cleanup_tree(p: str) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.remove_tree(p) catch { _ => () }
+}
+
+/// Syncs community recipes from an HTTP(S) `.tar.gz` URL (via `curl` with ETag/`304` and fallback),
+/// a local `.tar.gz` archive, or a local directory containing `recipes/`.
+pub fn sync_recipes(source: str) -> Result<SyncStatus, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let src: str = source.clone()
+    if src.is_empty() {
+        src = std.sys.Env.var("BERNIE_RECIPES_URL") ?? ""
+    }
+    if src.is_empty() {
+        src = DEFAULT_SYNC_URL
+    }
+    let target = sync_dir()
+    let prev = read_sync_status()
+    let parent = std.path.parent(target) catch { NotFound {} => bernie.support.paths.data_dir() }
+    let _ = bernie.support.paths.ensure_dir(parent) catch {
+        e => return .Err("ensure $parent: ${std.text.show(e)}"),
+    }
+    let now_ts = std.sys.Clock.wall()
+    let now_rfc = std.time.format_rfc3339(now_ts)
+    let stage = std.path.join(parent, "recipes-sync-stage-${now_ts.ns}")
+    cleanup_tree(stage)
+    std.sys.Fs.make_dir_all(stage) catch {
+        e => return .Err("create stage dir: ${std.text.show(e)}"),
+    }
+    defer cleanup_tree(stage)
+
+    let used_source = src.clone()
+    let sha = ""
+    let etag = ""
+
+    if is_http_url(src) {
+        let body_path = std.path.join(parent, "recipes-sync-body-${now_ts.ns}.tar.gz")
+        let hdr_path = std.path.join(parent, "recipes-sync-headers-${now_ts.ns}.txt")
+        defer cleanup_path(body_path)
+        defer cleanup_path(hdr_path)
+
+        let primary = fetch_url_curl(src, prev, body_path, hdr_path)
+        let (res, data) = match primary {
+            .Ok((r, d)) => {
+                if r.retry_fallback && src == DEFAULT_SYNC_URL {
+                    match fetch_url_curl(FALLBACK_SYNC_URL, prev, body_path, hdr_path) {
+                        .Ok(fb) => fb,
+                        .Err(e) => return .Err(e),
+                    }
+                } else if r.retry_fallback {
+                    return .Err("fetch $src: HTTP 5xx")
+                } else {
+                    (r, d)
+                }
+            }
+            .Err(e) => {
+                if src == DEFAULT_SYNC_URL {
+                    match fetch_url_curl(FALLBACK_SYNC_URL, prev, body_path, hdr_path) {
+                        .Ok(fb) => fb,
+                        .Err(e2) => return .Err(e2),
+                    }
+                } else {
+                    return .Err(e)
+                }
+            }
+        }
+        if res.not_modified {
+            prev.default_source = DEFAULT_SYNC_URL
+            prev.source = res.source
+            prev.synced_at = now_rfc
+            prev.not_modified = true
+            if !res.etag.is_empty() { prev.etag = res.etag }
+            if write_sync_manifest(target, prev) is .Err(e) {
+                return .Err(e)
+            }
+            return .Ok(prev)
+        }
+        if res.retry_fallback {
+            return .Err("fetch ${res.source}: HTTP 5xx")
+        }
+        used_source = res.source
+        sha = res.sha256
+        etag = res.etag
+        if extract_tar_gz_safe(data.view_of(), stage) is .Err(e) {
+            return .Err(e)
+        }
+    } else {
+        let st = std.sys.Fs.stat(src) catch {
+            e => return .Err("stat $src: ${std.text.show(e)}"),
+        }
+        if st.kind == .Dir {
+            match copy_community_dir(src, stage) {
+                .Ok(sum) => sha = sum,
+                .Err(e) => return .Err(e),
+            }
+        } else {
+            if st.kind != .File || st.len > MAX_TARBALL_BYTES {
+                return .Err("$src exceeds $MAX_TARBALL_BYTES bytes or is not a regular file")
+            }
+            let bounded = std.sys.Fs.read_regular_bounded(src, MAX_TARBALL_BYTES) catch {
+                e => return .Err("read $src: ${std.text.show(e)}"),
+            }
+            let data = std.bytes.Bytes.into_vec(move bounded)
+            if data.len() > MAX_TARBALL_BYTES {
+                return .Err("$src exceeds $MAX_TARBALL_BYTES bytes")
+            }
+            sha = sha256_hex(data.view_of())
+            if extract_tar_gz_safe(data.view_of(), stage) is .Err(e) {
+                return .Err(e)
+            }
+        }
+    }
+
+    let recipes_dir = std.path.join(stage, "recipes")
+    let has_recipes = std.sys.Fs.exists(recipes_dir) catch { _ => false }
+    if !has_recipes {
+        return .Err("sync source '$used_source' contains no recipes/ directory")
+    }
+    let (loaded, load_errs) = load_community_dir(stage)
+    let launchable_count: u64 = 0
+    let eng_seen: Map<str, bool> = Map.new()
+    for i in 0..loaded.len() {
+        if loaded[i].fragment { continue }
+        launchable_count += 1
+        if !loaded[i].engine.is_empty() {
+            eng_seen.insert(loaded[i].engine.clone(), true)
+        }
+    }
+    if launchable_count == 0 {
+        if load_errs.len() > 0 {
+            return .Err("sync source '$used_source' yielded 0 valid recipes (${load_errs[0].source}: ${load_errs[0].error})")
+        }
+        return .Err("sync source '$used_source' yielded 0 recipes")
+    }
+    let engines = eng_seen.keys()
+    engines.sort()
+    let stage_prefix = if stage.ends_with("/") { stage.clone() } else { "$stage/" }
+    let err_msgs: Vec<str> = []
+    for i in 0..load_errs.len() {
+        let rel = std.text.strip_prefix(load_errs[i].source, stage_prefix) catch {
+            NotFound {} => load_errs[i].source.clone(),
+        }
+        err_msgs.push("$rel: ${load_errs[i].error}")
+    }
+    let status = SyncStatus {
+        active: true,
+        source: used_source,
+        default_source: DEFAULT_SYNC_URL,
+        synced_at: now_rfc,
+        sha256: sha,
+        etag,
+        not_modified: false,
+        recipe_count: launchable_count,
+        engines,
+        errors: err_msgs,
+    }
+    if write_sync_manifest(stage, status) is .Err(e) {
+        return .Err(e)
+    }
+    if swap_dir(stage, target, now_ts.ns) is .Err(e) {
+        return .Err(e)
+    }
+    .Ok(status)
+}

@@ -1,0 +1,205 @@
+/// Unit tests for `bernie.logdoc`.
+namespace bernie.logdoc.tests
+
+priv fn has_match(doc: bernie.logdoc.FindingsDoc, id: str) -> bool {
+    for i in 0..doc.matches.len() {
+        if doc.matches[i].id == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_match_line_no(doc: bernie.logdoc.FindingsDoc, id: str) -> u64 {
+    for i in 0..doc.matches.len() {
+        if doc.matches[i].id == id {
+            return doc.matches[i].line_no
+        }
+    }
+    0
+}
+
+priv fn find_match_line(doc: bernie.logdoc.FindingsDoc, id: str) -> str {
+    for i in 0..doc.matches.len() {
+        if doc.matches[i].id == id {
+            return doc.matches[i].line.clone()
+        }
+    }
+    ""
+}
+
+priv fn find_match_severity(doc: bernie.logdoc.FindingsDoc, id: str) -> str {
+    for i in 0..doc.matches.len() {
+        if doc.matches[i].id == id {
+            return doc.matches[i].severity.clone()
+        }
+    }
+    ""
+}
+
+test "classify_line_level detects error warn and info case-insensitively" {
+    assert bernie.logdoc.classify_line_level("INFO server listening on :8000") == "info"
+    assert bernie.logdoc.classify_line_level("WARNING: slow fallback selected") == "warn"
+    assert bernie.logdoc.classify_line_level("warn retrying request") == "warn"
+    assert bernie.logdoc.classify_line_level("Error: startup failed") == "error"
+    assert bernie.logdoc.classify_line_level("CRITICAL kernel abort") == "error"
+    assert bernie.logdoc.classify_line_level("fatal shutdown") == "error"
+    assert bernie.logdoc.classify_line_level("Traceback (most recent call last):") == "error"
+    assert bernie.logdoc.classify_line_level("RuntimeException in worker") == "error"
+    assert bernie.logdoc.classify_line_level("hipErrorNoBinaryForGpu") == "error"
+    assert bernie.logdoc.classify_line_level("HSA_STATUS_ERROR_INVALID_ISA") == "error"
+    assert bernie.logdoc.classify_line_level("torch.OutOfMemoryError: HIP out of memory") == "error"
+    assert bernie.logdoc.classify_line_level("Segmentation fault (core dumped)") == "error"
+    assert bernie.logdoc.classify_line_level("received SIGSEGV") == "error"
+    assert bernie.logdoc.classify_line_level("received sigabrt") == "error"
+}
+
+test "truncate_utf8_bytes cuts on valid UTF-8 boundaries" {
+    assert bernie.logdoc.truncate_utf8_bytes("hello", 10) == "hello"
+    assert bernie.logdoc.truncate_utf8_bytes("hello", 5) == "hello"
+    assert bernie.logdoc.truncate_utf8_bytes("hello", 3) == "hel"
+    assert bernie.logdoc.truncate_utf8_bytes("hello", 0) == ""
+
+    // 'é' is 2 bytes (0xC3 0xA9), '€' is 3 bytes (0xE2 0x82 0xAC).
+    let two_byte = "aé"
+    assert two_byte.len() == 3
+    assert bernie.logdoc.truncate_utf8_bytes(two_byte, 2) == "a"
+    assert bernie.logdoc.truncate_utf8_bytes(two_byte, 3) == "aé"
+
+    let three_byte = "a€b"
+    assert three_byte.len() == 5
+    assert bernie.logdoc.truncate_utf8_bytes(three_byte, 2) == "a"
+    assert bernie.logdoc.truncate_utf8_bytes(three_byte, 3) == "a"
+    assert bernie.logdoc.truncate_utf8_bytes(three_byte, 4) == "a€"
+}
+
+test "scan_log_findings detects curated rules and keeps first match per rule ID" {
+    // Build multi-line log with push (no `+` on str in Blood).
+    let log = "INFO boot\n"
+    log.push("ROCm platform is not available because no GPU is found\n")
+    log.push("open /dev/kfd: Permission denied\n")
+    log.push("World size (4) is larger than the number of available GPUs\n")
+    log.push("TensileLibrary_lazy_gfx1030.dat cannot open\n")
+    log.push("hipErrorOutOfMemory on rank 0\n")
+    log.push("hipErrorOutOfMemory on rank 1 duplicate\n")
+    log.push("KV cache has not enough space for sequence\n")
+    log.push("RCCL error during allreduce\n")
+    log.push("/dev/shm Bus error\n")
+    log.push("GatedRepoError: access denied\n")
+    log.push("RepositoryNotFoundError: missing\n")
+    log.push("OSError: [Errno 98] Address already in use\n")
+    log.push("Detected NaN in output logits\n")
+
+    let doc = bernie.logdoc.scan_log_findings("run-a", log)
+    assert doc.name == "run-a"
+    assert has_match(doc, "gpu.no-gpu")
+    assert has_match(doc, "gpu.kfd-access")
+    assert has_match(doc, "gpu.world-size")
+    assert has_match(doc, "kernels.tensile-library-missing")
+    assert has_match(doc, "oom.hip-oom")
+    assert has_match(doc, "oom.kv-cache")
+    assert has_match(doc, "p2p.rccl-error")
+    assert has_match(doc, "p2p.shm-full")
+    assert has_match(doc, "model.gated-repo")
+    assert has_match(doc, "model.not-found")
+    assert has_match(doc, "vllm.port-in-use")
+    assert has_match(doc, "vllm.nan-logits")
+
+    // First match wins for duplicate oom.hip-oom (line 6, not line 7).
+    assert find_match_line_no(doc, "oom.hip-oom") == 6
+    let oom_count: u64 = 0
+    for i in 0..doc.matches.len() {
+        if doc.matches[i].id == "oom.hip-oom" {
+            oom_count += 1
+        }
+    }
+    assert oom_count == 1
+
+    // Severity of nan-logits rule is warn.
+    assert find_match_severity(doc, "vllm.nan-logits") == "warn"
+    assert find_match_severity(doc, "gpu.no-gpu") == "error"
+}
+
+test "scan_log_findings scrubs secrets and truncates long matched lines" {
+    let secret = "hf_abcdefghijklmnopqrstuvwxyz1234"
+    let pad = std.text.repeat("x", 450)
+    let log = "GatedRepoError HF_TOKEN=$secret $pad\n"
+
+    let doc = bernie.logdoc.scan_log_findings("secret-run", log)
+    assert has_match(doc, "model.gated-repo")
+    let line = find_match_line(doc, "model.gated-repo")
+    assert !line.contains(secret)
+    assert line.contains("<redacted>")
+    assert line.len() <= bernie.logdoc.MAX_SHOWN_LINE
+}
+
+test "build_log_doc promotes finding lines, filters, tails, and scrubs" {
+    let tok = "sk-abcdefghijklmnopqrstuvwxyz1234"
+    let log = "INFO line one\n"
+    log.push("INFO /dev/kfd: Permission denied while opening\n")
+    log.push("WARNING slow path enabled\n")
+    log.push("INFO query Alpha with key=$tok\n")
+    log.push("INFO tail alpha final\n")
+
+    // Finding line (line 2) starts with INFO but is promoted to error.
+    match bernie.logdoc.build_log_doc("r1", "failed", log, 10, "error", "") {
+        .Ok(err_doc) => {
+            assert err_doc.name == "r1"
+            assert err_doc.state == "failed"
+            assert err_doc.total_lines == 5
+            assert !err_doc.truncated
+            assert err_doc.lines.len() == 1
+            assert err_doc.lines[0].no == 2
+            assert err_doc.lines[0].level == "error"
+        }
+        .Err(_) => assert false,
+    }
+
+    // Exact level filter: info excludes promoted error line 2 and warning line 3.
+    match bernie.logdoc.build_log_doc("r1", "running", log, 10, "info", "") {
+        .Ok(info_doc) => {
+            assert info_doc.lines.len() == 3
+            assert info_doc.lines[0].no == 1
+            assert info_doc.lines[1].no == 4
+            assert info_doc.lines[2].no == 5
+            assert !info_doc.lines[1].text.contains(tok)
+            assert info_doc.lines[1].text.contains("<redacted>")
+        }
+        .Err(_) => assert false,
+    }
+
+    // Exact level filter: warn keeps only warning line 3.
+    match bernie.logdoc.build_log_doc("r1", "running", log, 10, "warn", "") {
+        .Ok(warn_doc) => {
+            assert warn_doc.lines.len() == 1
+            assert warn_doc.lines[0].no == 3
+            assert warn_doc.lines[0].level == "warn"
+        }
+        .Err(_) => assert false,
+    }
+
+    // Empty level defaults to all; case-insensitive q + tail sets truncated.
+    match bernie.logdoc.build_log_doc("r1", "running", log, 1, "", "ALPHA") {
+        .Ok(q_doc) => {
+            assert q_doc.truncated
+            assert q_doc.lines.len() == 1
+            assert q_doc.lines[0].no == 5
+        }
+        .Err(_) => assert false,
+    }
+
+    // tail == 0 returns empty lines with truncated = true when matches exist.
+    match bernie.logdoc.build_log_doc("r1", "running", log, 0, "all", "") {
+        .Ok(zero_doc) => {
+            assert zero_doc.truncated
+            assert zero_doc.lines.len() == 0
+            assert zero_doc.total_lines == 5
+        }
+        .Err(_) => assert false,
+    }
+}
+
+test "build_log_doc rejects invalid tail and invalid level" {
+    assert bernie.logdoc.build_log_doc("r", "running", "INFO ok\n", bernie.logdoc.MAX_TAIL + 1, "all", "").is_err()
+    assert bernie.logdoc.build_log_doc("r", "running", "INFO ok\n", 10, "debug", "").is_err()
+}

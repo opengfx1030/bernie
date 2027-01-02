@@ -1,0 +1,652 @@
+/// Peer fleet registry and SSRF-safe summary fetcher matching Go
+/// `internal/support/fleet/fleet.go` and `dashboard/internal/api/fleet.go`.
+namespace bernie.fleet
+
+@derive(std.Json)
+pub struct FleetEntry {
+    pub name: str,
+    pub url: str,
+    pub token: str = "",
+}
+
+@derive(std.Json)
+pub struct FleetPublicEntry {
+    pub name: str,
+    pub url: str,
+}
+
+@derive(std.Json)
+pub struct GPUDetail {
+    pub index: u64,
+    pub name: str,
+    pub vram_total_gb: f64 = 0.0,
+    pub power_cap_w: f64 = 0.0,
+}
+
+@derive(std.Json)
+pub struct Summary {
+    pub name: str,
+    pub url: str = "",
+    pub me: bool = false,
+    pub reachable: bool = false,
+    pub error: str = "",
+    pub state: str = "",
+    pub recipe: str = "",
+    pub gpus: Vec<GPUDetail> = [],
+    pub vram_total_gb: f64 = 0.0,
+}
+
+@derive(std.Json)
+pub struct FleetList {
+    pub path: str,
+    pub hosts: Vec<Summary>,
+}
+
+@derive(std.Json)
+priv struct PeerGpu {
+    pub hip_index: i64 = -1,
+    pub index: u64 = 0,
+    pub name: str = "",
+    pub vram_bytes: u64 = 0,
+    pub vram_total: f64 = 0.0,
+    pub vram_total_gb: f64 = 0.0,
+    pub power_cap_w: f64 = 0.0,
+}
+
+@derive(std.Json)
+priv struct PeerHwDoc {
+    pub gpus: Vec<PeerGpu> = [],
+}
+
+@derive(std.Json)
+priv struct PeerRun {
+    pub state: str = "",
+    pub recipe: str = "",
+}
+
+@derive(std.Json)
+priv struct PeerRunsDoc {
+    pub runs: Vec<PeerRun> = [],
+}
+
+priv const GIB: f64 = 1073741824.0
+priv const MODE_0600: u32 = 384u32
+
+/// Path to `<config>/fleet.json`.
+pub fn fleet_path() -> str needs { std.sys.Env } {
+    std.path.join(bernie.support.paths.config_dir(), "fleet.json")
+}
+
+/// Validates a fleet entry name and peer base URL.
+pub fn validate_entry(name: str, url: str) -> Result<(), str> {
+    if name.is_empty() {
+        return .Err("fleet entry name is required")
+    }
+    if name.contains("..") {
+        return .Err("fleet entry name must not contain '..'")
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == 0 || b == '\r' || b == '\n' || std.text.is_ascii_space(b) {
+            return .Err("fleet entry name must not contain whitespace or control characters")
+        }
+        if b == '/' || b == '\\' {
+            return .Err("fleet entry name must not contain path separators")
+        }
+    }
+    if url.is_empty() {
+        return .Err("fleet peer url is required")
+    }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b == 0 || b < 32 || b == 127 || std.text.is_ascii_space(b) || b == '\\' {
+            return .Err("fleet peer url must not contain whitespace, control characters, or backslashes")
+        }
+    }
+    let rest = if url.starts_with("http://") {
+        url[7..url.len()]
+    } else if url.starts_with("https://") {
+        url[8..url.len()]
+    } else {
+        return .Err("fleet peer url must start with http:// or https://")
+    }
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    let auth = rest[0..end]
+    if auth.is_empty() {
+        return .Err("fleet peer url must include a non-empty host")
+    }
+    if auth.contains("@") {
+        return .Err("fleet peer url must not embed userinfo; pass bearer token separately")
+    }
+    let hostport = auth
+    if hostport.starts_with("[") {
+        let close = try { hostport.find("]")? } catch {
+            NotFound {} => return .Err("fleet peer url has unterminated IPv6 host"),
+        }
+        let host = hostport[1..close]
+        if host.is_empty() {
+            return .Err("fleet peer url must include a non-empty host")
+        }
+        let after = hostport[close + 1..hostport.len()]
+        if !after.is_empty() {
+            if !after.starts_with(":") || !is_valid_port(after[1..after.len()]) {
+                return .Err("fleet peer url has invalid port")
+            }
+        }
+        return .Ok(())
+    }
+    let colon_pos = try { hostport.find(":")? } catch { NotFound {} => hostport.len() }
+    if colon_pos < hostport.len() {
+        let host = hostport[0..colon_pos]
+        let port = hostport[colon_pos + 1..hostport.len()]
+        if host.is_empty() {
+            return .Err("fleet peer url must include a non-empty host")
+        }
+        if !is_valid_port(port) {
+            return .Err("fleet peer url has invalid port")
+        }
+        return .Ok(())
+    }
+    if hostport.is_empty() {
+        return .Err("fleet peer url must include a non-empty host")
+    }
+    .Ok(())
+}
+
+/// Loads fleet entries from the given JSON file. Returns empty when missing or invalid.
+pub fn load_entries_file(path: str) -> Vec<FleetEntry> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { _ => return [] }
+    std.json.decode<Vec<FleetEntry>>(text) catch { _ => [] }
+}
+
+/// Loads fleet entries from `<config>/fleet.json`.
+pub fn load_entries() -> Vec<FleetEntry> needs { std.sys.Env, std.sys.Fs } {
+    load_entries_file(fleet_path())
+}
+
+/// Saves fleet entries atomically to `path`. When any entry includes a token,
+/// the temporary file is created with mode `0600` (`O_CREAT|O_EXCL`) and
+/// explicitly `chmod 600` before any secret bytes are written.
+pub fn save_entries_file(path: str, entries: [FleetEntry]) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let parent = try { std.path.parent(path)? } catch { std.NotFound {} => "" }
+    if !parent.is_empty() && parent != "." {
+        bernie.support.paths.ensure_dir(parent) catch {
+            e => return .Err("ensure fleet dir: ${std.text.show(e)}"),
+        }
+    }
+    let list: Vec<FleetEntry> = Vec.with_capacity(entries.len())
+    let has_token = false
+    for e in entries {
+        if !e.token.is_empty() {
+            has_token = true
+        }
+        list.push(FleetEntry {
+            name: e.name.clone(),
+            url: e.url.clone(),
+            token: e.token.clone(),
+        })
+    }
+    let encoded = std.json.encode_pretty(list)
+    let payload = std.bytes.of_str("$encoded\n")
+    if !has_token {
+        std.sys.Fs.write_atomic(path, payload.view_of()) catch {
+            e => return .Err("write fleet file: ${std.text.show(e)}"),
+        }
+        return .Ok(())
+    }
+    let tmp = match create_secret_file(path, true, payload.view_of()) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    std.sys.Fs.rename(tmp, path) catch {
+        e => {
+            remove_quiet(tmp)
+            return .Err("rename fleet file: ${std.text.show(e)}")
+        }
+    }
+    .Ok(())
+}
+
+/// Adds a peer to `path`, rejecting invalid entries, control chars in tokens,
+/// and duplicate names. Returns the public entry without the token.
+pub fn add_peer_file(
+    path: str,
+    name: str,
+    url: str,
+    token: str,
+) -> Result<FleetPublicEntry, str> needs { std.sys.Fs, std.sys.Process } {
+    let clean_name = name.trim()
+    let clean_url = url.trim()
+    if validate_entry(clean_name, clean_url) is .Err(e) {
+        return .Err(e)
+    }
+    if has_cr_lf_nul(token) {
+        return .Err("fleet token must not contain CR, LF, or NUL")
+    }
+    let entries = load_entries_file(path)
+    for e in entries {
+        if e.name == clean_name {
+            return .Err("fleet entry '$clean_name' already exists")
+        }
+    }
+    entries.push(FleetEntry {
+        name: clean_name.clone(),
+        url: clean_url.clone(),
+        token: token.clone(),
+    })
+    if save_entries_file(path, entries.view_of()) is .Err(e) {
+        return .Err(e)
+    }
+    .Ok(FleetPublicEntry { name: clean_name, url: clean_url })
+}
+
+/// Adds a peer to `<config>/fleet.json`.
+pub fn add_peer(
+    name: str,
+    url: str,
+    token: str,
+) -> Result<FleetPublicEntry, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    add_peer_file(fleet_path(), name, url, token)
+}
+
+/// Removes a named peer from `path`.
+pub fn remove_peer_file(path: str, name: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let target = name.trim()
+    let entries = load_entries_file(path)
+    let kept: Vec<FleetEntry> = Vec.with_capacity(entries.len())
+    let found = false
+    for e in entries {
+        if e.name == target {
+            found = true
+            continue
+        }
+        kept.push(FleetEntry {
+            name: e.name.clone(),
+            url: e.url.clone(),
+            token: e.token.clone(),
+        })
+    }
+    if !found {
+        return .Err("no fleet entry named '$target'")
+    }
+    save_entries_file(path, kept.view_of())
+}
+
+/// Removes a named peer from `<config>/fleet.json`.
+pub fn remove_peer(name: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    remove_peer_file(fleet_path(), name)
+}
+
+/// Collects the local self row followed by one probed summary row per configured peer.
+/// Tokens are never passed on curl argv and never included in `Summary`.
+pub fn fleet_summary(root: str) -> FleetList needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let path = fleet_path()
+    let hosts: Vec<Summary> = Vec.new()
+    hosts.push(build_self_summary(root))
+    let entries = load_entries_file(path)
+    let cache_dir = bernie.support.paths.cache_dir()
+    for e in entries {
+        hosts.push(probe_peer(e, cache_dir))
+    }
+    FleetList { path, hosts }
+}
+
+priv fn build_self_summary(root: str) -> Summary needs { std.sys.Env, std.sys.Fs } {
+    let host = bernie.machine.probe_host(root)
+    let name = if host.hostname.trim().is_empty() {
+        "this box"
+    } else {
+        host.hostname.trim().clone()
+    }
+    let raw_gpus = bernie.machine.list_gpus(root)
+    let gpus: Vec<GPUDetail> = Vec.with_capacity(raw_gpus.len())
+    let total_vram: f64 = 0.0
+    for g in raw_gpus {
+        let vram_gb = g.vram_bytes.to_f64() / GIB
+        total_vram += vram_gb
+        gpus.push(GPUDetail {
+            index: g.hip_index,
+            name: g.name.clone(),
+            vram_total_gb: vram_gb,
+            power_cap_w: g.power_cap_w,
+        })
+    }
+    let state = "stopped"
+    let recipe = ""
+    let runs = bernie.runner.list_runs()
+    for r in runs {
+        if r.state == "serving" || r.state == "running" {
+            state = r.state.clone()
+            recipe = r.recipe.clone()
+            break
+        }
+    }
+    Summary {
+        name,
+        url: "",
+        me: true,
+        reachable: true,
+        error: "",
+        state,
+        recipe,
+        gpus,
+        vram_total_gb: total_vram,
+    }
+}
+
+priv fn probe_peer(
+    entry: FleetEntry,
+    cache_dir: str,
+) -> Summary needs { std.sys.Fs, std.sys.Process } {
+    let row = Summary {
+        name: entry.name.clone(),
+        url: entry.url.clone(),
+        me: false,
+        reachable: false,
+    }
+    if validate_entry(entry.name, entry.url) is .Err(e) {
+        row.error = scrub_peer_error(e, entry.token)
+        return row
+    }
+    let base_url = strip_trailing_slashes(entry.url)
+    let cfg_path = ""
+    if !entry.token.is_empty() {
+        if has_cr_lf_nul(entry.token) {
+            row.error = "fleet token must not contain CR, LF, or NUL"
+            return row
+        }
+        let escaped = curl_escape_quoted(entry.token)
+        let cfg_text = "header = \"Authorization: Bearer $escaped\"\n"
+        match write_secret_temp_file(cache_dir, "fleet-curl", cfg_text) {
+            .Ok(p) => { cfg_path = p },
+            .Err(e) => {
+                row.error = scrub_peer_error(e, entry.token)
+                return row
+            }
+        }
+    }
+    defer {
+        if !cfg_path.is_empty() {
+            remove_quiet(cfg_path)
+        }
+    }
+
+    let hw_body = match curl_get("$base_url/api/hw", cfg_path) {
+        .Ok(b) => b,
+        .Err(e) => {
+            row.error = scrub_peer_error(e, entry.token)
+            return row
+        }
+    }
+    let parsed_gpus = match decode_peer_hw(hw_body) {
+        .Ok(gs) => gs,
+        .Err(e) => {
+            row.error = scrub_peer_error(e, entry.token)
+            return row
+        }
+    }
+    let total_vram: f64 = 0.0
+    for g in parsed_gpus {
+        total_vram += g.vram_total_gb
+    }
+    row.reachable = true
+    row.gpus = move parsed_gpus
+    row.vram_total_gb = total_vram
+
+    if curl_get("$base_url/api/runs", cfg_path) is .Ok(runs_body) {
+        if decode_peer_runs(runs_body) is .Ok(runs) {
+            apply_peer_runs(mut row, runs.view_of())
+        }
+    }
+    row
+}
+
+priv fn curl_get(url: str, cfg_path: str) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "--silent")
+    std.sys.arg(mut cmd, "--show-error")
+    std.sys.arg(mut cmd, "--fail")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "3")
+    std.sys.arg(mut cmd, "--connect-timeout")
+    std.sys.arg(mut cmd, "2")
+    std.sys.arg(mut cmd, "--max-redirs")
+    std.sys.arg(mut cmd, "0")
+    std.sys.arg(mut cmd, "--max-filesize")
+    std.sys.arg(mut cmd, "262144")
+    std.sys.arg(mut cmd, "--proto")
+    std.sys.arg(mut cmd, "=http,https")
+    if !cfg_path.is_empty() {
+        let safe_cfg = if cfg_path.starts_with("-") { "./$cfg_path" } else { cfg_path.clone() }
+        std.sys.arg(mut cmd, "-K")
+        std.sys.arg(mut cmd, safe_cfg)
+    }
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, url)
+    std.sys.timeout(mut cmd, 5_000_000_000)
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => return .Err("peer request failed: ${std.text.show(e)}"),
+    }
+    if !exit_ok(out.status) {
+        let msg = out.stderr.trim()
+        if msg.is_empty() {
+            return .Err("peer request failed")
+        }
+        return .Err("peer request failed: $msg")
+    }
+    .Ok(out.stdout)
+}
+
+priv fn decode_peer_hw(body: str) -> Result<Vec<GPUDetail>, str> {
+    let trimmed = body.trim()
+    let raw: Vec<PeerGpu> = if trimmed.starts_with("[") {
+        std.json.decode<Vec<PeerGpu>>(trimmed) catch {
+            e => return .Err("peer /api/hw: ${std.text.show(e)}"),
+        }
+    } else if trimmed.starts_with("{") {
+        let doc = std.json.decode<PeerHwDoc>(trimmed) catch {
+            e => return .Err("peer /api/hw: ${std.text.show(e)}"),
+        }
+        move doc.gpus
+    } else {
+        return .Err("peer /api/hw: top-level value is not an array or object")
+    }
+    let out: Vec<GPUDetail> = Vec.with_capacity(raw.len())
+    for g in raw {
+        let idx: u64 = if g.hip_index >= 0 {
+            g.hip_index.to_u64()
+        } else {
+            g.index
+        }
+        let vram_gb: f64 = if g.vram_total_gb > 0.0 {
+            g.vram_total_gb
+        } else if g.vram_bytes > 0 {
+            g.vram_bytes.to_f64() / GIB
+        } else if g.vram_total > 0.0 {
+            g.vram_total / GIB
+        } else {
+            0.0
+        }
+        out.push(GPUDetail {
+            index: idx,
+            name: g.name.clone(),
+            vram_total_gb: vram_gb,
+            power_cap_w: g.power_cap_w,
+        })
+    }
+    .Ok(out)
+}
+
+priv fn decode_peer_runs(body: str) -> Result<Vec<PeerRun>, str> {
+    let trimmed = body.trim()
+    if trimmed.starts_with("[") {
+        let list = std.json.decode<Vec<PeerRun>>(trimmed) catch {
+            e => return .Err("peer /api/runs: ${std.text.show(e)}"),
+        }
+        return .Ok(list)
+    }
+    if trimmed.starts_with("{") {
+        let doc = std.json.decode<PeerRunsDoc>(trimmed) catch {
+            e => return .Err("peer /api/runs: ${std.text.show(e)}"),
+        }
+        return .Ok(move doc.runs)
+    }
+    .Err("peer /api/runs: top-level value is not an array or object")
+}
+
+priv fn apply_peer_runs(mut row: Summary, runs: [PeerRun]) {
+    if runs.len() == 0 {
+        row.state = "stopped"
+        return
+    }
+    let pick_idx: u64 = 0
+    for i in 0..runs.len() {
+        let st = runs[i].state
+        if st == "serving" || st == "running" {
+            pick_idx = i
+            break
+        }
+    }
+    row.state = runs[pick_idx].state.clone()
+    row.recipe = runs[pick_idx].recipe.clone()
+}
+
+priv fn write_secret_temp_file(
+    dir: str,
+    prefix: str,
+    content: str,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    bernie.support.paths.ensure_dir(dir) catch {
+        e => return .Err("ensure cache dir: ${std.text.show(e)}"),
+    }
+    let base = std.path.join(dir, ".$prefix.cfg")
+    let payload = std.bytes.of_str(content)
+    create_secret_file(base, false, payload.view_of())
+}
+
+priv fn create_secret_file(
+    base_path: str,
+    try_plain_tmp: bool,
+    payload: [u8],
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let (seed_a, seed_b) = std.sys.Fs.temp_seed("fleet")
+    let pid = std.sys.Process.pid()
+    for attempt in 0..16 {
+        let candidate = if try_plain_tmp && attempt == 0 {
+            "$base_path.tmp"
+        } else {
+            "$base_path.$pid.$seed_a.$seed_b.$attempt.tmp"
+        }
+        let fd = std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(candidate),
+            .ReadWriteCreateNew,
+            MODE_0600,
+        ) catch {
+            _ => {
+                if try_plain_tmp && attempt == 0 {
+                    remove_quiet(candidate)
+                }
+                continue
+            }
+        }
+        if chmod_600(candidate) is .Err(e) {
+            std.sys.Fs.close_quiet(move fd)
+            remove_quiet(candidate)
+            return .Err(e)
+        }
+        if write_bytes_and_close(move fd, payload) is .Err(e) {
+            remove_quiet(candidate)
+            return .Err(e)
+        }
+        return .Ok(candidate)
+    }
+    .Err("create temporary secret file failed")
+}
+
+priv fn chmod_600(path: str) -> Result<(), str> needs { std.sys.Process } {
+    let safe_path = if path.starts_with("-") { "./$path" } else { path.clone() }
+    let cmd = std.sys.command("/bin/chmod")
+    std.sys.arg(mut cmd, "600")
+    std.sys.arg(mut cmd, safe_path)
+    std.sys.timeout(mut cmd, 3_000_000_000)
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => return .Err("chmod 600 failed: ${std.text.show(e)}"),
+    }
+    if !exit_ok(out.status) {
+        return .Err("chmod 600 failed: ${out.stderr.trim()}")
+    }
+    .Ok(())
+}
+
+priv fn write_bytes_and_close(move fd: std.os.Fd, bytes: [u8]) -> Result<(), str> needs { std.sys.Fs } {
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes) catch {
+        e => return .Err("write file: ${std.text.show(e)}"),
+    }
+    .Ok(())
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.remove(path) catch { _ => () }
+}
+
+priv fn exit_ok(status: std.sys.Exit) -> bool {
+    match status {
+        .Code { code } => code == 0,
+        .Signal { .. } => false,
+        .Unknown => false,
+    }
+}
+
+priv fn is_valid_port(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) {
+            return false
+        }
+    }
+    let n = try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } | std.Overflow {} => return false,
+    }
+    n > 0 && n <= 65535
+}
+
+priv fn has_cr_lf_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32 || b == 127 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn curl_escape_quoted(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"")
+}
+
+priv fn strip_trailing_slashes(url: str) -> str {
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == '/' {
+        end -= 1
+    }
+    url[0..end].clone()
+}
+
+priv fn scrub_peer_error(msg: str, token: str) -> str {
+    let cleaned = if !token.is_empty() {
+        msg.replace(token, "[REDACTED]")
+    } else {
+        msg.clone()
+    }
+    bernie.support.redact.scrub_text(cleaned)
+}

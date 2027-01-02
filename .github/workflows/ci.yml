@@ -2,7 +2,7 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [main, blood-rewrite]
   pull_request:
 
 permissions:
@@ -33,7 +33,7 @@ jobs:
       - name: shellcheck
         run: |
           sudo apt-get install -y --no-install-recommends shellcheck >/dev/null
-          shellcheck scripts/install.sh scripts/test-install.sh
+          shellcheck scripts/install.sh scripts/test-install.sh scripts/check-blood.sh scripts/test-dash-blood.sh
       - name: linux static build
         run: make linux
       - name: version stamp
@@ -45,6 +45,106 @@ jobs:
           ./bin/bernie-linux-amd64 version
           ./bin/bernie-linux-amd64 --json recipe validate
           ./bin/bernie-linux-amd64 --json hw > /dev/null
+
+  blood:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: install clang
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends clang >/dev/null
+          fi
+          clang --version
+      - name: install blood v0.0.30 (checksum verified)
+        run: |
+          set -euo pipefail
+          ver=0.0.30
+          archive="blood-${ver}-linux-x86_64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${ver}"
+          work="${RUNNER_TEMP}/blood-install"
+          dir="${HOME}/.local/blood"
+          rm -rf "${work}" "${dir}"
+          mkdir -p "${work}" "${HOME}/.local" "${dir}"
+          curl -fsSL "${base}/${archive}" -o "${work}/${archive}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${work}/SHA256SUMS.txt"
+          (
+            cd "${work}"
+            awk -v f="${archive}" '$2 == f' SHA256SUMS.txt > archive.sha256
+            test -s archive.sha256
+            sha256sum -c archive.sha256
+          )
+          tar -xzf "${work}/${archive}" -C "${dir}"
+          test -x "${dir}/blood"
+          test -s "${dir}/std-store/sysroot.k2"
+          echo "${dir}" >> "${GITHUB_PATH}"
+          rm -rf "${work}"
+      - name: blood version
+        run: blood --version
+      - name: check, lint, unit tests, and build
+        run: scripts/check-blood.sh --build
+      - name: smoke (CLI, MCP, and dashboard HTTP)
+        run: |
+          set -euo pipefail
+          bin="${PWD}/bin/bernie-blood"
+          ci_root="${RUNNER_TEMP}/bernie-ci"
+          rm -rf "${ci_root}"
+          mkdir -p "${ci_root}/cfg/bernie" "${ci_root}/state/bernie" "${ci_root}/cache/bernie"
+          export XDG_CONFIG_HOME="${ci_root}/cfg"
+          export XDG_STATE_HOME="${ci_root}/state"
+          export XDG_CACHE_HOME="${ci_root}/cache"
+
+          "${bin}" version
+          "${bin}" hw --root /nonexistent --json > /dev/null
+          rc=0
+          "${bin}" doctor --root /nonexistent --json > "${ci_root}/doctor.json" || rc=$?
+          test "${rc}" -eq 0 -o "${rc}" -eq 1
+          grep -q '"checks"' "${ci_root}/doctor.json"
+          "${bin}" setup --root /nonexistent --json > /dev/null
+          "${bin}" models --json > /dev/null
+          "${bin}" config show --json > /dev/null
+          "${bin}" fleet list --root /nonexistent --json > /dev/null
+          "${bin}" bench suites --json | grep -q '"groups"'
+
+          tool_count="$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
+            | "${bin}" mcp --root /nonexistent \
+            | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); print(len(d["result"]["tools"]))')"
+          echo "MCP tools: ${tool_count}"
+          test "${tool_count}" -eq 22
+
+          scripts/test-dash-blood.sh
+
+          port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+          "${bin}" dash --listen "127.0.0.1:${port}" --root /nonexistent > "${ci_root}/dash.log" 2>&1 &
+          dash_pid=$!
+          trap 'kill "${dash_pid}" 2>/dev/null || true; wait "${dash_pid}" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 30); do
+            if curl -fsS "http://127.0.0.1:${port}/api/hw" > /dev/null 2>&1; then
+              break
+            fi
+            sleep 0.2
+          done
+          curl -fsS "http://127.0.0.1:${port}/" | grep -qi '<html'
+          echo "GET / (embedded HTML) OK"
+          curl -fsS "http://127.0.0.1:${port}/js/boot.js" > /dev/null
+          echo "GET /js/boot.js (embedded JS) OK"
+          for ep in /api/hw /api/glossary /api/bench/suites /api/onboarding /api/prefs /api/fleet /api/topo/check /api/download/limit /api/gpus/history /api/runs /api/bench /api/discover /api/recipes /api/harness/tools /api/harness/runs; do
+            body="$(curl -fsS "http://127.0.0.1:${port}${ep}")"
+            case "${ep}" in
+              /api/discover) grep -q '"servers"' <<< "${body}" ;;
+              /api/recipes) grep -q '"recipes"' <<< "${body}" ;;
+              /api/harness/tools) grep -q '"betterbench"' <<< "${body}" ;;
+            esac
+            echo "GET ${ep} OK"
+          done
+      - name: upload bernie-blood-linux-amd64 artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: bernie-blood-linux-amd64
+          path: bin/bernie-blood
+          if-no-files-found: error
 
   # Separate job so a vulnerability report never hides a build failure. The tool
   # version is pinned; bump it on purpose (Dependabot cannot see this line).

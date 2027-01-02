@@ -1,0 +1,757 @@
+/// Host fit checking, recipe listing, variant overlay, and launch planning.
+namespace bernie.recipe
+
+priv fn arch_summary(gpus: [bernie.machine.Gpu]) -> str {
+    let counts: Map<str, u64> = Map.new()
+    for i in 0..gpus.len() {
+        let g = gpus[i].gfx
+        let cur = counts.lookup_str(g) ?? 0
+        counts.insert(g.clone(), cur + 1)
+    }
+    let ks = counts.keys()
+    ks.sort()
+    let parts: Vec<str> = []
+    for i in 0..ks.len() {
+        let k = ks[i]
+        let n = counts.lookup_str(k) ?? 0
+        parts.push("${n}x $k")
+    }
+    if parts.len() == 0 { "none" } else { std.text.join(parts, ", ") }
+}
+
+/// Compares a recipe's hardware requirements against detected GPUs.
+pub fn check_fit(r: Recipe, gpus: [bernie.machine.Gpu], has_gpu_data: bool) -> Fit {
+    let modes = recipe_modes(r)
+    let reasons: Vec<str> = []
+    if !has_gpu_data {
+        reasons.push("no GPU data")
+        return Fit { status: FIT_UNKNOWN, reasons, modes }
+    }
+    let match_count: u64 = 0
+    let vram_ok: u64 = 0
+    let arch_list = r.hardware.arch.view_of()
+    for i in 0..gpus.len() {
+        let g = gpus[i]
+        if !bernie.machine.arch_match(arch_list, g.gfx) {
+            continue
+        }
+        match_count += 1
+        if r.hardware.min_vram_gib_per_gpu <= 0.0 || g.vram_bytes.to_f64() >= r.hardware.min_vram_gib_per_gpu * gib_bytes() {
+            vram_ok += 1
+        }
+    }
+    let arch_joined = std.text.join(r.hardware.arch, "/")
+    if match_count == 0 {
+        reasons.push("arch: needs $arch_joined; host has ${arch_summary(gpus)}")
+    } else if match_count < r.hardware.gpus {
+        reasons.push("gpus: needs ${r.hardware.gpus} $arch_joined GPUs; host has $match_count")
+    } else if vram_ok < r.hardware.gpus {
+        reasons.push("vram: needs ${r.hardware.min_vram_gib_per_gpu} GiB per GPU; $vram_ok of $match_count matching GPUs have it")
+    }
+    let status = if reasons.len() == 0 { FIT_YES } else { FIT_NO }
+    Fit { status, reasons, modes }
+}
+
+/// Produces a sorted recipe listing filtered by fit unless `all` is true.
+pub fn list_recipes(
+    recipes: [Recipe],
+    errors: [LoadError],
+    gpus: [bernie.machine.Gpu],
+    has_gpu_data: bool,
+    all: bool,
+) -> Listing {
+    let out_errors: Vec<LoadError> = []
+    for i in 0..errors.len() {
+        out_errors.push(LoadError {
+            source: errors[i].source.clone(),
+            error: errors[i].error.clone(),
+        })
+    }
+    let entries: Vec<ListEntry> = []
+    for i in 0..recipes.len() {
+        let r = recipes[i]
+        if r.fragment { continue }
+        let v_errs = validate_recipe(r)
+        if v_errs.len() > 0 {
+            out_errors.push(LoadError {
+                source: r.source.clone(),
+                error: std.text.join(v_errs, "; "),
+            })
+            continue
+        }
+        let fit = check_fit(r, gpus, has_gpu_data)
+        if !all && fit.status == FIT_NO {
+            continue
+        }
+        let max_seq = recipe_max_seq_len(r)
+        let img_digest = match r.runtime.docker {
+            .Some(dk) => dk.digest.clone(),
+            .None => "",
+        }
+        let modes = clone_vec_str(fit.modes.view_of())
+        let required_inputs: Vec<str> = []
+        let iks = sorted_input_keys(r.inputs)
+        for j in 0..iks.len() {
+            let ik = iks[j]
+            if r.inputs.get_view_str(ik) is .Some(spec) {
+                if spec.required && spec.default_val.is_empty() {
+                    required_inputs.push(ik.clone())
+                }
+            }
+        }
+        entries.push(ListEntry {
+            id: r.id.clone(),
+            name: r.name.clone(),
+            description: r.description.clone(),
+            status: r.status.clone(),
+            schema: r.schema,
+            engine: r.engine.clone(),
+            model: r.model.source.clone(),
+            hf_repo: r.model.hf_repo.clone(),
+            download_gb: r.model.download_gb,
+            gpus: r.hardware.gpus,
+            arch: clone_vec_str(r.hardware.arch.view_of()),
+            max_seq_len: max_seq,
+            context_tier: context_tier(max_seq),
+            default_mode: r.runtime.default_mode.clone(),
+            required_inputs,
+            variants: sorted_variant_keys(r.variants),
+            engine_commit: r.engine_pin.commit.clone(),
+            image_digest: img_digest,
+            perf: extract_perf_headline(r.receipts.view_of()),
+            modes,
+            fit,
+            source: r.source.clone(),
+        })
+    }
+    entries.sort_by { a, b => std.text.cmp(a.id, b.id) }
+    Listing { recipes: entries, errors: out_errors }
+}
+
+/// Applies a named variant overlay onto a cloned copy of `r`.
+/// Entries set to `NULL_SENTINEL` delete inherited args or mark env vars unset.
+pub fn apply_variant(r: Recipe, variant: str) -> Result<Recipe, str> {
+    if variant.is_empty() {
+        return .Ok(clone_recipe(r))
+    }
+    let .Some(v) = r.variants.get_view_str(variant) else {
+        if r.variants.len() == 0 {
+            return .Err("recipe ${r.id} has no variant '$variant' (no variants defined)")
+        }
+        let avail = std.text.join(sorted_variant_keys(r.variants), ", ")
+        return .Err("recipe ${r.id} has no variant '$variant' (available: $avail)")
+    }
+    let out = clone_recipe(r)
+    let eks = v.env.keys()
+    for i in 0..eks.len() {
+        let k = eks[i]
+        if v.env.get_view_str(k) is .Some(val) {
+            if val.to_owned() == NULL_SENTINEL {
+                let _ = out.env.remove(k)
+            } else {
+                out.env.insert(k.clone(), val.to_owned())
+            }
+        }
+    }
+    let aks = v.args.keys()
+    for i in 0..aks.len() {
+        let k = aks[i]
+        if v.args.get_view_str(k) is .Some(val) {
+            if val.to_owned() == NULL_SENTINEL {
+                let _ = out.args.remove(k)
+            } else {
+                out.args.insert(k.clone(), val.to_owned())
+            }
+        }
+    }
+    .Ok(out)
+}
+
+priv fn parse_sets(sets: [str]) -> Result<Map<str, str>, str> {
+    let out: Map<str, str> = Map.new()
+    for i in 0..sets.len() {
+        let s = sets[i]
+        let eq = s.find("=") catch {
+            NotFound {} => return .Err("--set expects KEY=VALUE, got '$s'"),
+        }
+        let k = s[0..eq].trim()
+        let v = s[(eq + 1)..s.len()].clone()
+        if k.is_empty() {
+            return .Err("--set expects non-empty key, got '$s'")
+        }
+        out.insert(k.clone(), v)
+    }
+    .Ok(out)
+}
+
+priv fn interpolate(s: str, vals: Map<str, str>) -> str {
+    let out: str = ""
+    let last: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if i + 1 < s.len() && s.byte(i) == '$' && s.byte(i + 1) == '{' {
+            let close = s.find_from("}", i + 2) catch { NotFound {} => s.len() }
+            if close < s.len() {
+                let name = s[(i + 2)..close]
+                if vals.get_view_str(name) is .Some(v) {
+                    if i > last { out.push(s[last..i]) }
+                    out.push(v.to_owned())
+                    i = close + 1
+                    last = i
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    if last < s.len() { out.push(s[last..s.len()]) }
+    out
+}
+
+priv fn has_docker_image(r: Recipe) -> bool {
+    match r.runtime.docker {
+        .Some(dk) => !dk.image.is_empty(),
+        .None => false,
+    }
+}
+
+priv fn normalize_mode(r: Recipe, requested: str) -> Result<str, str> {
+    if requested.is_empty() {
+        return match r.runtime.default_mode {
+            "docker" | "container" => {
+                if has_docker_image(r) { .Ok(MODE_CONTAINER) } else { .Ok(MODE_HOST) }
+            }
+            "bare" | "host" => .Ok(MODE_HOST),
+            "" => {
+                if has_docker_image(r) { .Ok(MODE_CONTAINER) } else { .Ok(MODE_HOST) }
+            }
+            _ => .Ok(MODE_HOST),
+        }
+    }
+    match requested {
+        "host" | "bare" => .Ok(MODE_HOST),
+        "container" | "docker" => {
+            if has_docker_image(r) {
+                .Ok(MODE_CONTAINER)
+            } else {
+                match r.runtime.docker {
+                    .Some(_) => .Err("recipe ${r.id} has no container image; use --mode host"),
+                    .None => .Err("recipe ${r.id} needs features not in any published image; use --mode host"),
+                }
+            }
+        }
+        _ => .Err("mode must be host or container, not '$requested'"),
+    }
+}
+
+/// Resolves missing required `MODEL` input against locally cached HF snapshots
+/// when `r.model.hf_repo` matches a cached repo. Returns `(sets, warnings)`.
+pub fn auto_resolve_sets(
+    r: Recipe,
+    sets: [str],
+    cached: [bernie.models.CachedModel],
+) -> (Vec<str>, Vec<str>) {
+    let out_sets: Vec<str> = clone_vec_str(sets)
+    let warnings: Vec<str> = []
+    let has_model_set = false
+    for i in 0..sets.len() {
+        let s = sets[i]
+        if (try s.find("=")) is .Ok(eq) {
+            if s[0..eq].trim() == "MODEL" {
+                has_model_set = true
+                break
+            }
+        }
+    }
+    if has_model_set || r.model.hf_repo.trim().is_empty() {
+        return (out_sets, warnings)
+    }
+    let needs_model = match r.inputs.get_view_str("MODEL") {
+        .Some(spec) => spec.required && spec.default_val.is_empty(),
+        .None => false,
+    }
+    if !needs_model {
+        return (out_sets, warnings)
+    }
+    let want_repo = r.model.hf_repo.trim()
+    for i in 0..cached.len() {
+        let m = cached[i]
+        if m.snapshot_sha.is_empty() || m.hub_cache.is_empty() {
+            continue
+        }
+        if std.text.eq_ignore_ascii_case(m.repo.trim(), want_repo) {
+            let dir_name = "models--${m.repo.replace("/", "--")}"
+            let snap_path = std.path.join(
+                std.path.join(std.path.join(m.hub_cache, "hub"), dir_name),
+                std.path.join("snapshots", m.snapshot_sha),
+            )
+            out_sets.push("MODEL=$snap_path")
+            warnings.push("auto-resolved MODEL from local HF cache: $snap_path")
+            return (out_sets, warnings)
+        }
+    }
+    (out_sets, warnings)
+}
+
+/// Resolves a recipe into an executable `Plan` with variant overlay, input interpolation,
+/// and digest-pinned container image (unless `opts.use_latest_tag` is true).
+pub fn build_plan(r: Recipe, opts: PlanOptions) -> Result<Plan, str> {
+    if r.fragment {
+        return .Err("${r.id} is a fragment; fragments are only used through extends")
+    }
+    let resolved = match apply_variant(r, opts.variant) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let v_errs = validate_recipe(resolved)
+    if v_errs.len() > 0 {
+        let joined = std.text.join(v_errs, "; ")
+        return .Err("recipe ${resolved.id} is not valid: $joined")
+    }
+    let mode = match normalize_mode(resolved, opts.mode) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(e),
+    }
+    let given = match parse_sets(opts.sets.view_of()) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(e),
+    }
+    let input_vals: Map<str, str> = Map.new()
+    let missing: Vec<str> = []
+    let iks = sorted_input_keys(resolved.inputs)
+    for i in 0..iks.len() {
+        let k = iks[i]
+        let .Some(spec) = resolved.inputs.get_view_str(k) else { continue }
+        let val = given.lookup_str(k) ?? spec.default_val.clone()
+        if spec.required && val.is_empty() {
+            if k == "MODEL" && !resolved.model.hf_repo.trim().is_empty() {
+                missing.push("input MODEL is required: --set MODEL=... (hf_repo: ${resolved.model.hf_repo.trim()})")
+            } else {
+                missing.push("input $k is required: --set $k=...")
+            }
+        }
+        input_vals.insert(k.clone(), val)
+    }
+    if missing.len() > 0 {
+        return .Err("recipe ${resolved.id}: ${std.text.join(missing, "; ")}")
+    }
+    // Allow --set keys for ad-hoc substitutions as well.
+    let gks = given.keys()
+    for i in 0..gks.len() {
+        let k = gks[i]
+        if !input_vals.contains_str(k) {
+            if given.get_view_str(k) is .Some(v) {
+                input_vals.insert(k.clone(), v.to_owned())
+            }
+        }
+    }
+
+    let model = interpolate(resolved.model.source, input_vals)
+    let local = model.starts_with("/")
+    let plan_name = if opts.name.is_empty() { resolved.id.clone() } else { opts.name.clone() }
+
+    let selected_gpus: Vec<u64> = []
+    let hip_devices: str = ""
+    let gpu_select_reason: str = ""
+    if opts.has_gpu_data && opts.gpus.len() > 0 {
+        let vram_ok_indices: Vec<u64> = []
+        let arch_only_indices: Vec<u64> = []
+        let arch_list = resolved.hardware.arch.view_of()
+        for i in 0..opts.gpus.len() {
+            let g = opts.gpus[i]
+            if !bernie.machine.arch_match(arch_list, g.gfx) {
+                continue
+            }
+            arch_only_indices.push(g.hip_index)
+            if resolved.hardware.min_vram_gib_per_gpu <= 0.0
+                || g.vram_bytes.to_f64() >= resolved.hardware.min_vram_gib_per_gpu * gib_bytes() {
+                vram_ok_indices.push(g.hip_index)
+            }
+        }
+        let need = if resolved.hardware.gpus > 0 { resolved.hardware.gpus } else { 1 }
+        let candidates = if vram_ok_indices.len() >= need || arch_only_indices.len() <= vram_ok_indices.len() {
+            vram_ok_indices
+        } else {
+            arch_only_indices
+        }
+        if candidates.len() > 0 {
+            let take = if candidates.len() < need { candidates.len() } else { need }
+            let hip_parts: Vec<str> = []
+            for i in 0..take {
+                let idx = candidates[i]
+                selected_gpus.push(idx)
+                hip_parts.push("$idx")
+            }
+            hip_devices = std.text.join(hip_parts, ",")
+            let arch_label = if resolved.hardware.arch.len() > 0 {
+                std.text.join(resolved.hardware.arch, "/")
+            } else {
+                "matching"
+            }
+            gpu_select_reason = "selected $take $arch_label GPU(s)"
+        }
+    }
+
+    let env: Map<str, str> = Map.new()
+    let eks = sorted_str_keys(resolved.env)
+    for i in 0..eks.len() {
+        let k = eks[i]
+        if resolved.env.get_view_str(k) is .Some(raw) {
+            let owned = raw.to_owned()
+            if owned != NULL_SENTINEL {
+                env.insert(k.clone(), interpolate(owned, input_vals))
+            }
+        }
+    }
+    if !hip_devices.is_empty() && !resolved.env.contains_str("HIP_VISIBLE_DEVICES") {
+        env.insert("HIP_VISIBLE_DEVICES", hip_devices.clone())
+    }
+    if !env.contains_str("HF_HUB_OFFLINE") {
+        env.insert("HF_HUB_OFFLINE", if local { "1" } else { "0" })
+    }
+    if !env.contains_str("TRANSFORMERS_OFFLINE") {
+        env.insert("TRANSFORMERS_OFFLINE", if local { "1" } else { "0" })
+    }
+
+    let command: Vec<str> = []
+    if resolved.runtime.bare is .Some(br) {
+        for i in 0..br.command.len() {
+            command.push(interpolate(br.command[i], input_vals))
+        }
+    }
+
+    let args: Vec<str> = []
+    if command.len() == 0 {
+        args.push(model.clone())
+    }
+    let port: u64 = DEFAULT_PORT
+    let aks = sorted_str_keys(resolved.args)
+    for i in 0..aks.len() {
+        let k = aks[i]
+        let .Some(raw) = resolved.args.get_view_str(k) else { continue }
+        let owned = raw.to_owned()
+        if owned == NULL_SENTINEL { continue }
+        let v = interpolate(owned, input_vals)
+        if k == "port" {
+            let p = std.num.parse_u64(v.trim()) ?? 0
+            if p == 0 || p > 65535 {
+                return .Err("args.port: want a TCP port, got '$v'")
+            }
+            port = p
+        }
+        if v == "false" {
+            continue
+        }
+        args.push("--$k")
+        if v != "true" {
+            args.push(v)
+        }
+    }
+    if command.len() == 0 && !resolved.model.served_name.is_empty() && !resolved.args.contains_str("served-model-name") {
+        args.push("--served-model-name")
+        args.push(interpolate(resolved.model.served_name, input_vals))
+    }
+    if command.len() == 0 && !resolved.model.revision.is_empty() && !resolved.args.contains_str("revision") {
+        args.push("--revision")
+        args.push(interpolate(resolved.model.revision, input_vals))
+    }
+
+    let warnings: Vec<str> = []
+    let image: str = ""
+    let image_digest: str = ""
+    let shm_size: str = ""
+    if mode == MODE_CONTAINER {
+        if resolved.runtime.docker is .Some(dk) {
+            shm_size = if !dk.shm_size.is_empty() { dk.shm_size.clone() } else { DEFAULT_SHM_SIZE }
+            image = dk.image.clone()
+            if !dk.digest.is_empty() {
+                if opts.use_latest_tag {
+                    warnings.push("using mutable image tag ${dk.image}; bypassing pinned digest ${dk.digest} (--latest)")
+                } else {
+                    image = pinned_image(dk.image, dk.digest)
+                    image_digest = dk.digest.clone()
+                }
+            }
+        }
+    }
+
+    let exec_env: Vec<str> = []
+    let final_eks = sorted_str_keys(env)
+    for i in 0..final_eks.len() {
+        let k = final_eks[i]
+        if env.get_view_str(k) is .Some(v) {
+            exec_env.push("$k=${v.to_owned()}")
+        }
+    }
+    let exec_argv: Vec<str> = []
+    if mode == MODE_CONTAINER {
+        exec_argv.push("docker")
+        exec_argv.push("run")
+        exec_argv.push("--rm")
+        exec_argv.push("--device=/dev/kfd")
+        exec_argv.push("--device=/dev/dri")
+        exec_argv.push("--shm-size")
+        exec_argv.push(shm_size.clone())
+        for i in 0..exec_env.len() {
+            exec_argv.push("-e")
+            exec_argv.push(exec_env[i].clone())
+        }
+        exec_argv.push(image.clone())
+        if command.len() > 0 {
+            for i in 0..command.len() {
+                exec_argv.push(command[i].clone())
+            }
+        } else {
+            exec_argv.push("serve")
+        }
+        for i in 0..args.len() {
+            exec_argv.push(args[i].clone())
+        }
+    } else {
+        if command.len() > 0 {
+            for i in 0..command.len() {
+                exec_argv.push(command[i].clone())
+            }
+        } else {
+            exec_argv.push("vllm")
+            exec_argv.push("serve")
+        }
+        for i in 0..args.len() {
+            exec_argv.push(args[i].clone())
+        }
+    }
+
+    .Ok(Plan {
+        recipe: resolved.id.clone(),
+        name: plan_name,
+        mode,
+        engine: resolved.engine.clone(),
+        variant: opts.variant.clone(),
+        engine_commit: resolved.engine_pin.commit.clone(),
+        image,
+        image_digest,
+        model,
+        port,
+        gpus: selected_gpus,
+        hip_devices,
+        gpu_select_reason,
+        shm_size,
+        env,
+        args,
+        command,
+        exec: .Some(PlanExec { argv: exec_argv, env: exec_env }),
+        warnings,
+    })
+}
+
+priv fn is_template_placeholder(v: str) -> bool {
+    let t = v.trim()
+    let inner = if t.starts_with("$$$${") && t.ends_with("}") && t.len() > 4 {
+        t[3..(t.len() - 1)]
+    } else if t.starts_with("$${") && t.ends_with("}") && t.len() > 3 {
+        t[2..(t.len() - 1)]
+    } else {
+        return false
+    }
+    if inner.is_empty() {
+        return false
+    }
+    for i in 0..inner.len() {
+        let b = inner.byte(i)
+        let ok = std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn redact_env_map(src: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.with_capacity(src.len())
+    let ks = src.keys()
+    for i in 0..ks.len() {
+        let k = ks[i]
+        let .Some(rv) = src.get_view_str(k) else { continue }
+        let v = rv.to_owned()
+        if v == NULL_SENTINEL || v.is_empty() || is_template_placeholder(v) {
+            out.insert(k.clone(), v)
+        } else if bernie.support.redact.is_sensitive_key(k) {
+            out.insert(k.clone(), "<redacted>")
+        } else {
+            out.insert(k.clone(), bernie.support.redact.scrub_text(v))
+        }
+    }
+    out
+}
+
+priv fn redact_args_vec(src: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(src.len())
+    let redact_next = false
+    for i in 0..src.len() {
+        let a = src[i]
+        if redact_next {
+            redact_next = false
+            if is_template_placeholder(a) || a.is_empty() {
+                out.push(a.clone())
+            } else {
+                out.push("<redacted>")
+            }
+            continue
+        }
+        if a.starts_with("-") {
+            let eq = a.find("=") catch { NotFound {} => a.len() }
+            if eq < a.len() {
+                let flag = a[0..eq]
+                let val = a[eq + 1..a.len()]
+                if bernie.support.redact.is_sensitive_key(flag) && !val.is_empty() && !is_template_placeholder(val) {
+                    out.push("${flag}=<redacted>")
+                    continue
+                }
+            } else if bernie.support.redact.is_sensitive_key(a) {
+                out.push(a.clone())
+                redact_next = true
+                continue
+            }
+        }
+        out.push(bernie.support.redact.scrub_text(a))
+    }
+    out
+}
+
+priv fn clone_vec_u64(xs: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        out.push(xs[i])
+    }
+    out
+}
+
+priv fn redact_exec_env_entry(entry: str) -> str {
+    let eq = entry.find("=") catch { NotFound {} => return bernie.support.redact.scrub_text(entry) }
+    let k = entry[0..eq]
+    let v = entry[(eq + 1)..entry.len()]
+    if v == NULL_SENTINEL || v.is_empty() || is_template_placeholder(v) {
+        entry.clone()
+    } else if bernie.support.redact.is_sensitive_key(k) {
+        "$k=<redacted>"
+    } else {
+        "$k=${bernie.support.redact.scrub_text(v)}"
+    }
+}
+
+priv fn redact_exec_argv(src: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(src.len())
+    let redact_next = false
+    let redact_env_next = false
+    for i in 0..src.len() {
+        let a = src[i]
+        if redact_env_next {
+            redact_env_next = false
+            out.push(redact_exec_env_entry(a))
+            continue
+        }
+        if redact_next {
+            redact_next = false
+            if is_template_placeholder(a) || a.is_empty() {
+                out.push(a.clone())
+            } else {
+                out.push("<redacted>")
+            }
+            continue
+        }
+        if a == "-e" || a == "--env" {
+            out.push(a.clone())
+            redact_env_next = true
+            continue
+        }
+        if a.starts_with("-e=") {
+            out.push("-e=${redact_exec_env_entry(a[3..a.len()].clone())}")
+            continue
+        }
+        if a.starts_with("--env=") {
+            out.push("--env=${redact_exec_env_entry(a[6..a.len()].clone())}")
+            continue
+        }
+        if a.starts_with("-") {
+            let eq = a.find("=") catch { NotFound {} => a.len() }
+            if eq < a.len() {
+                let flag = a[0..eq]
+                let val = a[eq + 1..a.len()]
+                if bernie.support.redact.is_sensitive_key(flag) && !val.is_empty() && !is_template_placeholder(val) {
+                    out.push("${flag}=<redacted>")
+                    continue
+                }
+            } else if bernie.support.redact.is_sensitive_key(a) {
+                out.push(a.clone())
+                redact_next = true
+                continue
+            }
+        }
+        out.push(bernie.support.redact.scrub_text(a))
+    }
+    out
+}
+
+priv fn redact_plan_exec(exec_opt: Option<PlanExec>) -> Option<PlanExec> {
+    let .Some(ex) = exec_opt else { return .None }
+    let env_out: Vec<str> = Vec.with_capacity(ex.env.len())
+    for i in 0..ex.env.len() {
+        env_out.push(redact_exec_env_entry(ex.env[i]))
+    }
+    .Some(PlanExec {
+        argv: redact_exec_argv(ex.argv.view_of()),
+        env: env_out,
+    })
+}
+
+/// Returns a copy of `p` with secret env vars, sensitive flag values, and credential shapes redacted.
+pub fn redact_plan(p: Plan) -> Plan {
+    Plan {
+        recipe: p.recipe.clone(),
+        name: p.name.clone(),
+        mode: p.mode.clone(),
+        engine: p.engine.clone(),
+        variant: p.variant.clone(),
+        engine_commit: p.engine_commit.clone(),
+        image: bernie.support.redact.scrub_text(p.image),
+        image_digest: p.image_digest.clone(),
+        model: bernie.support.redact.scrub_text(p.model),
+        port: p.port,
+        gpus: clone_vec_u64(p.gpus.view_of()),
+        hip_devices: p.hip_devices.clone(),
+        gpu_select_reason: p.gpu_select_reason.clone(),
+        shm_size: p.shm_size.clone(),
+        env: redact_env_map(p.env),
+        args: redact_args_vec(p.args.view_of()),
+        command: redact_args_vec(p.command.view_of()),
+        exec: redact_plan_exec(p.exec),
+        warnings: scrub_vec_str(p.warnings.view_of()),
+    }
+}
+
+priv fn scrub_vec_str(src: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(bernie.support.redact.scrub_text(src[i]))
+    }
+    out
+}
+
+/// Returns a copy of `r` with secret env vars and arg values redacted (preserving template placeholders).
+pub fn redact_recipe(r: Recipe) -> Recipe {
+    let out = clone_recipe(r)
+    out.env = redact_env_map(r.env)
+    out.args = redact_env_map(r.args)
+    let vks = out.variants.keys()
+    for i in 0..vks.len() {
+        let vk = vks[i]
+        if r.variants.get_view_str(vk) is .Some(vs) {
+            out.variants.insert(vk.clone(), VariantSpec {
+                description: vs.description.clone(),
+                env: redact_env_map(vs.env),
+                args: redact_env_map(vs.args),
+            })
+        }
+    }
+    out
+}

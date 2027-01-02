@@ -1,0 +1,200 @@
+/// Unit tests for `bernie.flow` (P2P checklist, setup plan, connect snippets,
+/// share report scrubbing, glossary, prefs, bench suites, CSV export, onboarding).
+namespace bernie.flow.tests
+
+test "p2p_checklist on empty root skips and stays ready" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let rep = bernie.flow.p2p_checklist("/empty-host", "")
+        assert rep.ready
+        assert rep.summary.skip == 1
+        assert rep.summary.fail == 0
+        assert rep.checklist.len() == 1
+        assert rep.checklist[0].id == "kfd_links"
+        assert rep.checklist[0].status == "skip"
+    }
+}
+
+test "build_setup_plan on empty root is read-only and detects os pkg manager" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/fedora-root/etc")?
+        std.sys.write_text("/fedora-root/etc/os-release", "ID=fedora\nPRETTY_NAME=\"Fedora Linux\"\n")?
+        let plan = bernie.flow.build_setup_plan("/fedora-root")
+        assert plan.os_id == "fedora"
+        assert plan.pkg_manager == "dnf"
+        assert !plan.ready
+        assert plan.steps.len() > 0
+        let saw_root = false
+        for i in 0..plan.steps.len() {
+            if plan.steps[i].root_required {
+                saw_root = true
+            }
+        }
+        assert saw_root
+    }
+}
+
+test "build_connection defaults to openai, dedups v1, escapes model, rejects unknown" {
+    let c1 = bernie.flow.build_connection("", "run1", "http://127.0.0.1:8000/", "my-model")
+    assert c1 is .Ok(_)
+    if c1 is .Ok(conn1) {
+        assert conn1.app == "openai"
+        assert conn1.base_url == "http://127.0.0.1:8000/v1"
+        assert conn1.config.contains("OPENAI_BASE_URL=http://127.0.0.1:8000/v1")
+        assert conn1.config.contains("\"model\":\"my-model\"")
+    }
+
+    let c2 = bernie.flow.build_connection("opencode", "run1", "http://127.0.0.1:8000/v1/", "org/model\"v1")
+    assert c2 is .Ok(_)
+    if c2 is .Ok(conn2) {
+        assert conn2.app == "opencode"
+        assert conn2.base_url == "http://127.0.0.1:8000/v1"
+        assert conn2.config.contains("\"$$schema\": \"https://opencode.ai/config.json\"")
+        assert conn2.config.contains("\\\"v1")
+    }
+
+    let c3 = bernie.flow.build_connection("openwebui", "run1", "http://127.0.0.1:8000/v1", "m")
+    assert c3 is .Ok(_)
+    if c3 is .Ok(conn3) {
+        assert conn3.app == "openwebui"
+        assert conn3.config.contains("OPENAI_API_BASE_URL=http://127.0.0.1:8000/v1")
+    }
+
+    assert bernie.flow.build_connection("bogus", "run1", "http://127.0.0.1:8000", "m") is .Err(_)
+    assert bernie.flow.build_connection("openai", "run1", "", "m") is .Err(_)
+    assert bernie.flow.build_connection("openai", "run1", "http://127.0.0.1:8000\nX", "m") is .Err(_)
+}
+
+test "scrub_report_text strips host, user, home, and secrets with accurate counts" {
+    let raw = "host=gpu-box01 user=alice home=/home/alice/models auth=Bearer abcdefghijklmnopqrstuvwxyz1234 key=sk-abcdefghijklmnopqrstuvwxyz123456"
+    let (cleaned, hh, uh, moh, sh) = bernie.flow.scrub_report_text(raw, "gpu-box01", "alice", "/home/alice")
+    assert !cleaned.contains("gpu-box01")
+    assert !cleaned.contains("alice")
+    assert !cleaned.contains("/home/alice")
+    assert !cleaned.contains("sk-abcdefghijklmnopqrstuvwxyz123456")
+    assert cleaned.contains("<host>")
+    assert cleaned.contains("<user>")
+    assert cleaned.contains("~/models")
+    assert cleaned.contains("<redacted>")
+    assert hh == 1
+    assert uh == 1
+    assert moh == 1
+    assert sh == 2
+
+    let (word_clean, wh, _, _, _) = bernie.flow.scrub_report_text("mail available on ai", "ai", "", "")
+    assert word_clean == "mail available on <host>"
+    assert wh == 1
+}
+
+test "glossary_doc returns all 33 terms" {
+    let doc = bernie.flow.glossary_doc()
+    assert doc.words.len() == 33
+    assert doc.words[0].term == "AMD"
+    assert doc.words[32].term == "PLE"
+}
+
+test "validate_pref_value enforces allowlist and value constraints" {
+    assert bernie.flow.is_valid_pref_key("mode")
+    assert !bernie.flow.is_valid_pref_key("secret_token")
+
+    assert bernie.flow.validate_pref_value("mode", "") is .Ok(_)
+    assert bernie.flow.validate_pref_value("mode", "host") is .Ok(_)
+    assert bernie.flow.validate_pref_value("mode", "container") is .Ok(_)
+    assert bernie.flow.validate_pref_value("mode", "vm") is .Err(_)
+
+    assert bernie.flow.validate_pref_value("engine", "docker") is .Ok(_)
+    assert bernie.flow.validate_pref_value("engine", "podman") is .Ok(_)
+    assert bernie.flow.validate_pref_value("engine", "lxc") is .Err(_)
+
+    assert bernie.flow.validate_pref_value("device_access", "classic") is .Ok(_)
+    assert bernie.flow.validate_pref_value("device_access", "cdi") is .Ok(_)
+    assert bernie.flow.validate_pref_value("device_access", "auto") is .Ok(_)
+    assert bernie.flow.validate_pref_value("device_access", "root") is .Err(_)
+
+    assert bernie.flow.validate_pref_value("venv", "/opt/venv\nrm -rf") is .Err(_)
+    assert bernie.flow.validate_pref_value("recipes_source", "https://example.com/r.tar.gz") is .Ok(_)
+    assert bernie.flow.validate_pref_value("recipes_source", "file:///etc/passwd") is .Err(_)
+    assert bernie.flow.validate_pref_value("recipes_source", "https:///missing-host") is .Err(_)
+    assert bernie.flow.validate_pref_value("unknown", "x") is .Err(_)
+
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("BERNIE_CONFIG_DIR", "/flow-cfg")
+        let r1 = bernie.flow.set_pref("engine", "podman")
+        assert r1 is .Ok(_)
+        let r2 = bernie.flow.unset_pref("engine")
+        assert r2 is .Ok(_)
+        let rep = bernie.flow.prefs_report()
+        assert rep.keys.len() == 6
+        assert rep.items.len() == 6
+    }
+}
+
+test "bench_suites returns 3 suites with 64-char sha256 hex digests" {
+    let suites = bernie.flow.bench_suites()
+    assert suites.len() == 3
+    assert suites[0].id == "quick"
+    assert suites[1].id == "standard"
+    assert suites[2].id == "qualify"
+    for i in 0..suites.len() {
+        assert suites[i].digest.len() == 64
+        for j in 0..64 {
+            assert std.text.is_ascii_hexdigit(suites[i].digest.byte(j))
+        }
+    }
+}
+
+test "csv_escape_cell and bench_result_csv neutralize formulas and redact secrets" {
+    assert bernie.flow.csv_escape_cell("=cmd|' /C calc'!A0", true) == "'=cmd|' /C calc'!A0"
+    assert bernie.flow.csv_escape_cell("+1", true) == "'+1"
+    assert bernie.flow.csv_escape_cell("-1", true) == "'-1"
+    assert bernie.flow.csv_escape_cell("@SUM(A1)", true) == "'@SUM(A1)"
+    assert bernie.flow.csv_escape_cell("a,b\"c", false) == "\"a,b\"\"c\""
+
+    let res = bernie.bench.BenchResult {
+        id: "=run1",
+        time: "2027-01-02T00:00:00Z",
+        model: "org/model",
+        tag: "sk-abcdefghijklmnopqrstuvwxyz123456",
+        cells: [
+            bernie.bench.Cell {
+                group: "short,c1",
+                input_len: 512,
+                output_len: 128,
+                concurrency: 1,
+                num_prompts: 2,
+                completed: 2,
+                failed: 0,
+                ttft_p50_ms: 12.5,
+                ttft_p95_ms: 25.0,
+                median_decode_tok_s: 45.25,
+                output_tok_s: 44.0,
+                prefill_tok_s: 1200.75,
+            },
+        ],
+    }
+    let csv = bernie.flow.bench_result_csv(res)
+    assert csv.contains("'=run1,")
+    assert csv.contains("\"short,c1\"")
+    assert csv.contains("<redacted>")
+    assert !csv.contains("sk-abcdefghijklmnopqrstuvwxyz123456")
+    assert csv.contains("12.50,25.00,45.25,44.00,1200.75")
+}
+
+test "build_onboarding on empty root has ordered steps and non-empty next" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("BERNIE_STATE_DIR", "/flow-state")
+        std.sys.Env.Test.set("BERNIE_DATA_DIR", "/flow-data")
+        let doc = bernie.flow.build_onboarding("/empty-host", "host", "")
+        assert doc.mode == "host"
+        assert doc.next == "hardware"
+        assert doc.steps.len() == 8
+        assert doc.steps[0].id == "hardware"
+        assert doc.steps[1].id == "access"
+        assert doc.steps[2].id == "rocm"
+        assert doc.steps[3].id == "python-env"
+        assert doc.steps[4].id == "recipe"
+        assert doc.steps[5].id == "serve"
+        assert doc.steps[6].id == "verify"
+        assert doc.steps[7].id == "bench"
+        assert doc.facts.len() == 4
+    }
+}

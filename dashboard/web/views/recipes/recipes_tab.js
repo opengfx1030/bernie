@@ -81,10 +81,11 @@ async function viewRecipes(root) {
     return Array.isArray(a) ? (a.join(", ") || "–") : (a ? String(a) : "–");
   };
   const planCommand = (plan) => {
-    if (plan && plan.command) return plan.command;
     const argv = plan && plan.exec && Array.isArray(plan.exec.argv) ? plan.exec.argv : [];
     if (argv.length) return argv.map((a) => sh(String(a))).join(" ");
-    return "bernie serve " + ((plan && plan.recipe) || st.selectedId) + " --mode " + ((plan && plan.mode) || st.mode);
+    if (plan && typeof plan.command === "string" && plan.command.trim()) return plan.command;
+    if (plan && Array.isArray(plan.command) && plan.command.length) return plan.command.map((a) => sh(String(a))).join(" ");
+    return "bernie serve " + sh(String((plan && plan.recipe) || st.selectedId)) + " --mode " + sh(String((plan && plan.mode) || st.mode));
   };
 
   function paintHead() {
@@ -215,7 +216,13 @@ async function viewRecipes(root) {
     const shown = st.recipes.filter((r) => st.filter === "all" ? true
       : st.filter === "fits" ? isFitting(r) : engineOf(r) === st.filter);
     const selectRecipe = (id) => {
-      if (st.selectedId !== id) st.variant = "";
+      if (st.selectedId !== id) {
+        st.variant = "";
+        const r = st.recipes.find((x) => x.id === id);
+        const dm = r && r.default_mode;
+        if (dm === "docker" || dm === "container") st.mode = "container";
+        else if (dm === "bare" || dm === "host") st.mode = "host";
+      }
       st.selectedId = id; st.plan = null; st.planKey = ""; st.planError = ""; paintRecipes();
     };
     const rows = shown.map((r) => {
@@ -259,26 +266,20 @@ async function viewRecipes(root) {
 
   function paintPlanControls() {
     const selRecipe = st.recipes.find((r) => r.id === st.selectedId);
-    const selLine = selRecipe
-      ? h("p.small.recipes-plan-selected", h("b", "Selected: "), (selRecipe.name || selRecipe.id) + " (" + engineOf(selRecipe) + ")")
-      : null;
+    const reqInputs = selRecipe && Array.isArray(selRecipe.required_inputs) ? selRecipe.required_inputs : [];
+    const reqPh = reqInputs.map((k) => k + "=" + (k === "MODEL" && selRecipe.hf_repo ? selRecipe.hf_repo : "/path/to/" + k.toLowerCase())).join(" ");
+    const reqHint = (reqInputs.length || (selRecipe && selRecipe.download_gb > 0)) ? h("p.small.muted", [reqInputs.length ? "Required input(s): " + reqInputs.join(", ") : "", selRecipe.download_gb > 0 ? "~" + selRecipe.download_gb + " GB download" : ""].filter(Boolean).join(" · ")) : null;
+    const selLine = selRecipe ? h("p.small.recipes-plan-selected", h("b", "Selected: "), (selRecipe.name || selRecipe.id) + " (" + engineOf(selRecipe) + ")") : null;
     const modeSel = h("select", { id: "recipes-plan-mode" },
       h("option", { value: "container", selected: st.mode === "container" }, "Container (recommended)"),
       h("option", { value: "host", selected: st.mode === "host" }, "Host (local Python)"));
-    const overrideInput = h("input", {
-      id: "recipes-plan-overrides",
-      type: "text", value: st.overrideText,
-      placeholder: "args.port=8000 args.max-model-len=32768",
-    });
+    const overrideInput = h("input", { id: "recipes-plan-overrides", type: "text", value: st.overrideText, placeholder: reqPh || "args.port=8000 args.max-model-len=32768" });
     const modeField = h("div.recipes-plan-field", h("label", { for: "recipes-plan-mode" }, "Mode"), modeSel);
     const variants = selRecipe && Array.isArray(selRecipe.variants) ? selRecipe.variants : [];
     if (st.variant && !variants.includes(st.variant)) st.variant = "";
-    const variantSel = variants.length ? h("select.recipes-plan-variant", { id: "recipes-plan-variant" },
-      h("option", { value: "", selected: !st.variant }, "Default"),
-      variants.map((v) => h("option", { value: v, selected: st.variant === v }, v))) : null;
+    const variantSel = variants.length ? h("select.recipes-plan-variant", { id: "recipes-plan-variant" }, h("option", { value: "", selected: !st.variant }, "Default"), variants.map((v) => h("option", { value: v, selected: st.variant === v }, v))) : null;
     const variantField = variantSel ? h("div.recipes-plan-field", h("label", { for: "recipes-plan-variant" }, "Variant"), variantSel) : null;
-    const overrideField = h("div.recipes-plan-field.recipes-plan-field-grow",
-      h("label", { for: "recipes-plan-overrides" }, "Overrides"), overrideInput);
+    const overrideField = h("div.recipes-plan-field.recipes-plan-field-grow", h("label", { for: "recipes-plan-overrides" }, "Overrides"), overrideInput);
     const previewBtn = h("button", { type: "button", disabled: !st.selectedId }, "Preview plan");
     const ready = !!(st.plan && st.planKey === currentPlanKey());
     const startBtn = h("button", { type: "button", disabled: !ready }, "Start server");
@@ -318,12 +319,10 @@ async function viewRecipes(root) {
             ? "Preview the plan for " + st.selectedId + " (" + st.mode + ") before starting the server."
             : "Select a recipe above, then preview its plan.");
 
-    const exportHint = st.selectedId
-      ? cmdBlock("bernie recipe export " + sh(st.selectedId) + " --format v2", "Copy export command")
-      : null;
+    const exportHint = st.selectedId ? cmdBlock("bernie recipe export " + sh(st.selectedId) + " --format v2", "Copy export command") : null;
 
     put(planBox, cardHead("Launch plan", st.selectedId ? "/api/recipes/" + encodeURIComponent(st.selectedId) + "/plan" : ""),
-      selLine,
+      selLine, reqHint,
       h("div.recipes-plan-controls", modeField, variantField, overrideField, previewBtn, startBtn), detail, exportHint);
   }
 
@@ -373,12 +372,9 @@ async function viewRecipes(root) {
     st.recipes = recipesDoc && Array.isArray(recipesDoc.recipes) ? recipesDoc.recipes : (Array.isArray(recipesDoc) ? recipesDoc : []);
     st.recipeErrors = (recipesDoc && Array.isArray(recipesDoc.errors)) ? recipesDoc.errors : [];
     st.sync = syncDoc;
-    if (!st.selectedId && st.recipes.length) {
-      const best = st.recipes.find((r) => fitStatus(r) === "fits") || st.recipes[0];
-      st.selectedId = best.id; st.variant = "";
-    } else if (st.selectedId && !st.recipes.some((r) => r.id === st.selectedId)) {
-      st.selectedId = st.recipes[0] ? st.recipes[0].id : ""; st.variant = ""; st.plan = null; st.planKey = "";
-    }
+    const syncMode = (r) => { if (r && (r.default_mode === "docker" || r.default_mode === "container")) st.mode = "container"; else if (r && (r.default_mode === "bare" || r.default_mode === "host")) st.mode = "host"; };
+    if (!st.selectedId && st.recipes.length) { const best = st.recipes.find((r) => fitStatus(r) === "fits") || st.recipes[0]; st.selectedId = best.id; st.variant = ""; syncMode(best); }
+    else if (st.selectedId && !st.recipes.some((r) => r.id === st.selectedId)) { const fb = st.recipes[0] || null; st.selectedId = fb ? fb.id : ""; st.variant = ""; st.plan = null; st.planKey = ""; syncMode(fb); }
     st.tuning = tuningDoc; st.doctor = doctorDoc; st.jobs = Array.isArray(jobsDoc) ? jobsDoc : [];
     if (typeof adv === "object" && adv) {
       adv.errors = adv.errors || {};

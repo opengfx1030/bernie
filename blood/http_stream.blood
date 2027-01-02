@@ -1,0 +1,1602 @@
+/// Pure-Blood streaming HTTP/1.1 SSE client with hardened `curl` fallback.
+/// Uses direct TCP sockets for plain `http://` loopback and IP-literal targets
+/// to measure real TTFT and inter-token stalls, and falls back to `curl` with
+/// a scratch request file under `bernie.support.paths.cache_dir()` (never `/tmp`,
+/// never `-d` on argv) for `https://` or non-IP hostnames.
+namespace bernie.httpstream
+
+priv const DEFAULT_TIMEOUT_SECS: u64 = 60
+priv const MAX_TIMEOUT_SECS: u64 = 86_400
+priv const DEFAULT_MAX_RESPONSE_BYTES: u64 = 67_108_864
+priv const MAX_HEADER_BYTES: u64 = 65_536
+priv const STALL_THRESHOLD_NS: u64 = 250_000_000
+priv const RECV_CHUNK_BYTES: u64 = 4096
+
+/// Outcome and streaming timing metrics for one OpenAI-compatible HTTP request.
+@derive(std.Json)
+pub struct StreamResult {
+    pub ok: bool = false,
+    pub status_code: u64 = 0,
+    pub text: str = "",
+    pub reasoning: str = "",
+    pub prompt_tokens: u64 = 0,
+    pub completion_tokens: u64 = 0,
+    pub cached_tokens: Option<i64> = .None,
+    pub ttft_ms: f64 = 0.0,
+    pub latency_ms: f64 = 0.0,
+    pub decode_tok_s: f64 = 0.0,
+    pub stalls_250ms: u64 = 0,
+    pub has_nan: bool = false,
+    pub streaming: bool = false,
+    pub error: str = "",
+}
+
+priv struct StreamAcc {
+    pub text: str = "",
+    pub reasoning: str = "",
+    pub prompt_tokens: u64 = 0,
+    pub completion_tokens: u64 = 0,
+    pub cached_tokens: Option<i64> = .None,
+    pub has_nan: bool = false,
+    pub has_first_token: bool = false,
+    pub ttft_ms: f64 = 0.0,
+    pub last_token_ns: u64 = 0,
+    pub stalls_250ms: u64 = 0,
+    pub saw_done: bool = false,
+    pub saw_sse_data: bool = false,
+    pub error_msg: str = "",
+}
+
+priv struct ParsedHeaders {
+    pub status_code: u64 = 0,
+    pub is_sse: bool = false,
+    pub is_chunked: bool = false,
+    pub content_length: Option<u64> = .None,
+}
+
+priv struct ChunkedDecoder {
+    pub phase: u8 = 0,
+    pub buf: Vec<u8>,
+    pub pos: u64 = 0,
+    pub remaining: u64 = 0,
+}
+
+priv struct LineFeed {
+    pub buf: Vec<u8>,
+    pub pos: u64 = 0,
+}
+
+priv fn has_ctl_or_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32 || b == 127 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+priv fn parse_port_strict(s: str) -> Result<u16, str> {
+    if s.is_empty() {
+        return .Err("empty port")
+    }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) {
+            return .Err("invalid port '$s'")
+        }
+    }
+    let n = std.num.parse_u64(s) catch {
+        std.Malformed { .. } => return .Err("invalid port '$s'"),
+        std.Overflow {} => return .Err("port out of range '$s'"),
+    }
+    if n == 0 || n > 65535 {
+        return .Err("port out of range '$s': must be 1..=65535")
+    }
+    .Ok(n.to_u16())
+}
+
+/// Parses an `http://` or `https://` URL into `(scheme, host, port, base_path)`.
+/// Rejects control chars/NUL, non-http(s) schemes, empty hosts, userinfo, and invalid ports.
+/// Unbrackets IPv6 literals (e.g. `[::1]:8000` -> `"::1"`), applies default ports `80`/`443`,
+/// and strips trailing `/` from `base_path`.
+pub fn parse_http_hostport(url: str) -> Result<(str, str, u16, str), str> {
+    if url.is_empty() {
+        return .Err("empty URL")
+    }
+    if has_ctl_or_nul(url) {
+        return .Err("URL contains control characters or NUL")
+    }
+    let sep = url.find("://") catch {
+        NotFound {} => return .Err("URL missing scheme://"),
+    }
+    let scheme = std.text.ascii_lower_str(url[0..sep].clone())
+    let default_port: u16 = if scheme == "http" {
+        80
+    } else if scheme == "https" {
+        443
+    } else {
+        return .Err("unsupported URL scheme '$scheme': must be http or https")
+    }
+
+    let rest = url[(sep + 3)..url.len()]
+    let auth_end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            auth_end = i
+            break
+        }
+    }
+    let auth = rest[0..auth_end]
+    if auth.is_empty() {
+        return .Err("URL has empty host")
+    }
+    for i in 0..auth.len() {
+        let b = auth.byte(i)
+        if b == '@' || b == '\\' || std.text.is_ascii_space(b) {
+            return .Err("URL authority contains disallowed character")
+        }
+    }
+
+    let host = ""
+    let port: u16 = default_port
+    if auth.starts_with("[") {
+        let close = auth.find("]") catch {
+            NotFound {} => return .Err("unterminated IPv6 host bracket"),
+        }
+        host = auth[1..close].clone()
+        if host.is_empty() {
+            return .Err("empty IPv6 host")
+        }
+        let after = auth[(close + 1)..auth.len()]
+        if !after.is_empty() {
+            if !after.starts_with(":") {
+                return .Err("invalid characters after IPv6 host bracket")
+            }
+            port = match parse_port_strict(after[1..after.len()]) {
+                .Ok(p) => p,
+                .Err(e) => return .Err(e),
+            }
+        }
+    } else {
+        let colon_count: u64 = 0
+        let last_colon: u64 = 0
+        for i in 0..auth.len() {
+            if auth.byte(i) == ':' {
+                colon_count += 1
+                last_colon = i
+            }
+        }
+        if colon_count == 0 {
+            host = auth.clone()
+        } else if colon_count == 1 {
+            host = auth[0..last_colon].clone()
+            port = match parse_port_strict(auth[(last_colon + 1)..auth.len()]) {
+                .Ok(p) => p,
+                .Err(e) => return .Err(e),
+            }
+        } else {
+            return .Err("IPv6 host must be bracketed")
+        }
+    }
+
+    if host.is_empty() {
+        return .Err("URL has empty host")
+    }
+
+    let raw_path = ""
+    if auth_end < rest.len() && rest.byte(auth_end) == '/' {
+        let path_end = rest.len()
+        for i in auth_end..rest.len() {
+            let b = rest.byte(i)
+            if b == '?' || b == '#' {
+                path_end = i
+                break
+            }
+        }
+        raw_path = rest[auth_end..path_end].clone()
+    }
+    while (raw_path.len() > 0 && raw_path.ends_with("/")) {
+        raw_path = raw_path[0..(raw_path.len() - 1)].clone()
+    }
+    .Ok((scheme, host, port, raw_path))
+}
+
+/// Reports whether `s` contains the UTF-8 replacement character (`0xEF 0xBF 0xBD`).
+pub fn has_utf8_replacement(s: str) -> bool {
+    if s.len() < 3 {
+        return false
+    }
+    let i: u64 = 0
+    while (i + 2 < s.len()) {
+        if s.byte(i) == 0xEF && s.byte(i + 1) == 0xBF && s.byte(i + 2) == 0xBD {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn matches_unquoted_keyword(s: str, at: u64, kw_lower: str) -> bool {
+    let klen = kw_lower.len()
+    if at + klen > s.len() {
+        return false
+    }
+    if at > 0 && is_word_byte(s.byte(at - 1)) {
+        return false
+    }
+    for j in 0..klen {
+        if std.text.ascii_lower(s.byte(at + j)) != kw_lower.byte(j) {
+            return false
+        }
+    }
+    (at + klen == s.len()) || !is_word_byte(s.byte(at + klen))
+}
+
+/// Reports whether `payload` contains an unquoted `NaN`, `Infinity`, or `inf`
+/// token outside JSON string literals. Quoted prose such as `"infinity is unbounded"`
+/// or `"NaN"` returns `false`.
+pub fn has_unquoted_json_nan(payload: str) -> bool {
+    let i: u64 = 0
+    let in_str = false
+    let escaped = false
+    while (i < payload.len()) {
+        let b = payload.byte(i)
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if b == '"' {
+            in_str = true
+            i += 1
+            continue
+        }
+        if matches_unquoted_keyword(payload, i, "nan")
+            || matches_unquoted_keyword(payload, i, "infinity")
+            || matches_unquoted_keyword(payload, i, "inf") {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn elapsed_ms(t0_ns: u64, t1_ns: u64) -> f64 {
+    if t1_ns >= t0_ns {
+        (t1_ns - t0_ns).to_f64() / 1_000_000.0
+    } else {
+        0.0
+    }
+}
+
+priv fn record_token_timing(mut acc: StreamAcc, t0_ns: u64, now_ns: u64) {
+    if !acc.has_first_token {
+        acc.has_first_token = true
+        acc.ttft_ms = elapsed_ms(t0_ns, now_ns)
+        acc.last_token_ns = now_ns
+    } else {
+        if now_ns >= acc.last_token_ns && (now_ns - acc.last_token_ns) >= STALL_THRESHOLD_NS {
+            acc.stalls_250ms += 1
+        }
+        acc.last_token_ns = now_ns
+    }
+}
+
+priv fn extract_error_message(cur: std.json.Cursor) -> str {
+    let err_opt = cur.opt_field("error") catch { std.json.Bad { .. } => .None }
+    let .Some(ec) = err_opt else { return "" }
+    let msg_opt = ec.opt_str("message") catch { std.json.Bad { .. } => .None }
+    if msg_opt is .Some(m) {
+        return m
+    }
+    let raw_s = ec.as_str() catch { std.json.Bad { .. } => "" }
+    raw_s
+}
+
+priv fn extract_usage(cur: std.json.Cursor, mut acc: StreamAcc) {
+    let usage_opt = cur.opt_field("usage") catch { std.json.Bad { .. } => .None }
+    let .Some(u) = usage_opt else { return }
+    let pt = u.opt_u64("prompt_tokens") catch { std.json.Bad { .. } => .None }
+    if pt is .Some(v) {
+        acc.prompt_tokens = v
+    }
+    let ct = u.opt_u64("completion_tokens") catch { std.json.Bad { .. } => .None }
+    if ct is .Some(v) {
+        acc.completion_tokens = v
+    }
+    let details_opt = u.opt_field("prompt_tokens_details") catch { std.json.Bad { .. } => .None }
+    if details_opt is .Some(det) {
+        let cached = det.opt_i64("cached_tokens") catch { std.json.Bad { .. } => .None }
+        if cached is .Some(cv) {
+            acc.cached_tokens = .Some(cv)
+        }
+    }
+}
+
+priv fn append_delta_obj(d: std.json.Cursor, mut acc: StreamAcc) -> bool {
+    let got_token = false
+    let ct = d.opt_str("content") catch { std.json.Bad { .. } => .None }
+    if ct is .Some(c) && !c.is_empty() {
+        if has_utf8_replacement(c) {
+            acc.has_nan = true
+        }
+        acc.text.push(c)
+        got_token = true
+    }
+    let rc1 = d.opt_str("reasoning_content") catch { std.json.Bad { .. } => .None }
+    if rc1 is .Some(r) && !r.is_empty() {
+        if has_utf8_replacement(r) {
+            acc.has_nan = true
+        }
+        acc.reasoning.push(r)
+        got_token = true
+    }
+    let rc2 = d.opt_str("reasoning") catch { std.json.Bad { .. } => .None }
+    if rc2 is .Some(r) && !r.is_empty() {
+        if has_utf8_replacement(r) {
+            acc.has_nan = true
+        }
+        acc.reasoning.push(r)
+        got_token = true
+    }
+    got_token
+}
+
+priv fn process_sse_data(
+    mut acc: StreamAcc,
+    raw_data: str,
+    t0_ns: u64,
+    now_ns: u64,
+    track_timing: bool,
+) {
+    let payload = raw_data.trim()
+    if payload.is_empty() {
+        return
+    }
+    acc.saw_sse_data = true
+    if payload == "[DONE]" {
+        acc.saw_done = true
+        return
+    }
+    if has_unquoted_json_nan(payload) || has_utf8_replacement(payload) {
+        acc.has_nan = true
+    }
+    let bytes = std.bytes.of_str(payload)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let err_msg = extract_error_message(cur)
+    if !err_msg.is_empty() && acc.error_msg.is_empty() {
+        acc.error_msg = err_msg
+    }
+    let chunk_got_token = false
+    let choices_opt = cur.opt_field("choices") catch { std.json.Bad { .. } => .None }
+    if choices_opt is .Some(choices) {
+        let c_cur = choices
+        loop {
+            let elem_opt = c_cur.next_elem() catch { std.json.Bad { .. } => break }
+            let .Some(ch) = elem_opt else { break }
+            let delta_opt = ch.opt_field("delta") catch { std.json.Bad { .. } => .None }
+            if delta_opt is .Some(d) {
+                if append_delta_obj(d, mut acc) {
+                    chunk_got_token = true
+                }
+            }
+            let tx = ch.opt_str("text") catch { std.json.Bad { .. } => .None }
+            if tx is .Some(t) && !t.is_empty() {
+                if has_utf8_replacement(t) {
+                    acc.has_nan = true
+                }
+                acc.text.push(t)
+                chunk_got_token = true
+            }
+        }
+    }
+    if chunk_got_token && track_timing {
+        record_token_timing(mut acc, t0_ns, now_ns)
+    }
+    extract_usage(cur, mut acc)
+}
+
+priv fn process_json_body(mut acc: StreamAcc, raw: str) {
+    let payload = raw.trim()
+    if payload.is_empty() {
+        return
+    }
+    if has_unquoted_json_nan(payload) || has_utf8_replacement(payload) {
+        acc.has_nan = true
+    }
+    let bytes = std.bytes.of_str(payload)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let err_msg = extract_error_message(cur)
+    if !err_msg.is_empty() {
+        acc.error_msg = err_msg
+    }
+    let choices_opt = cur.opt_field("choices") catch { std.json.Bad { .. } => .None }
+    if choices_opt is .Some(choices) {
+        let c_cur = choices
+        loop {
+            let elem_opt = c_cur.next_elem() catch { std.json.Bad { .. } => break }
+            let .Some(ch) = elem_opt else { break }
+            let msg_opt = ch.opt_field("message") catch { std.json.Bad { .. } => .None }
+            if msg_opt is .Some(m) {
+                let _ = append_delta_obj(m, mut acc)
+            }
+            let delta_opt = ch.opt_field("delta") catch { std.json.Bad { .. } => .None }
+            if delta_opt is .Some(d) {
+                let _ = append_delta_obj(d, mut acc)
+            }
+            let tx = ch.opt_str("text") catch { std.json.Bad { .. } => .None }
+            if tx is .Some(t) && !t.is_empty() {
+                if has_utf8_replacement(t) {
+                    acc.has_nan = true
+                }
+                acc.text.push(t)
+            }
+        }
+    }
+    extract_usage(cur, mut acc)
+}
+
+priv fn finalize_result(
+    acc: StreamAcc,
+    status_code: u64,
+    latency_ms: f64,
+    streaming: bool,
+    transport_err: str,
+) -> StreamResult {
+    if !transport_err.is_empty() {
+        return StreamResult {
+            ok: false,
+            status_code,
+            text: acc.text.clone(),
+            reasoning: acc.reasoning.clone(),
+            prompt_tokens: acc.prompt_tokens,
+            completion_tokens: acc.completion_tokens,
+            cached_tokens: acc.cached_tokens,
+            ttft_ms: acc.ttft_ms,
+            latency_ms,
+            decode_tok_s: 0.0,
+            stalls_250ms: acc.stalls_250ms,
+            has_nan: acc.has_nan,
+            streaming,
+            error: transport_err.clone(),
+        }
+    }
+    if status_code != 200 {
+        let err = if !acc.error_msg.is_empty() { acc.error_msg.clone() } else { "HTTP $status_code" }
+        return StreamResult {
+            ok: false,
+            status_code,
+            latency_ms,
+            has_nan: acc.has_nan,
+            streaming,
+            error: err,
+        }
+    }
+    let ttft_ms = if streaming && acc.has_first_token { acc.ttft_ms } else { latency_ms }
+    let decode_tok_s: f64 = if acc.completion_tokens > 1 && latency_ms > ttft_ms {
+        (acc.completion_tokens - 1).to_f64() / ((latency_ms - ttft_ms) / 1000.0)
+    } else if acc.completion_tokens > 0 && latency_ms > 0.0 {
+        acc.completion_tokens.to_f64() / (latency_ms / 1000.0)
+    } else {
+        0.0
+    }
+    let has_output = acc.completion_tokens > 0 || !acc.text.is_empty() || !acc.reasoning.is_empty()
+    let ok = has_output
+    let err = if ok {
+        ""
+    } else if !acc.error_msg.is_empty() {
+        acc.error_msg.clone()
+    } else {
+        "empty response"
+    }
+    StreamResult {
+        ok,
+        status_code,
+        text: acc.text.clone(),
+        reasoning: acc.reasoning.clone(),
+        prompt_tokens: acc.prompt_tokens,
+        completion_tokens: acc.completion_tokens,
+        cached_tokens: acc.cached_tokens,
+        ttft_ms,
+        latency_ms,
+        decode_tok_s,
+        stalls_250ms: acc.stalls_250ms,
+        has_nan: acc.has_nan,
+        streaming,
+        error: err,
+    }
+}
+
+priv fn append_bytes(mut dst: Vec<u8>, src: [u8]) {
+    for i in 0..src.len() {
+        dst.push(src[i])
+    }
+}
+
+priv fn compact_vec(mut buf: Vec<u8>, mut pos: u64) {
+    if pos == 0 {
+        return
+    }
+    if pos >= buf.len() {
+        buf.clear()
+        pos = 0
+        return
+    }
+    if pos >= 4096 {
+        let kept: Vec<u8> = Vec.with_capacity(buf.len() - pos)
+        for i in pos..buf.len() {
+            kept.push(buf[i])
+        }
+        buf = kept
+        pos = 0
+    }
+}
+
+priv fn find_byte(buf: [u8], from: u64, target: u8) -> Option<u64> {
+    let i = from
+    while (i < buf.len()) {
+        if buf[i] == target {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_hex_u64(raw: [u8]) -> Result<u64, str> {
+    let end = raw.len()
+    for i in 0..raw.len() {
+        if raw[i] == ';' {
+            end = i
+            break
+        }
+    }
+    let start: u64 = 0
+    while (start < end && (raw[start] == ' ' || raw[start] == '\t')) {
+        start += 1
+    }
+    let stop = end
+    while (stop > start && (raw[stop - 1] == ' ' || raw[stop - 1] == '\t')) {
+        stop -= 1
+    }
+    if start >= stop {
+        return .Err("empty chunk size")
+    }
+    let val: u64 = 0
+    let digits: u64 = 0
+    for i in start..stop {
+        let b = raw[i]
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10).to_u64()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10).to_u64()
+        } else {
+            return .Err("invalid hex digit in chunk size")
+        }
+        if digits >= 16 || val > (std.u64.MAX >> 4) {
+            return .Err("chunk size overflow")
+        }
+        val = (val << 4) | d
+        digits += 1
+    }
+    .Ok(val)
+}
+
+priv fn feed_chunked(mut dec: ChunkedDecoder, input: [u8], mut out: Vec<u8>) -> Result<(), str> {
+    append_bytes(mut dec.buf, input)
+    loop {
+        if dec.phase == 0 {
+            let nl_opt = find_byte(dec.buf.view_of(), dec.pos, '\n')
+            let .Some(nl) = nl_opt else {
+                if dec.buf.len() - dec.pos > MAX_HEADER_BYTES {
+                    return .Err("chunk size line exceeds limit")
+                }
+                break
+            }
+            let line_end = if nl > dec.pos && dec.buf[nl - 1] == '\r' { nl - 1 } else { nl }
+            let size = match parse_hex_u64(dec.buf.view_of()[dec.pos..line_end]) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            dec.pos = nl + 1
+            if size == 0 {
+                dec.phase = 3
+            } else {
+                dec.remaining = size
+                dec.phase = 1
+            }
+        } else if dec.phase == 1 {
+            let avail = dec.buf.len() - dec.pos
+            if avail == 0 {
+                break
+            }
+            let take = if avail < dec.remaining { avail } else { dec.remaining }
+            append_bytes(mut out, dec.buf.view_of()[dec.pos..(dec.pos + take)])
+            dec.pos += take
+            dec.remaining -= take
+            if dec.remaining == 0 {
+                dec.phase = 2
+            }
+        } else if dec.phase == 2 {
+            let avail = dec.buf.len() - dec.pos
+            if avail == 0 {
+                break
+            }
+            let b = dec.buf[dec.pos]
+            if b == '\r' {
+                if avail < 2 {
+                    break
+                }
+                if dec.buf[dec.pos + 1] != '\n' {
+                    return .Err("malformed chunk terminator")
+                }
+                dec.pos += 2
+                dec.phase = 0
+            } else if b == '\n' {
+                dec.pos += 1
+                dec.phase = 0
+            } else {
+                return .Err("malformed chunk terminator")
+            }
+        } else if dec.phase == 3 {
+            let nl_opt = find_byte(dec.buf.view_of(), dec.pos, '\n')
+            let .Some(nl) = nl_opt else {
+                if dec.buf.len() - dec.pos > MAX_HEADER_BYTES {
+                    return .Err("chunk trailer line exceeds limit")
+                }
+                break
+            }
+            let line_end = if nl > dec.pos && dec.buf[nl - 1] == '\r' { nl - 1 } else { nl }
+            let empty_line = line_end == dec.pos
+            dec.pos = nl + 1
+            if empty_line {
+                dec.phase = 4
+            }
+        } else {
+            break
+        }
+        continue
+    }
+    compact_vec(mut dec.buf, mut dec.pos)
+    .Ok(())
+}
+
+priv fn feed_sse_bytes(
+    mut lf: LineFeed,
+    chunk: [u8],
+    mut acc: StreamAcc,
+    t0_ns: u64,
+    now_ns: u64,
+    track_timing: bool,
+) {
+    append_bytes(mut lf.buf, chunk)
+    loop {
+        let nl_opt = find_byte(lf.buf.view_of(), lf.pos, '\n')
+        let .Some(nl) = nl_opt else { break }
+        let line_end = if nl > lf.pos && lf.buf[nl - 1] == '\r' { nl - 1 } else { nl }
+        let line = std.text.from_utf8_lossy(lf.buf.view_of()[lf.pos..line_end])
+        lf.pos = nl + 1
+        let trimmed = line.trim()
+        if trimmed.starts_with("data:") && !acc.saw_done {
+            process_sse_data(mut acc, trimmed[5..trimmed.len()], t0_ns, now_ns, track_timing)
+        }
+        continue
+    }
+    compact_vec(mut lf.buf, mut lf.pos)
+}
+
+priv fn flush_sse_lines(mut lf: LineFeed, mut acc: StreamAcc, t0_ns: u64, now_ns: u64, track_timing: bool) {
+    if lf.pos >= lf.buf.len() {
+        return
+    }
+    let line_end = if lf.buf[lf.buf.len() - 1] == '\r' { lf.buf.len() - 1 } else { lf.buf.len() }
+    if line_end > lf.pos {
+        let line = std.text.from_utf8_lossy(lf.buf.view_of()[lf.pos..line_end])
+        let trimmed = line.trim()
+        if trimmed.starts_with("data:") && !acc.saw_done {
+            process_sse_data(mut acc, trimmed[5..trimmed.len()], t0_ns, now_ns, track_timing)
+        }
+    }
+    lf.buf.clear()
+    lf.pos = 0
+}
+
+priv fn starts_with_sse_data(buf: [u8]) -> Option<bool> {
+    let i: u64 = 0
+    while (i < buf.len() && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n')) {
+        i += 1
+    }
+    let rem = buf.len() - i
+    if rem == 0 {
+        return .None
+    }
+    let prefix = "data:"
+    let check_len = if rem < 5 { rem } else { 5 }
+    let matches_data = true
+    for j in 0..check_len {
+        if buf[i + j] != prefix.byte(j) {
+            matches_data = false
+            break
+        }
+    }
+    if matches_data {
+        return if rem < 5 { .None } else { .Some(true) }
+    }
+    let first = buf[i]
+    if first == ':' {
+        return .Some(true)
+    }
+    let s = std.text.from_utf8_lossy(buf[i..buf.len()])
+    if s.starts_with("event:") || s.starts_with("id:") || s.starts_with("retry:") {
+        return .Some(true)
+    }
+    .Some(false)
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<(u64, u64)> {
+    let n = buf.len()
+    let i: u64 = 0
+    while (i + 1 < n) {
+        if i + 3 < n && buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
+            return .Some((i, 4))
+        }
+        if buf[i] == '\n' && buf[i + 1] == '\n' {
+            return .Some((i, 2))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_status_code(line: str) -> Result<u64, str> {
+    let trimmed = line.trim()
+    if !trimmed.starts_with("HTTP/") {
+        return .Err("invalid HTTP status line")
+    }
+    let sp = trimmed.find(" ") catch {
+        NotFound {} => return .Err("malformed HTTP status line"),
+    }
+    let rest = trimmed[(sp + 1)..trimmed.len()].trim()
+    let code_end = rest.len()
+    for i in 0..rest.len() {
+        if !std.text.is_ascii_digit(rest.byte(i)) {
+            code_end = i
+            break
+        }
+    }
+    if code_end == 0 {
+        return .Err("missing HTTP status code")
+    }
+    let code = std.num.parse_u64(rest[0..code_end]) catch {
+        std.Malformed { .. } => return .Err("invalid HTTP status code"),
+        std.Overflow {} => return .Err("HTTP status code overflow"),
+    }
+    .Ok(code)
+}
+
+priv fn parse_http_headers(head: str) -> Result<ParsedHeaders, str> {
+    let lines = head.replace("\r\n", "\n").split("\n")
+    if lines.is_empty() {
+        return .Err("empty HTTP response headers")
+    }
+    let status_code = match parse_status_code(lines[0]) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    let out = ParsedHeaders { status_code }
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let colon = line.find(":") catch { NotFound {} => continue }
+        let key = std.text.ascii_lower_str(line[0..colon].trim().clone())
+        let val = line[(colon + 1)..line.len()].trim()
+        if key == "content-type" {
+            if std.text.ascii_lower_str(val.clone()).contains("text/event-stream") {
+                out.is_sse = true
+            }
+        } else if key == "content-length" {
+            let parsed: Option<u64> = try std.num.parse_u64(val)
+            if parsed is .Some(n) {
+                out.content_length = .Some(n)
+            }
+        } else if key == "transfer-encoding" {
+            if std.text.ascii_lower_str(val.clone()).contains("chunked") {
+                out.is_chunked = true
+            }
+        }
+    }
+    .Ok(out)
+}
+
+priv fn resolve_direct_addr(host: str, port: u16) -> Option<std.sys.SocketAddr> {
+    if std.text.eq_ignore_ascii_case(host, "localhost") || host == "127.0.0.1" {
+        return .Some(std.sys.SocketAddr.localhost(port))
+    }
+    if host == "::1" || host == "[::1]" {
+        return .Some(std.sys.SocketAddr.localhost_v6(port))
+    }
+    let clean = host.clone()
+    if clean.starts_with("[") && clean.ends_with("]") && clean.len() >= 2 {
+        clean = clean[1..(clean.len() - 1)].clone()
+    }
+    match (try std.sys.SocketAddr.parse_ip(clean, port)) {
+        .Ok(addr) => .Some(addr),
+        .Err(_) => .None,
+    }
+}
+
+priv fn join_request_path(base_path: str, path: str) -> str {
+    let p = if path.is_empty() {
+        "/"
+    } else if path.starts_with("/") {
+        path.clone()
+    } else {
+        "/$path"
+    }
+    if base_path.is_empty() {
+        p
+    } else {
+        "$base_path$p"
+    }
+}
+
+priv fn format_host_header(host: str, port: u16) -> str {
+    let is_v6 = host.contains(":")
+    let h = if is_v6 && !host.starts_with("[") { "[$host]" } else { host.clone() }
+    if port == 80 {
+        h
+    } else {
+        "$h:$port"
+    }
+}
+
+priv fn is_would_block(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EAGAIN,
+        _ => false,
+    }
+}
+
+priv fn write_all_bytes(
+    fd: std.os.Fd,
+    tx: std.bytes.Bytes,
+    t0_ns: u64,
+    timeout_ns: u64,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Clock } {
+    let sent: u64 = 0
+    loop {
+        if sent >= tx.len() {
+            break
+        }
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= t0_ns && (now_ns - t0_ns) > timeout_ns {
+            return .Err("send timed out")
+        }
+        match (try std.sys.Net.send_from(fd, tx, sent)) {
+            .Ok(n) => {
+                if n == 0 {
+                    return .Err("connection closed while sending request")
+                }
+                sent += n
+            },
+            .Err(e) => {
+                if is_would_block(e) {
+                    std.time.sleep(std.time.millis(2))
+                    continue
+                }
+                match e.kind {
+                    .Other(code) => if code == std.os.EINTR { continue } else { return .Err("send failed: ${std.text.show(e)}") },
+                    _ => return .Err("send failed: ${std.text.show(e)}"),
+                }
+            },
+        }
+        continue
+    }
+    .Ok(())
+}
+
+priv fn consume_decoded_body(
+    decoded: [u8],
+    headers: ParsedHeaders,
+    mut is_sse_mode: bool,
+    mut raw_body: Vec<u8>,
+    mut lf: LineFeed,
+    mut acc: StreamAcc,
+    t0_ns: u64,
+    now_ns: u64,
+) {
+    if decoded.len() == 0 {
+        return
+    }
+    if is_sse_mode {
+        feed_sse_bytes(mut lf, decoded, mut acc, t0_ns, now_ns, true)
+        return
+    }
+    append_bytes(mut raw_body, decoded)
+    if headers.status_code == 200 {
+        if starts_with_sse_data(raw_body.view_of()) is .Some(true) {
+            is_sse_mode = true
+            let buffered = raw_body.view_of()
+            feed_sse_bytes(mut lf, buffered, mut acc, t0_ns, now_ns, true)
+            raw_body.clear()
+        }
+    }
+}
+
+priv fn post_direct_tcp(
+    addr: std.sys.SocketAddr,
+    host: str,
+    port: u16,
+    full_path: str,
+    body_json: str,
+    timeout_secs: u64,
+    max_bytes: u64,
+) -> StreamResult needs { std.sys.Net, std.sys.Clock } {
+    let dial_sec: i64 = if timeout_secs > 30 { 30 } else { timeout_secs.to_i64() }
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: dial_sec, nsec: 0 })) catch {
+        e => {
+            return StreamResult {
+                ok: false,
+                streaming: true,
+                error: "connect failed: ${std.text.show(e)}",
+            }
+        }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = std.sys.Net.set_nonblocking(fd, true) catch {
+        std.sys.IoError { .. } => (),
+    }
+
+    let host_hdr = format_host_header(host, port)
+    let body_len = body_json.len()
+    let req = "POST $full_path HTTP/1.1\r\nHost: $host_hdr\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: $body_len\r\nConnection: close\r\n\r\n$body_json"
+    let tx = std.bytes.Bytes.new()
+    tx.push_str(req)
+    let send_t0 = std.sys.Clock.now()
+    let timeout_ns = timeout_secs * 1_000_000_000
+    if write_all_bytes(fd, tx, send_t0, timeout_ns) is .Err(e) {
+        return StreamResult {
+            ok: false,
+            streaming: true,
+            error: e,
+        }
+    }
+
+    let t0_ns = std.sys.Clock.now()
+
+    let rx = std.bytes.Bytes.with_capacity(RECV_CHUNK_BYTES)
+    let head_buf: Vec<u8> = []
+    let has_headers = false
+    let headers = ParsedHeaders {}
+    let chunked_dec = ChunkedDecoder { buf: [] }
+    let raw_body: Vec<u8> = []
+    let decoded_tmp: Vec<u8> = []
+    let lf = LineFeed { buf: [] }
+    let is_sse_mode = false
+    let acc = StreamAcc {}
+    let total_body_bytes: u64 = 0
+    let transport_err = ""
+
+    loop {
+        if std.sys.Clock.now() >= t0_ns && (std.sys.Clock.now() - t0_ns) > timeout_ns {
+            transport_err = "request timed out"
+            break
+        }
+        rx.clear()
+        let n: u64 = match (try std.sys.Net.recv_upto(fd, mut rx, RECV_CHUNK_BYTES)) {
+            .Ok(got) => got,
+            .Err(e) => {
+                if is_would_block(e) {
+                    std.time.sleep(std.time.millis(5))
+                    continue
+                }
+                match e.kind {
+                    .Other(code) => if code == std.os.EINTR {
+                        continue
+                    } else {
+                        transport_err = "recv failed: ${std.text.show(e)}"
+                        break
+                    },
+                    _ => {
+                        transport_err = "recv failed: ${std.text.show(e)}"
+                        break
+                    },
+                }
+            },
+        }
+        if n == 0 {
+            break
+        }
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= t0_ns && (now_ns - t0_ns) > timeout_ns {
+            transport_err = "request timed out"
+            break
+        }
+        let view = rx.view_of()
+        if !has_headers {
+            append_bytes(mut head_buf, view)
+            let found = find_header_end(head_buf.view_of())
+            if found is .None {
+                if head_buf.len() > MAX_HEADER_BYTES {
+                    transport_err = "HTTP response headers exceed limit"
+                    break
+                }
+                continue
+            }
+            let .Some((h_end, sep_len)) = found else { continue }
+            let head_str = std.text.from_utf8_lossy(head_buf.view_of()[0..h_end])
+            headers = match parse_http_headers(head_str) {
+                .Ok(h) => h,
+                .Err(e) => {
+                    transport_err = e
+                    break
+                },
+            }
+            has_headers = true
+            is_sse_mode = headers.is_sse && headers.status_code == 200
+            let leftover = head_buf.view_of()[(h_end + sep_len)..head_buf.len()]
+            if leftover.len() > 0 {
+                if headers.is_chunked {
+                    decoded_tmp.clear()
+                    if feed_chunked(mut chunked_dec, leftover, mut decoded_tmp) is .Err(e) {
+                        transport_err = e
+                        break
+                    }
+                    total_body_bytes += decoded_tmp.len()
+                    if total_body_bytes > max_bytes {
+                        transport_err = "response exceeds max_response_bytes"
+                        break
+                    }
+                    consume_decoded_body(decoded_tmp.view_of(), headers, mut is_sse_mode, mut raw_body, mut lf, mut acc, t0_ns, now_ns)
+                } else {
+                    total_body_bytes += leftover.len()
+                    if total_body_bytes > max_bytes {
+                        transport_err = "response exceeds max_response_bytes"
+                        break
+                    }
+                    consume_decoded_body(leftover, headers, mut is_sse_mode, mut raw_body, mut lf, mut acc, t0_ns, now_ns)
+                }
+            }
+            head_buf.clear()
+        } else {
+            if headers.is_chunked {
+                decoded_tmp.clear()
+                if feed_chunked(mut chunked_dec, view, mut decoded_tmp) is .Err(e) {
+                    transport_err = e
+                    break
+                }
+                total_body_bytes += decoded_tmp.len()
+                if total_body_bytes > max_bytes {
+                    transport_err = "response exceeds max_response_bytes"
+                    break
+                }
+                consume_decoded_body(decoded_tmp.view_of(), headers, mut is_sse_mode, mut raw_body, mut lf, mut acc, t0_ns, now_ns)
+            } else {
+                total_body_bytes += view.len()
+                if total_body_bytes > max_bytes {
+                    transport_err = "response exceeds max_response_bytes"
+                    break
+                }
+                consume_decoded_body(view, headers, mut is_sse_mode, mut raw_body, mut lf, mut acc, t0_ns, now_ns)
+            }
+        }
+
+        if has_headers {
+            if headers.is_chunked && chunked_dec.phase == 4 {
+                break
+            }
+            if !headers.is_chunked {
+                if headers.content_length is .Some(cl) && total_body_bytes >= cl {
+                    break
+                }
+            }
+        }
+        continue
+    }
+
+    let t1_ns = std.sys.Clock.now()
+    let latency_ms = elapsed_ms(t0_ns, t1_ns)
+
+    if !has_headers && transport_err.is_empty() {
+        transport_err = "incomplete HTTP response"
+    }
+    if transport_err.is_empty() && has_headers {
+        if headers.is_chunked && chunked_dec.phase != 4 {
+            transport_err = "incomplete chunked response"
+        } else if !headers.is_chunked {
+            if headers.content_length is .Some(cl) && total_body_bytes < cl {
+                transport_err = "truncated response body"
+            }
+        }
+    }
+    if transport_err.is_empty() {
+        if is_sse_mode {
+            flush_sse_lines(mut lf, mut acc, t0_ns, t1_ns, true)
+        } else if !raw_body.is_empty() {
+            let body_str = std.text.from_utf8_lossy(raw_body.view_of())
+            process_json_body(mut acc, body_str)
+        }
+    }
+
+    finalize_result(acc, headers.status_code, latency_ms, true, transport_err)
+}
+
+priv fn parse_curl_status_and_body(stdout: str) -> (u64, str) {
+    let idx = std.text.rfind(stdout, "\n") catch {
+        NotFound {} => {
+            let code = std.num.parse_u64(stdout.trim()) ?? 0
+            return (code, "")
+        },
+    }
+    let code_str = stdout[(idx + 1)..stdout.len()].trim()
+    let code = std.num.parse_u64(code_str) ?? 0
+    (code, stdout[0..idx].clone())
+}
+
+priv fn post_curl_fallback(
+    full_url: str,
+    body_json: str,
+    timeout_secs: u64,
+    max_bytes: u64,
+    scratch_dir: str,
+) -> StreamResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    bernie.support.paths.ensure_dir(scratch_dir) catch {
+        e => {
+            return StreamResult {
+                ok: false,
+                streaming: false,
+                error: "ensure scratch dir: ${std.text.show(e)}",
+            }
+        }
+    }
+    let now_ns = std.sys.Clock.now()
+    let digest = std.crypto.sha256(std.bytes.of_str("$now_ns:$full_url:$body_json").view_of())
+    let nonce = std.enc.hex_str(digest[0..8])
+    let req_path = std.path.join(scratch_dir, ".req-$now_ns-$nonce.json")
+    std.sys.Fs.write_atomic(req_path, std.bytes.of_str(body_json).view_of()) catch {
+        e => {
+            return StreamResult {
+                ok: false,
+                streaming: false,
+                error: "write request payload: ${std.text.show(e)}",
+            }
+        }
+    }
+    defer {
+        let _ = std.sys.Fs.remove(req_path) catch { _ => () }
+    }
+
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-sS")
+    std.sys.arg(mut cmd, "--noproxy")
+    std.sys.arg(mut cmd, "*")
+    std.sys.arg(mut cmd, "--proto")
+    std.sys.arg(mut cmd, "=http,https")
+    std.sys.arg(mut cmd, "--proto-redir")
+    std.sys.arg(mut cmd, "=http,https")
+    std.sys.arg(mut cmd, "--max-redirs")
+    std.sys.arg(mut cmd, "0")
+    std.sys.arg(mut cmd, "--max-filesize")
+    std.sys.arg(mut cmd, "$max_bytes")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "$timeout_secs")
+    std.sys.arg(mut cmd, "-H")
+    std.sys.arg(mut cmd, "Content-Type: application/json")
+    std.sys.arg(mut cmd, "-H")
+    std.sys.arg(mut cmd, "Accept: text/event-stream")
+    std.sys.arg(mut cmd, "--data-binary")
+    std.sys.arg(mut cmd, "@$req_path")
+    std.sys.arg(mut cmd, "-w")
+    std.sys.arg(mut cmd, "\n%{http_code}")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, full_url)
+    std.sys.timeout(mut cmd, timeout_secs * 1_000_000_000)
+
+    let t0_ns = std.sys.Clock.now()
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => {
+            return StreamResult {
+                ok: false,
+                streaming: false,
+                error: "curl failed: ${std.text.show(e)}",
+            }
+        }
+    }
+    let t1_ns = std.sys.Clock.now()
+    let latency_ms = elapsed_ms(t0_ns, t1_ns)
+
+    let exit_ok = match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    if out.timed_out || !exit_ok {
+        let msg = if out.timed_out {
+            "request timed out"
+        } else {
+            bernie.support.redact.scrub_text(out.stderr.trim())
+        }
+        return StreamResult {
+            ok: false,
+            latency_ms,
+            streaming: false,
+            error: msg,
+        }
+    }
+
+    let (status_code, body) = parse_curl_status_and_body(out.stdout)
+    let acc = StreamAcc {}
+    let body_bytes = std.bytes.of_str(body)
+    if status_code == 200 && starts_with_sse_data(body_bytes.view_of()) is .Some(true) {
+        let lf = LineFeed { buf: [] }
+        feed_sse_bytes(mut lf, body_bytes.view_of(), mut acc, t0_ns, t1_ns, false)
+        flush_sse_lines(mut lf, mut acc, t0_ns, t1_ns, false)
+    } else {
+        process_json_body(mut acc, body)
+    }
+    finalize_result(acc, status_code, latency_ms, false, "")
+}
+
+/// Shareable variant of `post_chat_stream` taking a pre-resolved `scratch_dir`
+/// so callers inside `std.tasks.all_n` / `fork` do not capture `std.sys.Env`.
+pub fn post_chat_stream_in(
+    base_url: str,
+    path: str,
+    body_json: str,
+    timeout_secs: u64,
+    max_response_bytes: u64,
+    scratch_dir: str,
+) -> StreamResult needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    if has_ctl_or_nul(base_url) || has_ctl_or_nul(path) {
+        return StreamResult {
+            ok: false,
+            error: "URL or path contains control characters or NUL",
+        }
+    }
+    let (scheme, host, port, base_path) = match parse_http_hostport(base_url) {
+        .Ok(parts) => parts,
+        .Err(e) => return StreamResult { ok: false, error: e },
+    }
+    let eff_timeout = if timeout_secs == 0 {
+        DEFAULT_TIMEOUT_SECS
+    } else if timeout_secs > MAX_TIMEOUT_SECS {
+        MAX_TIMEOUT_SECS
+    } else {
+        timeout_secs
+    }
+    let eff_max = if max_response_bytes == 0 || max_response_bytes > DEFAULT_MAX_RESPONSE_BYTES {
+        DEFAULT_MAX_RESPONSE_BYTES
+    } else {
+        max_response_bytes
+    }
+    let full_path = join_request_path(base_path, path)
+    if scheme == "http" {
+        if resolve_direct_addr(host, port) is .Some(addr) {
+            return post_direct_tcp(addr, host, port, full_path, body_json, eff_timeout, eff_max)
+        }
+    }
+    let host_hdr = format_host_header(host, port)
+    let full_url = if (scheme == "http" && port == 80) || (scheme == "https" && port == 443) {
+        let h = if host.contains(":") { "[$host]" } else { host.clone() }
+        "$scheme://$h$full_path"
+    } else {
+        "$scheme://$host_hdr$full_path"
+    }
+    post_curl_fallback(full_url, body_json, eff_timeout, eff_max, scratch_dir)
+}
+
+/// Writes one HTTP/1.1 chunked transfer-encoding frame onto `fd`.
+pub fn write_chunked_sse(fd: std.os.Fd, frame: str) needs { std.sys.Net } {
+    if frame.is_empty() {
+        return
+    }
+    let tx = std.bytes.Bytes.new()
+    tx.push_hex(frame.len(), 1, std.enc.Case.Lower)
+    tx.push_str("\r\n")
+    tx.push_str(frame)
+    tx.push_str("\r\n")
+    let sent: u64 = 0
+    loop {
+        if sent >= tx.len() {
+            break
+        }
+        let .Ok(n) = try std.sys.Net.send_from(fd, tx, sent) else { break }
+        if n == 0 {
+            break
+        }
+        sent += n
+        continue
+    }
+}
+
+priv fn emit_delta_frames(fd: std.os.Fd, r_delta: str, t_delta: str) needs { std.sys.Net } {
+    if !r_delta.is_empty() {
+        let q = std.json.encode(r_delta)
+        write_chunked_sse(fd, "event: reasoning\ndata: {\"text\":$q}\n\n")
+    }
+    if !t_delta.is_empty() {
+        let q = std.json.encode(t_delta)
+        write_chunked_sse(fd, "event: delta\ndata: {\"text\":$q}\n\n")
+    }
+}
+
+priv fn post_direct_tcp_to_fd(
+    addr: std.sys.SocketAddr,
+    host: str,
+    port: u16,
+    full_path: str,
+    body_json: str,
+    timeout_secs: u64,
+    max_bytes: u64,
+    out_fd: std.os.Fd,
+) -> StreamResult needs { std.sys.Net, std.sys.Clock } {
+    let dial_sec: i64 = if timeout_secs > 30 { 30 } else { timeout_secs.to_i64() }
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: dial_sec, nsec: 0 })) catch {
+        e => {
+            return StreamResult {
+                ok: false,
+                streaming: true,
+                error: "connect failed: ${std.text.show(e)}",
+            }
+        }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = std.sys.Net.set_nonblocking(fd, true) catch {
+        std.sys.IoError { .. } => (),
+    }
+
+    let host_hdr = format_host_header(host, port)
+    let body_len = body_json.len()
+    let req = "POST $full_path HTTP/1.1\r\nHost: $host_hdr\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: $body_len\r\nConnection: close\r\n\r\n$body_json"
+    let tx = std.bytes.Bytes.new()
+    tx.push_str(req)
+    let send_t0 = std.sys.Clock.now()
+    let timeout_ns = timeout_secs * 1_000_000_000
+    if write_all_bytes(fd, tx, send_t0, timeout_ns) is .Err(e) {
+        return StreamResult {
+            ok: false,
+            streaming: true,
+            error: e,
+        }
+    }
+
+    let t0_ns = std.sys.Clock.now()
+    let rx = std.bytes.Bytes.with_capacity(RECV_CHUNK_BYTES)
+    let head_buf: Vec<u8> = []
+    let has_headers = false
+    let headers = ParsedHeaders {}
+    let chunked_dec = ChunkedDecoder { buf: [] }
+    let raw_body: Vec<u8> = []
+    let decoded_tmp: Vec<u8> = []
+    let lf = LineFeed { buf: [] }
+    let is_sse_mode = false
+    let acc = StreamAcc {}
+    let prev_r_len: u64 = 0
+    let prev_t_len: u64 = 0
+    let total_body_bytes: u64 = 0
+    let transport_err = ""
+
+    loop {
+        if std.sys.Clock.now() >= t0_ns && (std.sys.Clock.now() - t0_ns) > timeout_ns {
+            transport_err = "request timed out"
+            break
+        }
+        rx.clear()
+        let n: u64 = match (try std.sys.Net.recv_upto(fd, mut rx, RECV_CHUNK_BYTES)) {
+            .Ok(got) => got,
+            .Err(e) => {
+                if is_would_block(e) {
+                    std.time.sleep(std.time.millis(5))
+                    continue
+                }
+                match e.kind {
+                    .Other(code) => if code == std.os.EINTR {
+                        continue
+                    } else {
+                        transport_err = "recv failed: ${std.text.show(e)}"
+                        break
+                    },
+                    _ => {
+                        transport_err = "recv failed: ${std.text.show(e)}"
+                        break
+                    },
+                }
+            },
+        }
+        if n == 0 {
+            break
+        }
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= t0_ns && (now_ns - t0_ns) > timeout_ns {
+            transport_err = "request timed out"
+            break
+        }
+        let view = rx.view_of()
+        if !has_headers {
+            append_bytes(mut head_buf, view)
+            let found = find_header_end(head_buf.view_of())
+            if found is .None {
+                if head_buf.len() > MAX_HEADER_BYTES {
+                    transport_err = "HTTP response headers exceed limit"
+                    break
+                }
+                continue
+            }
+            let .Some((h_end, sep_len)) = found else { continue }
+            let head_str = std.text.from_utf8_lossy(head_buf.view_of()[0..h_end])
+            headers = match parse_http_headers(head_str) {
+                .Ok(h) => h,
+                .Err(e) => {
+                    transport_err = e
+                    break
+                },
+            }
+            has_headers = true
+            is_sse_mode = headers.is_sse && headers.status_code == 200
+            let leftover = head_buf.view_of()[(h_end + sep_len)..head_buf.len()]
+            if leftover.len() > 0 {
+                if headers.is_chunked {
+                    decoded_tmp.clear()
+                    if feed_chunked(mut chunked_dec, leftover, mut decoded_tmp) is .Err(e) {
+                        transport_err = e
+                        break
+                    }
+                    total_body_bytes += decoded_tmp.len()
+                    if total_body_bytes > max_bytes {
+                        transport_err = "response exceeds max_response_bytes"
+                        break
+                    }
+                    consume_decoded_body(decoded_tmp.view_of(), headers, mut is_sse_mode, mut raw_body, mut lf, mut acc, t0_ns, now_ns)
+                } else {
+                    total_body_bytes += leftover.len()
+                    if total_body_bytes > max_bytes {
+                        transport_err = "response exceeds max_response_bytes"
+                        break
+                    }
+                    consume_decoded_body(leftover, headers, mut is_sse_mode, mut raw_body, mut lf, mut acc, t0_ns, now_ns)
+                }
+            }
+            head_buf.clear()
+        } else {
+            if headers.is_chunked {
+                decoded_tmp.clear()
+                if feed_chunked(mut chunked_dec, view, mut decoded_tmp) is .Err(e) {
+                    transport_err = e
+                    break
+                }
+                total_body_bytes += decoded_tmp.len()
+                if total_body_bytes > max_bytes {
+                    transport_err = "response exceeds max_response_bytes"
+                    break
+                }
+                consume_decoded_body(decoded_tmp.view_of(), headers, mut is_sse_mode, mut raw_body, mut lf, mut acc, t0_ns, now_ns)
+            } else {
+                total_body_bytes += view.len()
+                if total_body_bytes > max_bytes {
+                    transport_err = "response exceeds max_response_bytes"
+                    break
+                }
+                consume_decoded_body(view, headers, mut is_sse_mode, mut raw_body, mut lf, mut acc, t0_ns, now_ns)
+            }
+        }
+        if acc.reasoning.len() > prev_r_len || acc.text.len() > prev_t_len {
+            let r_delta = if acc.reasoning.len() > prev_r_len { acc.reasoning[prev_r_len..acc.reasoning.len()].clone() } else { "" }
+            let t_delta = if acc.text.len() > prev_t_len { acc.text[prev_t_len..acc.text.len()].clone() } else { "" }
+            prev_r_len = acc.reasoning.len()
+            prev_t_len = acc.text.len()
+            emit_delta_frames(out_fd, r_delta, t_delta)
+        }
+        if has_headers {
+            if headers.is_chunked && chunked_dec.phase == 4 {
+                break
+            }
+            if !headers.is_chunked {
+                if headers.content_length is .Some(cl) && total_body_bytes >= cl {
+                    break
+                }
+            }
+        }
+        continue
+    }
+
+    let t1_ns = std.sys.Clock.now()
+    let latency_ms = elapsed_ms(t0_ns, t1_ns)
+
+    if !has_headers && transport_err.is_empty() {
+        transport_err = "incomplete HTTP response"
+    }
+    if transport_err.is_empty() && has_headers {
+        if headers.is_chunked && chunked_dec.phase != 4 {
+            transport_err = "incomplete chunked response"
+        } else if !headers.is_chunked {
+            if headers.content_length is .Some(cl) && total_body_bytes < cl {
+                transport_err = "truncated response body"
+            }
+        }
+    }
+    if transport_err.is_empty() {
+        if is_sse_mode {
+            flush_sse_lines(mut lf, mut acc, t0_ns, t1_ns, true)
+        } else if !raw_body.is_empty() {
+            let body_str = std.text.from_utf8_lossy(raw_body.view_of())
+            process_json_body(mut acc, body_str)
+        }
+        if acc.reasoning.len() > prev_r_len || acc.text.len() > prev_t_len {
+            let r_delta = if acc.reasoning.len() > prev_r_len { acc.reasoning[prev_r_len..acc.reasoning.len()].clone() } else { "" }
+            let t_delta = if acc.text.len() > prev_t_len { acc.text[prev_t_len..acc.text.len()].clone() } else { "" }
+            emit_delta_frames(out_fd, r_delta, t_delta)
+        }
+    }
+    finalize_result(acc, headers.status_code, latency_ms, true, transport_err)
+}
+
+/// Streams incoming reasoning/content SSE frames live as chunked HTTP/1.1 SSE onto `out_fd`.
+pub fn post_chat_stream_to_fd(
+    base_url: str,
+    path: str,
+    body_json: str,
+    timeout_secs: u64,
+    max_response_bytes: u64,
+    out_fd: std.os.Fd,
+) -> StreamResult needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    if has_ctl_or_nul(base_url) || has_ctl_or_nul(path) {
+        return StreamResult {
+            ok: false,
+            error: "URL or path contains control characters or NUL",
+        }
+    }
+    let (scheme, host, port, base_path) = match parse_http_hostport(base_url) {
+        .Ok(parts) => parts,
+        .Err(e) => return StreamResult { ok: false, error: e },
+    }
+    let eff_timeout = if timeout_secs == 0 {
+        DEFAULT_TIMEOUT_SECS
+    } else if timeout_secs > MAX_TIMEOUT_SECS {
+        MAX_TIMEOUT_SECS
+    } else {
+        timeout_secs
+    }
+    let eff_max = if max_response_bytes == 0 || max_response_bytes > DEFAULT_MAX_RESPONSE_BYTES {
+        DEFAULT_MAX_RESPONSE_BYTES
+    } else {
+        max_response_bytes
+    }
+    let full_path = join_request_path(base_path, path)
+    if scheme == "http" {
+        if resolve_direct_addr(host, port) is .Some(addr) {
+            return post_direct_tcp_to_fd(addr, host, port, full_path, body_json, eff_timeout, eff_max, out_fd)
+        }
+    }
+    let scratch_dir = std.path.join(bernie.support.paths.cache_dir(), "http")
+    let res = post_chat_stream_in(base_url, path, body_json, eff_timeout, eff_max, scratch_dir)
+    if res.ok {
+        emit_delta_frames(out_fd, res.reasoning, res.text)
+    }
+    res
+}
+
+/// Sends an HTTP POST request expecting either streaming SSE (`text/event-stream`)
+/// or JSON. Uses a direct pure-Blood TCP stream when `base_url` is plain `http://`
+/// targeting loopback or an IP literal; otherwise falls back to hardened `curl`.
+pub fn post_chat_stream(
+    base_url: str,
+    path: str,
+    body_json: str,
+    timeout_secs: u64,
+    max_response_bytes: u64,
+) -> StreamResult needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let scratch_dir = std.path.join(bernie.support.paths.cache_dir(), "http")
+    post_chat_stream_in(base_url, path, body_json, timeout_secs, max_response_bytes, scratch_dir)
+}

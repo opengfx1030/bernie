@@ -40,8 +40,61 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  blood-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: install clang
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends clang >/dev/null
+          fi
+      - name: install blood v0.0.30 (checksum verified)
+        run: |
+          set -euo pipefail
+          ver=0.0.30
+          archive="blood-${ver}-linux-x86_64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${ver}"
+          work="${RUNNER_TEMP}/blood-install"
+          dir="${HOME}/.local/blood"
+          rm -rf "${work}" "${dir}"
+          mkdir -p "${work}" "${dir}"
+          curl -fsSL "${base}/${archive}" -o "${work}/${archive}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${work}/SHA256SUMS.txt"
+          (
+            cd "${work}"
+            awk -v f="${archive}" '$2 == f' SHA256SUMS.txt > archive.sha256
+            test -s archive.sha256
+            sha256sum -c archive.sha256
+          )
+          tar -xzf "${work}/${archive}" -C "${dir}"
+          echo "${dir}" >> "${GITHUB_PATH}"
+          rm -rf "${work}"
+      - name: check, test, build, and archive bernie-blood
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          scripts/check-blood.sh --build
+          relver="${TAG#v}"
+          mkdir -p dist-blood
+          cp bin/bernie-blood dist-blood/bernie-blood-linux-amd64
+          stage="${RUNNER_TEMP}/bernie-blood-stage"
+          rm -rf "${stage}"
+          mkdir -p "${stage}"
+          cp bin/bernie-blood "${stage}/bernie"
+          cp LICENSE README.md "${stage}/"
+          tar -C "${stage}" -czf "dist-blood/bernie-blood_${relver}_linux_amd64.tar.gz" bernie LICENSE README.md
+          rm -rf "${stage}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dist-blood
+          path: dist-blood/
+          if-no-files-found: error
+
   release:
-    needs: build
+    needs: [build, blood-release]
     runs-on: ubuntu-latest
     permissions:
       contents: write # create the release
@@ -51,6 +104,14 @@ jobs:
         with:
           name: dist
           path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: dist-blood
+          path: dist
+      - name: refresh SHA256SUMS
+        working-directory: dist
+        run: |
+          find . -maxdepth 1 -type f ! -name 'SHA256SUMS*' ! -name '*.bundle' | sed 's|^\./||' | LC_ALL=C sort | xargs sha256sum > SHA256SUMS
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: sign SHA256SUMS
         working-directory: dist

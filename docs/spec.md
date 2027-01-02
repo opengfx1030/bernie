@@ -35,6 +35,10 @@ bernie does these tasks:
 - **One static binary.** The binary embeds the built-in recipes, the TunableOp
   rows, the tuned-MoE configs, the device tables and the dashboard assets. The
   target host needs no Python, Node or Go to run bernie.
+  The pure-Blood implementation under `blood/` follows the same CLI, JSON,
+  embedded-asset (`scripts/gen-blood-web-assets.py` -> `blood/web_assets.blood`),
+  daemon (`scripts/test-dash-blood.sh`), hygiene (`scripts/check-blood.sh`),
+  and MCP contract (22 read-only tools).
 - **Read-only by default.** Inspection commands never change the host.
   Commands that change the host print the plan first. bernie never runs
   `sudo`. Steps that need root are printed as commands for the operator.

@@ -1,0 +1,292 @@
+/// Unit tests for `bernie.runner` validation, command rendering, compose, state, logs, and chat guards.
+namespace bernie.runner.tests
+
+priv fn sample_plan(mode: str, image: str) -> bernie.recipe.Plan {
+    let env: Map<str, str> = Map.new()
+    env.insert("HSA_ENABLE_SDMA", "0")
+    env.insert("TOKENIZERS_PARALLELISM", "false")
+    bernie.recipe.Plan {
+        recipe: "demo-qwen",
+        name: "demo-run",
+        mode: mode.clone(),
+        engine: "vllm",
+        image: image.clone(),
+        model: "org/model",
+        port: 8000,
+        env,
+        args: ["org/model", "--max-model-len", "65536"],
+        command: [],
+        warnings: [],
+    }
+}
+
+test "validate_run_name accepts safe names and rejects unsafe ones" {
+    assert bernie.runner.validate_run_name("qwen-tp2_v1.0").is_ok()
+    assert bernie.runner.validate_run_name("a").is_ok()
+    assert bernie.runner.validate_run_name("").is_err()
+    assert bernie.runner.validate_run_name("-flag").is_err()
+    assert bernie.runner.validate_run_name(".hidden").is_err()
+    assert bernie.runner.validate_run_name("a/b").is_err()
+    assert bernie.runner.validate_run_name("a\\b").is_err()
+    assert bernie.runner.validate_run_name("a..b").is_err()
+    assert bernie.runner.validate_run_name("bad name").is_err()
+
+    let nul_name = std.text.from_utf8_slice([97, 0, 98]) ?? ""
+    assert bernie.runner.validate_run_name(nul_name).is_err()
+
+    let too_long = std.text.repeat("a", 65)
+    assert bernie.runner.validate_run_name(too_long).is_err()
+}
+
+test "record_url maps wildcard hosts to loopback and preserves scheme" {
+    let r1 = bernie.runner.Record { name: "r1", host: "0.0.0.0", port: 8000 }
+    assert bernie.runner.record_url(r1) == "http://127.0.0.1:8000"
+
+    let r2 = bernie.runner.Record { name: "r2", host: "", port: 8080 }
+    assert bernie.runner.record_url(r2) == "http://127.0.0.1:8080"
+
+    let r3 = bernie.runner.Record { name: "r3", host: "::", port: 9000 }
+    assert bernie.runner.record_url(r3) == "http://127.0.0.1:9000"
+
+    let r4 = bernie.runner.Record { name: "r4", host: "[::]", port: 9001 }
+    assert bernie.runner.record_url(r4) == "http://127.0.0.1:9001"
+
+    let r5 = bernie.runner.Record { name: "r5", host: "::1", port: 8443, scheme: "https" }
+    assert bernie.runner.record_url(r5) == "https://[::1]:8443"
+
+    let r6 = bernie.runner.Record { name: "r6", host: "10.0.0.5", port: 8000, scheme: "https" }
+    assert bernie.runner.record_url(r6) == "https://10.0.0.5:8000"
+}
+
+test "host_command builds vllm default and custom command and blocks sudo" {
+    let p = sample_plan("host", "")
+    let .Ok((argv_no_venv, env_entries)) = bernie.runner.host_command(p, "") else {
+        assert false
+        return
+    }
+    assert argv_no_venv.len() == 5
+    assert argv_no_venv[0] == "vllm"
+    assert argv_no_venv[1] == "serve"
+    assert argv_no_venv[2] == "org/model"
+    assert env_entries.len() == 2
+    assert env_entries[0] == "HSA_ENABLE_SDMA=0"
+    assert env_entries[1] == "TOKENIZERS_PARALLELISM=false"
+
+    let .Ok((argv_venv, _env2)) = bernie.runner.host_command(p, "/opt/venv") else {
+        assert false
+        return
+    }
+    assert argv_venv[0] == "/opt/venv/bin/python3"
+    assert argv_venv[1] == "-m"
+    assert argv_venv[2] == "vllm.entrypoints.cli.main"
+    assert argv_venv[3] == "serve"
+
+    let custom = sample_plan("host", "")
+    custom.command = ["hix2", "serve"]
+    custom.args = ["--port", "18094"]
+    let .Ok((custom_argv, _env3)) = bernie.runner.host_command(custom, "/opt/venv") else {
+        assert false
+        return
+    }
+    assert custom_argv.len() == 4
+    assert custom_argv[0] == "hix2"
+    assert custom_argv[1] == "serve"
+    assert custom_argv[2] == "--port"
+    assert custom_argv[3] == "18094"
+
+    let bad_sudo = sample_plan("host", "")
+    bad_sudo.command = ["sudo", "vllm"]
+    assert bernie.runner.host_command(bad_sudo, "").is_err()
+}
+
+test "container_command supports docker and podman and rejects invalid engine or missing image" {
+    let p = sample_plan("container", "ghcr.io/opengfx1030/vllm:dev")
+    let .Ok(docker_argv) = bernie.runner.container_command(p, "") else {
+        assert false
+        return
+    }
+    assert docker_argv[0] == "docker"
+    assert docker_argv[1] == "run"
+    assert docker_argv[2] == "-d"
+    assert docker_argv.contains("bernie-demo-run")
+    assert docker_argv.contains("127.0.0.1:8000:8000")
+    assert docker_argv.contains("--shm-size")
+    assert docker_argv.contains("/dev/kfd")
+    assert docker_argv.contains("HSA_ENABLE_SDMA=0")
+    assert docker_argv.contains("ghcr.io/opengfx1030/vllm:dev")
+
+    let .Ok(podman_argv) = bernie.runner.container_command(p, "podman") else {
+        assert false
+        return
+    }
+    assert podman_argv[0] == "podman"
+
+    assert bernie.runner.container_command(p, "nerdctl").is_err()
+    assert bernie.runner.container_command(sample_plan("container", ""), "docker").is_err()
+}
+
+test "render_compose is deterministic scrubs secrets preserves placeholders and rejects missing image" {
+    assert bernie.runner.render_compose(sample_plan("container", "")).is_err()
+
+    let p = sample_plan("container", "ghcr.io/opengfx1030/vllm:dev")
+    p.env.insert("HF_TOKEN", "hf_1234567890abcdefghij")
+    p.env.insert("API_KEY", "$${API_KEY}")
+    p.env.insert("MODEL_REF", "$${MODEL}")
+
+    let .Ok(c1) = bernie.runner.render_compose(p) else {
+        assert false
+        return
+    }
+    let .Ok(c2) = bernie.runner.render_compose(p) else {
+        assert false
+        return
+    }
+    assert c1 == c2
+    assert c1.contains("image: \"ghcr.io/opengfx1030/vllm:dev\"")
+    assert c1.contains("container_name: \"bernie-demo-run\"")
+    assert c1.contains("HSA_ENABLE_SDMA: \"0\"")
+    assert c1.contains("TOKENIZERS_PARALLELISM: \"false\"")
+    assert c1.contains("MODEL_REF: \"$${MODEL}\"")
+    assert c1.contains("API_KEY: \"$${API_KEY}\"")
+    assert !c1.contains("hf_1234567890abcdefghij")
+}
+
+test "save_record read_record list_runs forget_run and attach_server work on MemFs" {
+    provide { std.sys.Env.Test, std.sys.MemFs(), std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("BERNIE_STATE_DIR", "/state")
+
+        let rec = bernie.runner.Record {
+            name: "alpha",
+            recipe: "demo",
+            mode: "host",
+            pid: 4242,
+            port: 8000,
+            started_at: "2027-01-01T00:00:00Z",
+            log: "/state/runs/alpha/serve.log",
+            server_engine: "vllm",
+        }
+        assert bernie.runner.save_record(rec).is_ok()
+        let .Ok(loaded) = bernie.runner.read_record("alpha") else {
+            assert false
+            return
+        }
+        assert loaded.name == "alpha"
+        assert loaded.pid == 4242
+        assert loaded.port == 8000
+
+        let .Ok(attached) = bernie.runner.attach_server("https://gpu.local:8443", "", "org/llama") else {
+            assert false
+            return
+        }
+        assert attached.foreign
+        assert attached.scheme == "https"
+        assert attached.host == "gpu.local"
+        assert attached.port == 8443
+        assert attached.model == "org/llama"
+
+        let runs = bernie.runner.list_runs()
+        assert runs.len() == 2
+
+        let saw_alpha = false
+        let saw_attached = false
+        for i in 0..runs.len() {
+            if runs[i].name == "alpha" {
+                saw_alpha = true
+                assert runs[i].state == bernie.runner.STATE_EXITED
+            }
+            if runs[i].name == attached.name {
+                saw_attached = true
+                assert runs[i].foreign
+                assert runs[i].state == bernie.runner.STATE_RUNNING
+            }
+        }
+        assert saw_alpha
+        assert saw_attached
+
+        assert bernie.runner.forget_run("alpha").is_ok()
+        assert bernie.runner.read_record("alpha").is_err()
+        assert bernie.runner.forget_run("missing").is_err()
+        assert bernie.runner.read_record("../escape").is_err()
+    }
+}
+
+test "tail_logs reads last lines from serve.log on MemFs" {
+    provide { std.sys.Env.Test, std.sys.MemFs(), std.sys.Process.Test } {
+        std.sys.Env.Test.set("BERNIE_STATE_DIR", "/state")
+        let dir = bernie.runner.run_dir("logrun")
+        std.sys.Fs.make_dir_all(dir)?
+        let log_path = std.path.join(dir, "serve.log")
+        std.sys.Fs.write(log_path, std.bytes.of_str("line1\nline2\nline3\nline4\n"))?
+
+        let rec = bernie.runner.Record {
+            name: "logrun",
+            mode: "host",
+            log: log_path,
+        }
+        assert bernie.runner.save_record(rec).is_ok()
+
+        let .Ok(tail) = bernie.runner.tail_logs("logrun", 2) else {
+            assert false
+            return
+        }
+        assert tail == "line3\nline4\n"
+
+        // Reject log path outside run_dir (arbitrary local file read guard).
+        let evil = bernie.runner.Record {
+            name: "evillog",
+            mode: "host",
+            log: "/state/runs/logrun/serve.log",
+        }
+        assert bernie.runner.save_record(evil).is_ok()
+        assert bernie.runner.tail_logs("evillog", 2).is_err()
+    }
+}
+
+test "chat_once and smoke_test validate prompts urls and schemes" {
+    provide { std.sys.Env.Test, std.sys.MemFs(), std.sys.Net.Live, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        assert bernie.runner.chat_once("http://127.0.0.1:8000", "m", "", 64).is_err()
+        assert bernie.runner.chat_once("http://127.0.0.1:8000", "m", "   \n\t ", 64).is_err()
+
+        let big = std.text.repeat("x", 8193)
+        assert bernie.runner.chat_once("http://127.0.0.1:8000", "m", big, 64).is_err()
+
+        assert bernie.runner.chat_once("file:///etc/passwd", "m", "hi", 64).is_err()
+        assert bernie.runner.chat_once("ftp://127.0.0.1:8000", "m", "hi", 64).is_err()
+        assert bernie.runner.chat_once("http://127.0.0.1:8000\r\nX-Bad: 1", "m", "hi", 64).is_err()
+        assert bernie.runner.chat_once("not a url", "m", "hi", 64).is_err()
+
+        assert bernie.runner.smoke_test("file:///etc/passwd", "m").is_err()
+        assert bernie.runner.smoke_test("http://127.0.0.1:8000\n", "m").is_err()
+    }
+}
+
+test "container_command uses plan shm_size and mounts local model read-only" {
+    let p = bernie.recipe.Plan {
+        recipe: "local-demo",
+        name: "local-demo",
+        mode: bernie.recipe.MODE_CONTAINER,
+        engine: "vllm",
+        model: "/data/models/qwen",
+        image: "ghcr.io/opengfx1030/vllm:v1",
+        shm_size: "32g",
+        port: 8000,
+        env: Map.new(),
+        args: ["/data/models/qwen"],
+        command: [],
+        warnings: [],
+    }
+    let .Ok(argv) = bernie.runner.container_command(p, "docker") else {
+        assert false
+        return
+    }
+    let joined = std.text.join(argv, " ")
+    assert joined.contains("--shm-size 32g")
+    assert joined.contains("-v /data/models/qwen:/data/models/qwen:ro")
+
+    let .Ok(yaml) = bernie.runner.render_compose(p) else {
+        assert false
+        return
+    }
+    assert yaml.contains("shm_size: \"32g\"")
+    assert yaml.contains("/data/models/qwen:/data/models/qwen:ro")
+}

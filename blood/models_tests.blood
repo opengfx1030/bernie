@@ -1,0 +1,106 @@
+/// Unit tests for `bernie.models`.
+namespace bernie.models.tests
+
+priv fn seed_cached_repo(
+    hub_root: str,
+    dir_name: str,
+    sha: str,
+    create_snapshot: bool,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(std.path.join(hub_root, "hub"), dir_name)
+    std.sys.Fs.make_dir_all(std.path.join(dir, "refs"))?
+    std.sys.write_text(std.path.join(std.path.join(dir, "refs"), "main"), "$sha\n")?
+    if create_snapshot {
+        std.sys.Fs.make_dir_all(std.path.join(std.path.join(dir, "snapshots"), sha))?
+    }
+}
+
+test "models is_hex_sha accepts valid hex up to 64 chars and rejects invalid" {
+    assert bernie.models.is_hex_sha("0123456789abcdef0123456789abcdef01234567")
+    assert bernie.models.is_hex_sha("ABCDEF")
+    assert !bernie.models.is_hex_sha("")
+    assert !bernie.models.is_hex_sha("../../etc")
+    assert !bernie.models.is_hex_sha("zzzz")
+    assert !bernie.models.is_hex_sha(std.text.repeat("a", 65))
+}
+
+test "models read_cached_models scans valid repos, sorts, and skips unsafe entries" {
+    provide { std.sys.MemFs } {
+        let hub_root = "/hf"
+        let sha_a = "1111111111111111111111111111111111111111"
+        let sha_b = "2222222222222222222222222222222222222222"
+        let sha_real = "3333333333333333333333333333333333333333"
+
+        // Valid repos inserted out of order to verify sorting.
+        seed_cached_repo(hub_root, "models--z-org--model-z", sha_b, true)?
+        seed_cached_repo(hub_root, "models--a-org--model-a", sha_a, true)?
+
+        // Missing snapshot directory -> skipped.
+        seed_cached_repo(hub_root, "models--missing--snap", sha_a, false)?
+
+        // Traversal / non-hex refs/main -> rejected.
+        seed_cached_repo(hub_root, "models--bad--ref", "../../etc", true)?
+
+        // Real target outside hub + symlinked models--* dir -> skipped.
+        let outside = "/outside-model"
+        std.sys.Fs.make_dir_all(std.path.join(outside, "refs"))?
+        std.sys.write_text(std.path.join(std.path.join(outside, "refs"), "main"), "$sha_real\n")?
+        std.sys.Fs.make_dir_all(std.path.join(std.path.join(outside, "snapshots"), sha_real))?
+        std.sys.Fs.symlink(outside, "$hub_root/hub/models--sym--repo")?
+
+        // Non-models directory -> skipped.
+        std.sys.Fs.make_dir_all("$hub_root/hub/datasets--org--ds")?
+
+        let found = bernie.models.read_cached_models(hub_root)
+        assert found.len() == 2
+        assert found[0].repo == "a-org/model-a"
+        assert found[0].snapshot_sha == sha_a
+        assert found[0].hub_cache == hub_root
+        assert found[1].repo == "z-org/model-z"
+        assert found[1].snapshot_sha == sha_b
+        assert found[1].hub_cache == hub_root
+    }
+}
+
+test "models parse_models_json handles valid and invalid payloads" {
+    let ok = bernie.models.parse_models_json("{\"object\":\"list\",\"data\":[{\"id\":\"Qwen/Qwen3-32B\"},{\"id\":\"org/alt\"}]}")
+    match ok {
+        .Ok(ids) => {
+            assert ids.len() == 2
+            assert ids[0] == "Qwen/Qwen3-32B"
+            assert ids[1] == "org/alt"
+        }
+        .Err(_) => assert false,
+    }
+
+    let empty = bernie.models.parse_models_json("{\"data\":[]}")
+    match empty {
+        .Ok(ids) => assert ids.len() == 0,
+        .Err(_) => assert false,
+    }
+
+    assert bernie.models.parse_models_json("not-json").is_err()
+    assert bernie.models.parse_models_json("[]").is_err()
+    assert bernie.models.parse_models_json("{\"error\":\"unavailable\"}").is_err()
+}
+
+test "models resolve_hf_home honors config then HF_HOME then HOME default" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("BERNIE_CONFIG_DIR", "/cfg")
+        std.sys.Env.Test.set("HOME", "/home/u")
+        let (p0, s0) = bernie.models.resolve_hf_home()
+        assert p0 == "/home/u/.cache/huggingface"
+        assert s0 == "default"
+
+        std.sys.Env.Test.set("HF_HOME", "/mnt/hf")
+        let (p1, s1) = bernie.models.resolve_hf_home()
+        assert p1 == "/mnt/hf"
+        assert s1 == "$$HF_HOME"
+
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.write_text("/cfg/config.yaml", "hf_home: /fast/hf\n")?
+        let (p2, s2) = bernie.models.resolve_hf_home()
+        assert p2 == "/fast/hf"
+        assert s2 == "config"
+    }
+}

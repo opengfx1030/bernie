@@ -1,0 +1,1110 @@
+/// P2P readiness checklist, read-only setup plan, client connect snippets,
+/// and host onboarding document.
+namespace bernie.flow
+
+priv const P2P_DOC: str = "https://blivioniag.github.io/gfx1030-wiki/tuning/p2p.html"
+priv const TOPOLOGY_DOC: str = "https://blivioniag.github.io/gfx1030-wiki/tuning/p2p.html#host-topology"
+priv const GIB: u64 = 1073741824
+
+@derive(std.Json)
+pub struct P2PCheckItem {
+    pub id: str,
+    pub title: str,
+    pub status: str,
+    pub detail: str,
+    pub fix: str = "",
+    pub doc: str = "",
+}
+
+@derive(std.Json)
+pub struct P2PSummary {
+    pub ok: u64 = 0,
+    pub warn: u64 = 0,
+    pub fail: u64 = 0,
+    pub skip: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct P2PChecklistReport {
+    pub ready: bool = true,
+    pub summary: P2PSummary,
+    pub checklist: Vec<P2PCheckItem>,
+}
+
+@derive(std.Json)
+pub struct SetupStep {
+    pub id: str,
+    pub title: str,
+    pub status: str,
+    pub detail: str,
+    pub root_required: bool = false,
+    pub commands: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct SetupPlan {
+    pub ready: bool = true,
+    pub os_id: str = "",
+    pub pkg_manager: str = "",
+    pub steps: Vec<SetupStep> = [],
+}
+
+@derive(std.Json)
+pub struct Connection {
+    pub app: str,
+    pub run: str,
+    pub base_url: str,
+    pub model: str,
+    pub where: str,
+    pub config: str,
+}
+
+@derive(std.Json)
+pub struct OnboardingStep {
+    pub id: str,
+    pub title: str,
+    pub state: str,
+    pub summary: str,
+    pub detail: str = "",
+    pub command: str = "",
+    pub can_run: bool = false,
+    pub root_commands: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct OnboardingFact {
+    pub label: str,
+    pub value: str,
+    pub why: str = "",
+}
+
+@derive(std.Json)
+pub struct OnboardingDoc {
+    pub mode: str,
+    pub next: str,
+    pub steps: Vec<OnboardingStep>,
+    pub facts: Vec<OnboardingFact>,
+    pub facts_age_s: u64 = 0,
+    pub stale: bool = false,
+}
+
+/// Evaluates P2P readiness across KFD links, large BAR, IOMMU, ACS,
+/// PCIe link speed/class, and communication env vars for the selected recipe.
+pub fn p2p_checklist(root: str, recipe_id: str) -> P2PChecklistReport needs { std.sys.Env, std.sys.Fs } {
+    let base = if root.is_empty() { "/" } else { root }
+    let gpus = bernie.machine.list_gpus(base)
+    if gpus.is_empty() {
+        let item = P2PCheckItem {
+            id: "kfd_links",
+            title: "KFD peer links",
+            status: "skip",
+            detail: "no GPUs: there is no multi-GPU peer copy to check",
+            fix: "",
+            doc: "",
+        }
+        return P2PChecklistReport {
+            ready: true,
+            summary: P2PSummary { skip: 1 },
+            checklist: [item],
+        }
+    }
+    let topo = bernie.machine.discover_topo(base, gpus.view_of())
+    let cmdline = read_trimmed_opt(std.path.join(base, "proc/cmdline"))
+    let (_, pkg_mgr) = detect_os_pkg(base)
+    let (chosen_id, recipe_env) = resolve_recipe_env(recipe_id, gpus.view_of())
+
+    let items: Vec<P2PCheckItem> = [
+        check_kfd_links(base, gpus.view_of(), topo),
+        check_large_bar(base, gpus.view_of(), cmdline),
+        check_iommu(cmdline, pkg_mgr),
+        check_acs(cmdline, pkg_mgr, topo),
+        check_link_speed(base, gpus.view_of()),
+        check_link_class(topo),
+        check_recipe_env(chosen_id, recipe_env),
+    ]
+
+    let summary = P2PSummary {}
+    let ready = true
+    for i in 0..items.len() {
+        match items[i].status {
+            "ok" => { summary.ok += 1 },
+            "warn" => { summary.warn += 1 },
+            "fail" => {
+                summary.fail += 1
+                ready = false
+            },
+            _ => { summary.skip += 1 },
+        }
+    }
+    P2PChecklistReport { ready, summary, checklist: items }
+}
+
+/// Builds a read-only setup plan derived from doctor diagnostics and host OS detection.
+/// Never runs sudo; root-only fixes are returned as command strings only.
+pub fn build_setup_plan(root: str) -> SetupPlan needs { std.sys.Fs } {
+    let base = if root.is_empty() { "/" } else { root }
+    let doc = bernie.doctor.run_doctor(base, "")
+    let _host = bernie.machine.probe_host(base)
+    let (os_id, pkg_mgr) = detect_os_pkg(base)
+    let steps: Vec<SetupStep> = []
+    for i in 0..doc.checks.len() {
+        let c = doc.checks[i]
+        if c.status == "ok" || c.status == "skip" {
+            continue
+        }
+        let cmds: Vec<str> = []
+        if !c.fix.is_empty() {
+            cmds.push(c.fix.clone())
+        }
+        steps.push(SetupStep {
+            id: c.id.clone(),
+            title: c.title.clone(),
+            status: c.status.clone(),
+            detail: c.detail.clone(),
+            root_required: needs_root_command(c.fix),
+            commands: cmds,
+        })
+    }
+    SetupPlan {
+        ready: !doc.failed(),
+        os_id,
+        pkg_manager: pkg_mgr,
+        steps,
+    }
+}
+
+/// Builds client connection configuration text for OpenAI-compatible clients,
+/// opencode, or Open WebUI. Writes nothing and escapes JSON/shell safely.
+pub fn build_connection(
+    app_name: str,
+    run_name: str,
+    base_url: str,
+    model: str,
+) -> Result<Connection, str> {
+    let app = if app_name.is_empty() { "openai" } else { app_name.trim().clone() }
+    if app != "openai" && app != "opencode" && app != "openwebui" {
+        return .Err("unknown app '$app': use one of openai, opencode, openwebui")
+    }
+    if has_ctl_chars(base_url) || has_ctl_chars(model) || has_ctl_chars(run_name) {
+        return .Err("connection inputs must not contain control characters")
+    }
+    let normalized = normalize_v1_url(base_url)
+    if normalized.is_empty() {
+        return .Err("base_url must not be empty")
+    }
+    let model_clean = model.trim().clone()
+    let (where_txt, cfg_txt) = match app {
+        "opencode" => render_opencode_config(normalized, model_clean),
+        "openwebui" => render_openwebui_config(normalized, model_clean),
+        _ => render_openai_config(normalized, model_clean),
+    }
+    .Ok(Connection {
+        app,
+        run: run_name.clone(),
+        base_url: normalized,
+        model: model_clean,
+        where: where_txt,
+        config: cfg_txt,
+    })
+}
+
+/// Builds the ordered onboarding checklist for the host.
+pub fn build_onboarding(
+    root: str,
+    mode: str,
+    recipe_id: str,
+) -> OnboardingDoc needs { std.sys.Env, std.sys.Fs } {
+    let base = if root.is_empty() { "/" } else { root }
+    let gpus = bernie.machine.list_gpus(base)
+    let host = bernie.machine.probe_host(base)
+    let rocm = bernie.machine.probe_rocm(base)
+    let doc = bernie.doctor.run_doctor(base, "")
+    let runs = bernie.runner.list_runs()
+
+    let eff_mode = if mode == "host" || mode == "container" {
+        mode.clone()
+    } else if host.engines.len() > 0 {
+        "container"
+    } else {
+        "host"
+    }
+
+    let total_vram: u64 = 0
+    for i in 0..gpus.len() {
+        total_vram += gpus[i].vram_bytes
+    }
+    let active_runs: u64 = 0
+    let has_live_run = false
+    for i in 0..runs.len() {
+        if runs[i].state == bernie.runner.STATE_RUNNING || runs[i].state == bernie.runner.STATE_STARTING {
+            active_runs += 1
+            has_live_run = true
+        }
+    }
+
+    let kfd_ok = check_status_by_id(doc, "kfd.device") == "ok"
+    let has_engine = host.engines.len() > 0
+    let has_rocm = rocm.installs.len() > 0
+    let chosen_recipe = if !recipe_id.is_empty() {
+        recipe_id.clone()
+    } else {
+        best_synced_recipe_id(gpus.view_of())
+    }
+
+    let steps: Vec<OnboardingStep> = [
+        OnboardingStep {
+            id: "hardware",
+            title: "GPUs found and supported",
+            state: if gpus.is_empty() { "blocked" } else { "done" },
+            summary: if gpus.is_empty() {
+                "No AMD GPU is visible to bernie."
+            } else {
+                "${gpus.len()} GPU(s) detected."
+            },
+            command: "bernie hw",
+        },
+        OnboardingStep {
+            id: "access",
+            title: "Device access and groups",
+            state: if kfd_ok { "done" } else { "blocked" },
+            summary: if kfd_ok {
+                "The user can open /dev/kfd."
+            } else {
+                "/dev/kfd is missing or not accessible."
+            },
+            command: "bernie doctor",
+            root_commands: if kfd_ok { [] } else { ["sudo modprobe amdgpu"] },
+        },
+        OnboardingStep {
+            id: "rocm",
+            title: if eff_mode == "container" { "Host GPU driver" } else { "ROCm runtime and kernel" },
+            state: if eff_mode == "container" {
+                if kfd_ok { "done" } else { "blocked" }
+            } else if has_rocm {
+                "done"
+            } else {
+                "todo"
+            },
+            summary: if eff_mode == "container" {
+                if kfd_ok {
+                    "The GPU driver is ready; the image supplies ROCm."
+                } else {
+                    "The host GPU driver is not ready."
+                }
+            } else if has_rocm {
+                "ROCm installation found."
+            } else {
+                "No ROCm install found under /opt/rocm*."
+            },
+            command: "bernie doctor",
+        },
+        if eff_mode == "host" {
+            OnboardingStep {
+                id: "python-env",
+                title: "Python environment (torch and vLLM)",
+                state: "todo",
+                summary: "Prepare a host Python venv with torch and vLLM.",
+                command: "bernie setup plan",
+                can_run: true,
+            }
+        } else {
+            OnboardingStep {
+                id: "container",
+                title: "Docker / Podman and vLLM image",
+                state: if has_engine { "done" } else { "blocked" },
+                summary: if has_engine {
+                    "Container engine detected."
+                } else {
+                    "Install or enable Docker or Podman, or use --mode host."
+                },
+                command: "bernie doctor",
+            }
+        },
+        OnboardingStep {
+            id: "recipe",
+            title: "Recipe",
+            state: if chosen_recipe.is_empty() { "blocked" } else { "done" },
+            summary: if chosen_recipe.is_empty() {
+                "No recipe selected or synced yet."
+            } else {
+                "Selected recipe: $chosen_recipe."
+            },
+            command: "bernie recipe list --all",
+        },
+        OnboardingStep {
+            id: "serve",
+            title: "Serve the model",
+            state: if has_live_run { "done" } else { "todo" },
+            summary: if has_live_run {
+                "$active_runs run(s) active."
+            } else {
+                "No server is running."
+            },
+            command: if chosen_recipe.is_empty() { "bernie up" } else { "bernie up $chosen_recipe" },
+            can_run: true,
+        },
+        OnboardingStep {
+            id: "verify",
+            title: "The server answers a request",
+            state: if has_live_run { "todo" } else { "skipped" },
+            summary: if has_live_run {
+                "Send a smoke request to verify the server answers."
+            } else {
+                "There is no server to test."
+            },
+            command: "bernie smoke",
+            can_run: has_live_run,
+        },
+        OnboardingStep {
+            id: "bench",
+            title: "Benchmark the server",
+            state: if has_live_run { "todo" } else { "skipped" },
+            summary: if has_live_run {
+                "Run a benchmark suite to record baseline throughput."
+            } else {
+                "Start a server before running benchmarks."
+            },
+            command: "bernie bench",
+            can_run: has_live_run,
+        },
+    ]
+
+    let next_step = ""
+    for i in 0..steps.len() {
+        if steps[i].state != "done" && steps[i].state != "skipped" {
+            next_step = steps[i].id.clone()
+            break
+        }
+    }
+
+    let facts: Vec<OnboardingFact> = [
+        OnboardingFact {
+            label: "GPUs",
+            value: fmt_u64(gpus.len()),
+            why: "AMD GPU nodes discovered via KFD topology.",
+        },
+        OnboardingFact {
+            label: "Total VRAM",
+            value: format_gib_1(total_vram),
+            why: "Combined GPU memory available for weights and KV cache.",
+        },
+        OnboardingFact {
+            label: "System RAM",
+            value: format_gib_1(host.ram_bytes),
+            why: "Host memory reported by /proc/meminfo.",
+        },
+        OnboardingFact {
+            label: "Active runs",
+            value: fmt_u64(active_runs),
+            why: "Running or starting bernie server instances.",
+        },
+    ]
+
+    OnboardingDoc {
+        mode: eff_mode,
+        next: next_step,
+        steps,
+        facts,
+        facts_age_s: 0,
+        stale: false,
+    }
+}
+
+priv fn check_kfd_links(
+    root: str,
+    gpus: [bernie.machine.Gpu],
+    topo: bernie.machine.Topology,
+) -> P2PCheckItem needs { std.sys.Fs } {
+    if gpus.len() < 2 {
+        return P2PCheckItem {
+            id: "kfd_links",
+            title: "KFD peer links",
+            status: "skip",
+            detail: "one GPU: no peer link is needed",
+        }
+    }
+    let linked: u64 = 0
+    for i in 0..topo.pairs.len() {
+        if topo.pairs[i].p2p {
+            linked += 1
+        }
+    }
+    let total = topo.pairs.len()
+    let missing_io = false
+    for i in 0..gpus.len() {
+        let p = std.path.join(
+            std.path.join(root, "sys/class/kfd/kfd/topology/nodes"),
+            std.path.join(fmt_u64(gpus[i].kfd_node), "properties"),
+        )
+        let props = bernie.machine.read_properties(p)
+        if props.lookup("io_links_count") is .Some(n) {
+            if n == 0 {
+                missing_io = true
+            }
+        }
+    }
+    if linked == total && !missing_io {
+        P2PCheckItem {
+            id: "kfd_links",
+            title: "KFD peer links",
+            status: "ok",
+            detail: "$linked of $total GPU pairs have a KFD P2P link",
+            doc: P2P_DOC,
+        }
+    } else if linked == 0 {
+        P2PCheckItem {
+            id: "kfd_links",
+            title: "KFD peer links",
+            status: "fail",
+            detail: "0 of $total GPU pairs have a KFD P2P link: no pair can copy peer to peer",
+            fix: "Check the amdgpu module and the KFD topology.",
+            doc: P2P_DOC,
+        }
+    } else {
+        P2PCheckItem {
+            id: "kfd_links",
+            title: "KFD peer links",
+            status: "warn",
+            detail: "$linked of $total GPU pairs have a KFD P2P link: remaining pairs stage through host",
+            doc: P2P_DOC,
+        }
+    }
+}
+
+priv fn check_large_bar(
+    root: str,
+    gpus: [bernie.machine.Gpu],
+    cmdline: str,
+) -> P2PCheckItem needs { std.sys.Fs } {
+    let found: u64 = 0
+    let short_count: u64 = 0
+    let first_short_idx: u64 = 0
+    let first_bar: u64 = 0
+    let first_vram: u64 = 0
+    for i in 0..gpus.len() {
+        let g = gpus[i]
+        let bar = largest_pci_bar(root, g)
+        if bar == 0 {
+            continue
+        }
+        found += 1
+        if g.vram_bytes > 0 && bar < g.vram_bytes {
+            if short_count == 0 {
+                first_short_idx = g.hip_index
+                first_bar = bar
+                first_vram = g.vram_bytes
+            }
+            short_count += 1
+        }
+    }
+    if found == 0 {
+        return P2PCheckItem {
+            id: "large_bar",
+            title: "PCIe large BAR",
+            status: "skip",
+            detail: "the largest PCIe BAR is unknown (no PCI resource file)",
+            doc: TOPOLOGY_DOC,
+        }
+    }
+    let realloc_off = has_pci_opt(cmdline, "realloc=off")
+    if short_count == 0 {
+        let detail = "every GPU maps its full VRAM through the largest BAR"
+        if realloc_off {
+            detail.push("; pci=realloc=off keeps the firmware BAR")
+        }
+        return P2PCheckItem {
+            id: "large_bar",
+            title: "PCIe large BAR",
+            status: "ok",
+            detail,
+            doc: TOPOLOGY_DOC,
+        }
+    }
+    let detail = "$short_count of $found GPUs have a small BAR (GPU $first_short_idx: ${format_gib_1(first_bar)} BAR, ${format_gib_1(first_vram)} VRAM)"
+    if realloc_off {
+        detail.push("; pci=realloc=off keeps the firmware BAR")
+        return P2PCheckItem {
+            id: "large_bar",
+            title: "PCIe large BAR",
+            status: "ok",
+            detail,
+            doc: TOPOLOGY_DOC,
+        }
+    }
+    P2PCheckItem {
+        id: "large_bar",
+        title: "PCIe large BAR",
+        status: "warn",
+        detail,
+        fix: "Check firmware for a large BAR (Above 4G Decoding / Resizable BAR) setting.",
+        doc: TOPOLOGY_DOC,
+    }
+}
+
+priv fn check_iommu(cmdline: str, pkg_mgr: str) -> P2PCheckItem {
+    if cmdline_has(cmdline, "iommu=pt") {
+        P2PCheckItem {
+            id: "iommu",
+            title: "IOMMU mode",
+            status: "ok",
+            detail: "iommu=pt: peer addresses are passed through unchanged",
+            doc: P2P_DOC,
+        }
+    } else if cmdline_has(cmdline, "iommu=off") && !cmdline_has(cmdline, "amd_iommu=on") {
+        P2PCheckItem {
+            id: "iommu",
+            title: "IOMMU mode",
+            status: "ok",
+            detail: "iommu=off: no IOMMU translation of peer addresses",
+            doc: P2P_DOC,
+        }
+    } else if cmdline_has(cmdline, "iommu=on") || cmdline_has(cmdline, "amd_iommu=on") {
+        P2PCheckItem {
+            id: "iommu",
+            title: "IOMMU mode",
+            status: "warn",
+            detail: "the IOMMU translates peer addresses, so a peer copy can fall back to the host",
+            fix: kernel_arg_command(pkg_mgr, "iommu=pt"),
+            doc: P2P_DOC,
+        }
+    } else {
+        P2PCheckItem {
+            id: "iommu",
+            title: "IOMMU mode",
+            status: "warn",
+            detail: "no iommu=pt on the kernel command line: the IOMMU may translate peer addresses",
+            fix: kernel_arg_command(pkg_mgr, "iommu=pt"),
+            doc: P2P_DOC,
+        }
+    }
+}
+
+priv fn check_acs(cmdline: str, pkg_mgr: str, topo: bernie.machine.Topology) -> P2PCheckItem {
+    let has_switch = false
+    for i in 0..topo.nodes.len() {
+        if !topo.nodes[i].switch_id.is_empty() {
+            has_switch = true
+            break
+        }
+    }
+    if !has_switch {
+        return P2PCheckItem {
+            id: "acs",
+            title: "PCIe ACS",
+            status: "ok",
+            detail: "the GPUs hang directly off the root ports: no PCIe switch can block a peer copy",
+            doc: TOPOLOGY_DOC,
+        }
+    }
+    if cmdline_prefix(cmdline, "pcie_acs_override=") {
+        P2PCheckItem {
+            id: "acs",
+            title: "PCIe ACS",
+            status: "ok",
+            detail: "pcie_acs_override is set: kernel turns ACS redirection off on PCIe switches",
+            doc: TOPOLOGY_DOC,
+        }
+    } else if cmdline_prefix(cmdline, "disable_acs_redir=") {
+        P2PCheckItem {
+            id: "acs",
+            title: "PCIe ACS",
+            status: "ok",
+            detail: "disable_acs_redir is set: ACS redirection is off for that bridge",
+            doc: TOPOLOGY_DOC,
+        }
+    } else {
+        P2PCheckItem {
+            id: "acs",
+            title: "PCIe ACS",
+            status: "warn",
+            detail: "no ACS override on the kernel command line: PCIe ACS can block a peer copy across a switch",
+            fix: kernel_arg_command(pkg_mgr, "pcie_acs_override=downstream,multifunction"),
+            doc: P2P_DOC,
+        }
+    }
+}
+
+priv fn check_link_speed(root: str, gpus: [bernie.machine.Gpu]) -> P2PCheckItem needs { std.sys.Fs } {
+    let seen: u64 = 0
+    let slow: Vec<str> = []
+    let degraded: Vec<str> = []
+    for i in 0..gpus.len() {
+        let g = gpus[i]
+        if g.link.gen == 0 && g.link.width == 0 {
+            continue
+        }
+        seen += 1
+        let max_gen: u64 = 0
+        let max_width: u64 = 0
+        if !g.sysfs_path.is_empty() {
+            let rel = if g.sysfs_path.starts_with("/") {
+                g.sysfs_path[1..g.sysfs_path.len()].clone()
+            } else {
+                g.sysfs_path.clone()
+            }
+            let dir = std.path.join(root, rel)
+            max_gen = parse_link_gen(read_trimmed_opt(std.path.join(dir, "max_link_speed")))
+            max_width = parse_u64_opt(read_trimmed_opt(std.path.join(dir, "max_link_width")))
+        }
+        if g.link.gen > 0 && (g.link.gen < 4 || g.link.width < 8) {
+            slow.push("GPU ${g.hip_index} (gen${g.link.gen} x${g.link.width})")
+        } else if max_gen > 0 && (g.link.gen < max_gen || g.link.width < max_width) {
+            degraded.push("GPU ${g.hip_index} runs at gen${g.link.gen} x${g.link.width}, slot offers gen$max_gen x$max_width")
+        }
+    }
+    if seen == 0 {
+        P2PCheckItem {
+            id: "link_speed",
+            title: "PCIe link speed",
+            status: "skip",
+            detail: "no PCIe link data",
+            doc: TOPOLOGY_DOC,
+        }
+    } else if slow.len() > 0 {
+        P2PCheckItem {
+            id: "link_speed",
+            title: "PCIe link speed",
+            status: "warn",
+            detail: "${std.text.join(slow, "; ")}: below the gen4 x8 target",
+            fix: "Move the GPUs to slots with PCIe 4 lanes or check slot generation in firmware.",
+            doc: TOPOLOGY_DOC,
+        }
+    } else if degraded.len() > 0 {
+        P2PCheckItem {
+            id: "link_speed",
+            title: "PCIe link speed",
+            status: "warn",
+            detail: std.text.join(degraded, "; "),
+            fix: "Check the slot PCIe generation and lane width in firmware.",
+            doc: TOPOLOGY_DOC,
+        }
+    } else {
+        P2PCheckItem {
+            id: "link_speed",
+            title: "PCIe link speed",
+            status: "ok",
+            detail: "all $seen GPUs run at the maximum of their slot",
+            doc: TOPOLOGY_DOC,
+        }
+    }
+}
+
+priv fn check_link_class(topo: bernie.machine.Topology) -> P2PCheckItem {
+    if topo.pairs.is_empty() {
+        return P2PCheckItem {
+            id: "link_classes",
+            title: "PCIe switch topology",
+            status: "skip",
+            detail: "no GPU pairs",
+            doc: TOPOLOGY_DOC,
+        }
+    }
+    let pix: u64 = 0
+    let pxb: u64 = 0
+    let phb: u64 = 0
+    let sys: u64 = 0
+    for i in 0..topo.pairs.len() {
+        match topo.pairs[i].class {
+            "PIX" => { pix += 1 },
+            "PXB" => { pxb += 1 },
+            "PHB" => { phb += 1 },
+            "SYS" => { sys += 1 },
+            _ => {},
+        }
+    }
+    let parts: Vec<str> = []
+    if pix > 0 { parts.push("PIX $pix") }
+    if pxb > 0 { parts.push("PXB $pxb") }
+    if phb > 0 { parts.push("PHB $phb") }
+    if sys > 0 { parts.push("SYS $sys") }
+    let detail = "${std.text.join(parts, ", ")} of ${topo.pairs.len()} pairs"
+    if phb + sys > 0 {
+        P2PCheckItem {
+            id: "link_classes",
+            title: "PCIe switch topology",
+            status: "warn",
+            detail: "$detail: a pair across a host bridge or between CPUs is slower",
+            fix: "Move GPUs in a tensor-parallel group under one PCIe switch.",
+            doc: TOPOLOGY_DOC,
+        }
+    } else {
+        P2PCheckItem {
+            id: "link_classes",
+            title: "PCIe switch topology",
+            status: "ok",
+            detail,
+            doc: TOPOLOGY_DOC,
+        }
+    }
+}
+
+priv fn check_recipe_env(recipe_id: str, env: Map<str, str>) -> P2PCheckItem {
+    if recipe_id.is_empty() {
+        return P2PCheckItem {
+            id: "recipe_env",
+            title: "Recipe NCCL/RCCL environment",
+            status: "skip",
+            detail: "no recipe selected (pass --recipe ID to inspect its environment)",
+            doc: P2P_DOC,
+        }
+    }
+    let ks = env.keys()
+    ks.sort()
+    let shown: Vec<str> = []
+    for i in 0..ks.len() {
+        let k = ks[i]
+        if is_comm_env_key(k) {
+            if env.get_view_str(k) is .Some(v) {
+                let owned = v.to_owned()
+                if owned != bernie.recipe.NULL_SENTINEL {
+                    shown.push("$k=$owned")
+                }
+            }
+        }
+    }
+    if shown.is_empty() {
+        P2PCheckItem {
+            id: "recipe_env",
+            title: "Recipe NCCL/RCCL environment",
+            status: "ok",
+            detail: "recipe $recipe_id sets no NCCL, RCCL or RDNA all-reduce variable",
+            doc: P2P_DOC,
+        }
+    } else {
+        P2PCheckItem {
+            id: "recipe_env",
+            title: "Recipe NCCL/RCCL environment",
+            status: "ok",
+            detail: "recipe $recipe_id sets ${std.text.join(shown, ", ")}",
+            doc: P2P_DOC,
+        }
+    }
+}
+
+priv fn is_comm_env_key(k: str) -> bool {
+    k == "HSA_FORCE_FINE_GRAIN_PCIE"
+        || k == "VLLM_FORCE_CUSTOM_ALL_REDUCE"
+        || k == "VLLM_RDNA_AR"
+        || k == "VLLM_RDNA_AR_MAX_KB"
+        || k.starts_with("NCCL_")
+        || k.starts_with("RCCL_")
+}
+
+priv fn resolve_recipe_env(
+    recipe_id: str,
+    gpus: [bernie.machine.Gpu],
+) -> (str, Map<str, str>) needs { std.sys.Env, std.sys.Fs } {
+    let dir = bernie.recipe.sync_dir()
+    let exists = std.sys.Fs.exists(dir) ?? false
+    if !exists {
+        return ("", Map.new())
+    }
+    let (recipes, errs) = bernie.recipe.load_synced()
+    if recipes.is_empty() {
+        return ("", Map.new())
+    }
+    let chosen_id = recipe_id.clone()
+    if chosen_id.is_empty() {
+        let listing = bernie.recipe.list_recipes(
+            recipes.view_of(),
+            errs.view_of(),
+            gpus,
+            !gpus.is_empty(),
+            false,
+        )
+        if listing.recipes.len() > 0 {
+            chosen_id = listing.recipes[0].id.clone()
+        }
+    }
+    if chosen_id.is_empty() {
+        return ("", Map.new())
+    }
+    for i in 0..recipes.len() {
+        if recipes[i].id == chosen_id {
+            return (chosen_id, bernie.recipe.clone_map_str(recipes[i].env))
+        }
+    }
+    ("", Map.new())
+}
+
+priv fn best_synced_recipe_id(gpus: [bernie.machine.Gpu]) -> str needs { std.sys.Env, std.sys.Fs } {
+    let (id, _) = resolve_recipe_env("", gpus)
+    id
+}
+
+priv fn render_openai_config(base: str, model: str) -> (str, str) {
+    let model_json = std.json.encode(model)
+    let body = "{\"model\":$model_json,\"messages\":[{\"role\":\"user\",\"content\":\"Hello!\"}]}"
+    let body_sh = shell_sq_escape(body)
+    let where_txt = "Any OpenAI-compatible client: set these variables, or paste the base URL and the model name into its settings. No API key is needed; a client that insists takes any value."
+    let cfg = ""
+    cfg.push("export OPENAI_BASE_URL=$base\n")
+    cfg.push("export OPENAI_API_KEY=none\n")
+    cfg.push("export OPENAI_MODEL=${shell_sq_escape_wrap(model)}\n\n")
+    cfg.push("curl $base/chat/completions \\\n")
+    cfg.push("  -H 'Content-Type: application/json' \\\n")
+    cfg.push("  -d '$body_sh'\n")
+    (where_txt, cfg)
+}
+
+priv fn render_opencode_config(base: str, model: str) -> (str, str) {
+    let base_q = std.json.encode(base)
+    let model_q = std.json.encode(model)
+    let full_q = std.json.encode("bernie/$model")
+    let where_txt = "opencode: put this in opencode.json in your project, or merge it into ~/.config/opencode/opencode.json."
+    let cfg = ""
+    cfg.push("{\n")
+    cfg.push("  \"$$schema\": \"https://opencode.ai/config.json\",\n")
+    cfg.push("  \"model\": $full_q,\n")
+    cfg.push("  \"provider\": {\n")
+    cfg.push("    \"bernie\": {\n")
+    cfg.push("      \"name\": \"bernie (vLLM)\",\n")
+    cfg.push("      \"npm\": \"@ai-sdk/openai-compatible\",\n")
+    cfg.push("      \"options\": {\n")
+    cfg.push("        \"baseURL\": $base_q\n")
+    cfg.push("      },\n")
+    cfg.push("      \"models\": {\n")
+    cfg.push("        $model_q: {\n")
+    cfg.push("          \"name\": $model_q\n")
+    cfg.push("        }\n")
+    cfg.push("      }\n")
+    cfg.push("    }\n")
+    cfg.push("  }\n")
+    cfg.push("}\n")
+    (where_txt, cfg)
+}
+
+priv fn render_openwebui_config(base: str, model: str) -> (str, str) {
+    let where_txt = "Open WebUI: Admin Panel, Settings, Connections, OpenAI API: add the URL, any key, and pick $model. In a container without host networking, use host.docker.internal instead of 127.0.0.1."
+    let cfg = "OPENAI_API_BASE_URL=$base\nOPENAI_API_KEY=none\n"
+    (where_txt, cfg)
+}
+
+priv fn normalize_v1_url(raw: str) -> str {
+    let s = raw.trim().clone()
+    while s.len() > 0 && s.ends_with("/") {
+        s = s[0..s.len() - 1].clone()
+    }
+    if s.is_empty() {
+        return ""
+    }
+    if s.ends_with("/v1") {
+        s
+    } else {
+        "$s/v1"
+    }
+}
+
+priv fn shell_sq_escape(s: str) -> str {
+    s.replace("'", "'\\''")
+}
+
+priv fn shell_sq_escape_wrap(s: str) -> str {
+    if s.is_empty() {
+        return ""
+    }
+    let needs_quote = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_' || b == '-' || b == '.' || b == '/' || b == ':') {
+            needs_quote = true
+            break
+        }
+    }
+    if needs_quote {
+        "'${shell_sq_escape(s)}'"
+    } else {
+        s.clone()
+    }
+}
+
+priv fn has_ctl_chars(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32 || b == 127 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn detect_os_pkg(root: str) -> (str, str) needs { std.sys.Fs } {
+    let text = read_trimmed_opt(std.path.join(root, "etc/os-release"))
+    if text.is_empty() {
+        text = read_trimmed_opt(std.path.join(root, "usr/lib/os-release"))
+    }
+    let os_id = ""
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        let pair = try {
+            std.text.split_once(trimmed, "=")?
+        } catch {
+            NotFound {} => { continue },
+        }
+        if pair.before.trim() == "ID" {
+            let v = pair.after.trim().clone()
+            if v.len() >= 2 && ((v.starts_with("\"") && v.ends_with("\"")) || (v.starts_with("'") && v.ends_with("'"))) {
+                v = v[1..v.len() - 1].clone()
+            }
+            os_id = std.text.ascii_lower_str(v)
+            break
+        }
+    }
+    let pkg = match os_id {
+        "fedora" | "rhel" | "centos" | "rocky" | "almalinux" => "dnf",
+        "debian" | "ubuntu" => "apt",
+        _ => "",
+    }
+    (os_id, pkg)
+}
+
+priv fn kernel_arg_command(pkg_mgr: str, arg: str) -> str {
+    match pkg_mgr {
+        "dnf" => "sudo grubby --update-kernel=ALL --args=\"$arg\"",
+        "apt" => "Add $arg to GRUB_CMDLINE_LINUX_DEFAULT in /etc/default/grub, run sudo update-grub, reboot.",
+        _ => "Add $arg to the kernel command line and reboot.",
+    }
+}
+
+priv fn needs_root_command(fix: str) -> bool {
+    if fix.is_empty() {
+        return false
+    }
+    let low = std.text.ascii_lower_str(fix)
+    low.contains("sudo")
+        || low.contains("usermod")
+        || low.contains("grub")
+        || low.contains("dnf")
+        || low.contains("apt")
+        || low.contains("systemctl")
+        || low.contains("modprobe")
+        || low.contains("/etc/")
+        || low.contains("/sys/")
+        || low.contains("/proc/")
+}
+
+priv fn largest_pci_bar(root: str, g: bernie.machine.Gpu) -> u64 needs { std.sys.Fs } {
+    if g.sysfs_path.is_empty() {
+        return 0
+    }
+    let rel = if g.sysfs_path.starts_with("/") {
+        g.sysfs_path[1..g.sysfs_path.len()].clone()
+    } else {
+        g.sysfs_path.clone()
+    }
+    let text = read_trimmed_opt(std.path.join(std.path.join(root, rel), "resource"))
+    let max_size: u64 = 0
+    for line in text.lines() {
+        let fields = std.text.split_whitespace(line)
+        if fields.len() < 2 {
+            continue
+        }
+        let start = parse_hex_or_dec_u64(fields[0])
+        let end = parse_hex_or_dec_u64(fields[1])
+        if end > start {
+            let sz = end - start + 1
+            if sz > max_size {
+                max_size = sz
+            }
+        }
+    }
+    max_size
+}
+
+priv fn parse_hex_or_dec_u64(raw: str) -> u64 {
+    if raw.starts_with("0x") || raw.starts_with("0X") {
+        std.num.parse_u64_radix(raw[2..raw.len()], 16) ?? 0
+    } else {
+        std.num.parse_u64(raw) ?? 0
+    }
+}
+
+priv fn parse_link_gen(speed: str) -> u64 {
+    let fields = std.text.split_whitespace(speed)
+    if fields.is_empty() {
+        return 0
+    }
+    let gts = std.num.parse_f64(fields[0]) ?? 0.0
+    if gts >= 64.0 { return 6 }
+    if gts >= 32.0 { return 5 }
+    if gts >= 16.0 { return 4 }
+    if gts >= 8.0 { return 3 }
+    if gts >= 5.0 { return 2 }
+    if gts >= 2.5 { return 1 }
+    0
+}
+
+priv fn cmdline_has(cmdline: str, arg: str) -> bool {
+    let fields = std.text.split_whitespace(cmdline)
+    for i in 0..fields.len() {
+        if fields[i] == arg {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cmdline_prefix(cmdline: str, prefix: str) -> bool {
+    let fields = std.text.split_whitespace(cmdline)
+    for i in 0..fields.len() {
+        if fields[i].starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_pci_opt(cmdline: str, opt: str) -> bool {
+    let fields = std.text.split_whitespace(cmdline)
+    for i in 0..fields.len() {
+        if !fields[i].starts_with("pci=") {
+            continue
+        }
+        let rest = fields[i][4..fields[i].len()].clone()
+        let parts = rest.split(",")
+        for j in 0..parts.len() {
+            if parts[j] == opt {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn check_status_by_id(doc: bernie.doctor.Report, id: str) -> str {
+    for i in 0..doc.checks.len() {
+        if doc.checks[i].id == id {
+            return doc.checks[i].status.clone()
+        }
+    }
+    "skip"
+}
+
+priv fn read_trimmed_opt(path: str) -> str needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => { return "" },
+        std.Malformed { .. } => { return "" },
+    }
+    text.trim().clone()
+}
+
+priv fn parse_u64_opt(s: str) -> u64 {
+    std.num.parse_u64(s) ?? 0
+}
+
+priv fn fmt_u64(n: u64) -> str {
+    let out = ""
+    std.text.push_u64(mut out, n)
+    out
+}
+
+priv fn format_gib_1(bytes: u64) -> str {
+    let whole = bytes / GIB
+    let tenths = ((bytes % GIB) * 10) / GIB
+    "$whole.$tenths GiB"
+}

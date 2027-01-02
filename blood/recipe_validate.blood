@@ -1,0 +1,246 @@
+/// Recipe validation and Stage B promotion gate rules (matching `v2_validate.go`).
+namespace bernie.recipe
+
+/// Returns true when `s` matches `sha256:<64 lowercase hex chars>`.
+pub fn is_valid_sha256_digest(s: str) -> bool {
+    if !s.starts_with("sha256:") || s.len() != 71 {
+        return false
+    }
+    std.enc.is_lower_hex(s[7..71])
+}
+
+priv fn is_valid_id(id: str) -> bool {
+    if id.is_empty() { return false }
+    let i: u64 = 0
+    if id.byte(0) == '_' {
+        if id.len() == 1 { return false }
+        i = 1
+    }
+    let b0 = id.byte(i)
+    if !((b0 >= 'a' && b0 <= 'z') || (b0 >= '0' && b0 <= '9')) {
+        return false
+    }
+    for j in (i + 1)..id.len() {
+        let b = id.byte(j)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_safe_docker_token(s: str) -> bool {
+    if s.is_empty() || s.starts_with("-") {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32 || b == 127 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_arch(a: str) -> bool {
+    if a.len() < 4 || !a.starts_with("gfx") {
+        return false
+    }
+    let b3 = a.byte(3)
+    if b3 < '0' || b3 > '9' {
+        return false
+    }
+    for i in 4..a.len() {
+        let b = a.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'z')) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_status(s: str) -> bool {
+    s == "validated" || s == "experimental" || s == "reference"
+}
+
+priv fn is_valid_engine(e: str) -> bool {
+    match e {
+        "" | "vllm" | "vllm-rdna" | "hix2" | "radiance" | "strata" | "tensorfold" | "llama.cpp" | "llama-cpp" => true,
+        _ => false,
+    }
+}
+
+priv fn is_long_tier(tier: str) -> bool {
+    let low = std.text.ascii_lower_str(tier)
+    low.starts_with("200k") || low.starts_with("256k") || low.starts_with("262k")
+}
+
+/// Checks one receipt against all hix2 Stage B promotion gates.
+pub fn stage_b_receipt_errors(r: Recipe, rc: Receipt) -> Vec<str> {
+    let errs: Vec<str> = []
+    let max_seq = if rc.max_seq_len > 0 { rc.max_seq_len } else { recipe_max_seq_len(r) }
+    if max_seq < 204800 {
+        errs.push("envelope.max_seq_len must be >= 204800")
+    }
+    if rc.power_cap_w <= 0.0 {
+        errs.push("envelope.power_cap_w must be > 0")
+    }
+    if rc.engine_commit.trim().is_empty() {
+        errs.push("engine_commit is required")
+    }
+    if rc.mode == "docker" && !is_valid_sha256_digest(rc.image_digest) {
+        errs.push("image_digest matching sha256:<64 hex> is required for docker mode")
+    }
+    if rc.max_seqs < 4 {
+        errs.push("envelope.max_seqs must be >= 4")
+    }
+    if rc.gates.kfd_evicted_ms_delta != .Some(0) {
+        errs.push("gates.kfd_evicted_ms_delta must be 0")
+    }
+    if rc.gates.zero_nans != .Some(true) {
+        errs.push("gates.zero_nans must be true")
+    }
+    if rc.gates.needle_all_pass != .Some(true) {
+        errs.push("gates.needle_all_pass must be true")
+    }
+    if rc.gates.cached_tokens_cold != .Some(0) {
+        errs.push("gates.cached_tokens_cold must be 0")
+    }
+    let has_long_prefill = false
+    for i in 0..rc.cold_prefill.len() {
+        let cp = rc.cold_prefill[i]
+        if cp.needle != "pass" { continue }
+        if cp.prompt_tok >= 180000 || (cp.prompt_tok == 0 && is_long_tier(cp.tier)) {
+            has_long_prefill = true
+            break
+        }
+    }
+    if !has_long_prefill {
+        errs.push("cold_prefill requires a needle=pass point with prompt_tok >= 180000 or tier 200K/256K/262K")
+    }
+    if rc.math512_dec_tok_s <= 0.0 || rc.code512_dec_tok_s <= 0.0 {
+        errs.push("decode_c1 requires math512 and code512 decode rates > 0")
+    }
+    if !rc.has_concurrent_c4 {
+        errs.push("concurrent requires a point with c >= 4")
+    }
+    if !rc.has_mixed || rc.mixed_stalls_250ms.is_none() {
+        errs.push("mixed.stalls_250ms is required")
+    }
+    errs
+}
+
+/// Validates a recipe and returns one message per problem. Empty means valid.
+pub fn validate_recipe(r: Recipe) -> Vec<str> {
+    let errs: Vec<str> = []
+    if r.schema != 1 && r.schema != 2 {
+        errs.push("schema: want 1 or 2, got ${r.schema}")
+    }
+    if !is_valid_id(r.id) {
+        errs.push("id '${r.id}': use lowercase letters, digits, '.', '_' and '-' (fragments start with '_')")
+    }
+    if !r.status.is_empty() && !is_valid_status(r.status) {
+        errs.push("status: want validated, experimental, or reference, got '${r.status}'")
+    }
+    if !is_valid_engine(r.engine) {
+        errs.push("engine: unsupported engine '${r.engine}'")
+    }
+    if !r.fragment {
+        if r.name.is_empty() {
+            errs.push("name: required")
+        }
+        if r.status.is_empty() {
+            errs.push("status: required (validated, experimental, reference)")
+        }
+        if r.model.source.is_empty() {
+            errs.push("model.source: required")
+        }
+        if r.hardware.arch.len() == 0 {
+            errs.push("hardware.arch: required list of gfx names or prefixes")
+        }
+        if r.hardware.gpus < 1 {
+            errs.push("hardware.gpus: required, at least 1")
+        }
+        if r.runtime.docker is .Some(dk) {
+            if dk.image.is_empty() {
+                errs.push("runtime.docker.image: required when docker runtime is set")
+            } else if !is_safe_docker_token(dk.image) {
+                errs.push("runtime.docker.image: must not start with '-' or contain whitespace/control characters")
+            }
+            if !dk.shm_size.is_empty() && !is_safe_docker_token(dk.shm_size) {
+                errs.push("runtime.docker.shm_size: must not start with '-' or contain whitespace/control characters")
+            }
+        }
+    }
+    for i in 0..r.hardware.arch.len() {
+        if !is_valid_arch(r.hardware.arch[i]) {
+            errs.push("hardware.arch: '${r.hardware.arch[i]}' is not a valid gfx name or prefix")
+        }
+    }
+    if r.hardware.min_vram_gib_per_gpu < 0.0 || r.hardware.min_ram_gib < 0.0 || r.model.download_gb < 0.0 {
+        errs.push("hardware/model numeric fields must not be negative")
+    }
+    if r.schema != 2 {
+        return errs
+    }
+
+    let max_seq = recipe_max_seq_len(r)
+    if r.status == "experimental" && max_seq > 0 && max_seq < 65536 {
+        errs.push("model.max_seq_len: must be >= 65536 for status experimental, got $max_seq")
+    }
+    if r.status == "validated" && max_seq < 204800 {
+        errs.push("model.max_seq_len: validated recipe requires max_seq_len >= 204800, got $max_seq")
+    }
+
+    for i in 0..r.receipts.len() {
+        let rc = r.receipts[i]
+        if rc.stage != "B" && rc.stage != "partial" {
+            errs.push("receipts[$i].stage: want 'B' or 'partial', got '${rc.stage}'")
+        }
+        if !rc.image_digest.is_empty() && !is_valid_sha256_digest(rc.image_digest) {
+            errs.push("receipts[$i].image_digest: must match sha256:<64 hex>, got '${rc.image_digest}'")
+        }
+        if rc.power_cap_w <= 0.0 {
+            errs.push("receipts[$i].envelope.power_cap_w: must be > 0")
+        }
+        if rc.gates.kfd_evicted_ms_delta is .Some(kfd) {
+            if kfd != 0 {
+                errs.push("receipts[$i].gates.kfd_evicted_ms_delta: want 0, got $kfd")
+            }
+        }
+        if rc.gates.zero_nans == .Some(false) {
+            errs.push("receipts[$i].gates.zero_nans: must be true")
+        }
+        for j in 0..rc.cold_prefill.len() {
+            let needle = rc.cold_prefill[j].needle
+            if !needle.is_empty() && needle != "pass" && needle != "fail" && needle != "skip" {
+                errs.push("receipts[$i].cold_prefill[$j].needle: want pass, fail or skip, got '$needle'")
+            }
+        }
+    }
+
+    if r.status != "validated" {
+        return errs
+    }
+    if r.receipts.len() == 0 {
+        errs.push("receipts: validated schema 2 recipe requires at least one stage 'B' receipt")
+        return errs
+    }
+    let last_stage_b: Option<u64> = .None
+    for i in 0..r.receipts.len() {
+        if r.receipts[i].stage == "B" {
+            last_stage_b = .Some(i)
+            if stage_b_receipt_errors(r, r.receipts[i]).len() == 0 {
+                return errs
+            }
+        }
+    }
+    let .Some(idx) = last_stage_b else {
+        errs.push("receipts: validated schema 2 recipe requires at least one stage 'B' receipt")
+        return errs
+    }
+    let b_errs = stage_b_receipt_errors(r, r.receipts[idx])
+    for i in 0..b_errs.len() {
+        errs.push("receipts (stage B): ${b_errs[i]}")
+    }
+    errs
+}

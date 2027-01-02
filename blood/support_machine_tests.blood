@@ -1,0 +1,339 @@
+namespace bernie.machine.tests
+
+// Unit tests for bernie.support.{paths,config,redact,netx} and bernie.machine.
+
+test "paths respect bernie overrides and xdg fallbacks" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/alice")
+        assert bernie.support.paths.config_dir() == "/home/alice/.config/bernie"
+        assert bernie.support.paths.state_dir() == "/home/alice/.local/state/bernie"
+        assert bernie.support.paths.data_dir() == "/home/alice/.local/share/bernie"
+        assert bernie.support.paths.cache_dir() == "/home/alice/.cache/bernie"
+
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/xdg/cfg")
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/xdg/state")
+        assert bernie.support.paths.config_dir() == "/xdg/cfg/bernie"
+        assert bernie.support.paths.state_dir() == "/xdg/state/bernie"
+
+        std.sys.Env.Test.set("BERNIE_CONFIG_DIR", "/custom/cfg")
+        std.sys.Env.Test.set("BERNIE_CACHE_DIR", "/custom/cache")
+        assert bernie.support.paths.config_dir() == "/custom/cfg"
+        assert bernie.support.paths.cache_dir() == "/custom/cache"
+    }
+}
+
+test "paths ensure_dir creates nested directories" {
+    provide { std.sys.MemFs } {
+        bernie.support.paths.ensure_dir("/home/alice/.config/bernie")?
+        assert std.sys.Fs.exists("/home/alice/.config/bernie")?
+    }
+}
+
+test "config load returns defaults when missing and round-trips save" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("BERNIE_CONFIG_DIR", "/cfg")
+        let empty = bernie.support.config.load()
+        assert empty.venv == ""
+        assert empty.mode == ""
+        assert empty.hf_home == ""
+
+        let cfg = bernie.support.config.Config {
+            venv: "/opt/venv",
+            mode: "host",
+            hf_home: "/models/hf",
+            engine: "podman",
+            device_access: "cdi",
+            recipes_source: "https://example.invalid/recipes",
+        }
+        bernie.support.config.save(cfg)?
+        let loaded = bernie.support.config.load()
+        assert loaded.venv == "/opt/venv"
+        assert loaded.mode == "host"
+        assert loaded.hf_home == "/models/hf"
+        assert loaded.engine == "podman"
+        assert loaded.device_access == "cdi"
+        assert loaded.recipes_source == "https://example.invalid/recipes"
+    }
+}
+
+test "redact classifies sensitive keys and preserves safe ones" {
+    assert bernie.support.redact.is_sensitive_key("HF_TOKEN")
+    assert bernie.support.redact.is_sensitive_key("OPENAI_API_KEY")
+    assert bernie.support.redact.is_sensitive_key("API_KEY")
+    assert bernie.support.redact.is_sensitive_key("AUTHORIZATION")
+    assert bernie.support.redact.is_sensitive_key("MY_AUTH")
+    assert bernie.support.redact.is_sensitive_key("BEARER")
+    assert bernie.support.redact.is_sensitive_key("CREDENTIAL")
+    assert bernie.support.redact.is_sensitive_key("CREDENTIALS")
+    assert bernie.support.redact.is_sensitive_key("PASSWD")
+    assert bernie.support.redact.is_sensitive_key("DB_PASS")
+    assert bernie.support.redact.is_sensitive_key("MYAPIKEY")
+    assert bernie.support.redact.is_sensitive_key("HFTOKEN")
+    assert bernie.support.redact.is_sensitive_key("AUTHTOKEN")
+    assert bernie.support.redact.is_sensitive_key("DATABASE_URL")
+    assert bernie.support.redact.is_sensitive_key("PG_DSN")
+    assert bernie.support.redact.is_sensitive_key("MY_SECRET")
+    assert bernie.support.redact.is_sensitive_key("DB_PASSWORD")
+    assert bernie.support.redact.is_sensitive_key("COOKIE")
+    assert bernie.support.redact.is_sensitive_key("--api-key")
+
+    assert !bernie.support.redact.is_sensitive_key("TOKENIZERS_PARALLELISM")
+    assert !bernie.support.redact.is_sensitive_key("max-num-batched-tokens")
+    assert !bernie.support.redact.is_sensitive_key("MODEL_NAME")
+}
+
+test "redact detects sensitive values and scrubs free text" {
+    assert bernie.support.redact.is_sensitive_value("Bearer abcdefghijklmnop")
+    assert bernie.support.redact.is_sensitive_value("bearer abcdef")
+    assert bernie.support.redact.is_sensitive_value("postgres://alice:secret@db.local/app")
+    assert bernie.support.redact.is_sensitive_value("sk-1234567890abcdefghij")
+    assert bernie.support.redact.is_sensitive_value("hf_1234567890abcdefghij")
+    assert !bernie.support.redact.is_sensitive_value("http://localhost:8000/v1")
+
+    let input = "HF_TOKEN=hf_1234567890abcdefghij TOKENIZERS_PARALLELISM=false db=postgres://u:p@host/d"
+    let scrubbed = bernie.support.redact.scrub_text(input)
+    assert !scrubbed.contains("hf_1234567890abcdefghij")
+    assert !scrubbed.contains("u:p@")
+    assert scrubbed.contains("TOKENIZERS_PARALLELISM=false")
+    assert scrubbed.contains("<redacted>")
+
+    let kv = bernie.support.redact.scrub_text("api_key: supersecretvalue")
+    assert !kv.contains("supersecretvalue")
+    assert kv.contains("<redacted>")
+
+    let flag_eq = bernie.support.redact.scrub_text("--api-key=supersecretflag --hf-token=\"my spaced secret\"")
+    assert !flag_eq.contains("supersecretflag")
+    assert !flag_eq.contains("my spaced secret")
+    assert flag_eq.contains("--api-key=<redacted>")
+    assert flag_eq.contains("--hf-token=\"<redacted>\"")
+}
+
+test "netx is_loopback handles ipv4 ipv6 localhost and schemes" {
+    assert bernie.support.netx.is_loopback("127.0.0.1")
+    assert bernie.support.netx.is_loopback("127.0.0.1:8000")
+    assert bernie.support.netx.is_loopback("http://127.0.0.1:8000/v1/models")
+    assert bernie.support.netx.is_loopback("https://127.0.0.2/health")
+    assert bernie.support.netx.is_loopback("localhost")
+    assert bernie.support.netx.is_loopback("http://LOCALHOST:9000/api")
+    assert bernie.support.netx.is_loopback("::1")
+    assert bernie.support.netx.is_loopback("[::1]")
+    assert bernie.support.netx.is_loopback("[::1]:8080")
+    assert bernie.support.netx.is_loopback("http://[::1]:8080/health")
+
+    assert !bernie.support.netx.is_loopback("")
+    assert !bernie.support.netx.is_loopback("ftp://127.0.0.1/file")
+    assert !bernie.support.netx.is_loopback("http://192.168.1.10:8000")
+    assert !bernie.support.netx.is_loopback("example.com")
+    assert !bernie.support.netx.is_loopback("127.0.0.999")
+    assert !bernie.support.netx.is_loopback_hostport("evil@127.0.0.1:7860")
+    assert !bernie.support.netx.is_loopback_hostport("127.0.0.1/evil")
+    assert !bernie.support.netx.is_loopback_hostport("127.0.0.1:7860?x=1")
+    assert !bernie.support.netx.is_loopback_hostport("127.0.0.1:7860 ")
+    assert bernie.support.netx.is_loopback_hostport("127.0.0.1:7860")
+}
+
+test "devices lookup gfx_name and arch_match" {
+    assert bernie.machine.gfx_name(0) == ""
+    assert bernie.machine.gfx_name(100101) == "gfx1011"
+    assert bernie.machine.gfx_name(100300) == "gfx1030"
+    assert bernie.machine.gfx_name(110000) == "gfx1100"
+    assert bernie.machine.gfx_name(110501) == "gfx1151"
+    assert bernie.machine.gfx_name(90010) == "gfx90a"
+
+    let .Some(v620) = bernie.machine.lookup_device("0x73a1") else {
+        assert false
+        return
+    }
+    assert v620.gfx == "gfx1030"
+    assert v620.generation == "rdna2"
+    assert v620.power_cap_advice_w == 180
+    assert v620.wave_size == 32
+    assert !v620.bf16
+
+    let .Some(w7900) = bernie.machine.lookup_device("7448") else {
+        assert false
+        return
+    }
+    assert w7900.gfx == "gfx1100"
+    assert w7900.bf16
+
+    let .Some(xtx) = bernie.machine.lookup_device("0x744C") else {
+        assert false
+        return
+    }
+    assert xtx.gfx == "gfx1100"
+
+    assert bernie.machine.lookup_device("0x6900").is_some() == false
+    assert bernie.machine.lookup_device("0x73bf").is_some()
+    assert bernie.machine.lookup_device("0x73a3").is_some()
+    assert bernie.machine.lookup_device("0x7360").is_some()
+    assert bernie.machine.lookup_device("0x1586").is_some()
+
+    assert bernie.machine.arch_match(["gfx103"], "gfx1030")
+    assert bernie.machine.arch_match(["gfx1030", "gfx1100"], "gfx1100")
+    assert !bernie.machine.arch_match(["gfx103"], "gfx1100")
+    assert !bernie.machine.arch_match(["gfx103"], "")
+}
+
+test "gpu list_gpus telemetry kfd_evicted_ms and zero_rocm_maps" {
+    provide { std.sys.MemFs } {
+        let root = "/mock"
+        let n0 = "$root/sys/class/kfd/kfd/topology/nodes/0"
+        let n1 = "$root/sys/class/kfd/kfd/topology/nodes/1"
+        std.sys.Fs.make_dir_all(n0)?
+        std.sys.Fs.make_dir_all(n1)?
+        std.sys.write_text("$n0/properties", "simd_count 0\n")?
+        std.sys.write_text(
+            "$n1/properties",
+            "simd_count 144\ngfx_target_version 100300\ndrm_render_minor 128\ndomain 0\nlocation_id 768\ndevice_id 29601\n",
+        )?
+
+        let dev = "$root/sys/devices/pci0000:00/0000:00:01.0/0000:03:00.0"
+        let hw = "$dev/hwmon/hwmon0"
+        std.sys.Fs.make_dir_all(hw)?
+        std.sys.Fs.make_dir_all("$root/sys/class/drm/renderD128")?
+        std.sys.Fs.symlink(dev, "$root/sys/class/drm/renderD128/device")?
+        std.sys.write_text("$dev/device", "0x73a1\n")?
+        std.sys.write_text("$dev/mem_info_vram_total", "34359738368\n")?
+        std.sys.write_text("$dev/mem_info_vram_used", "1073741824\n")?
+        std.sys.write_text("$dev/gpu_busy_percent", "75\n")?
+        std.sys.write_text("$dev/current_link_speed", "16.0 GT/s PCIe\n")?
+        std.sys.write_text("$dev/current_link_width", "16\n")?
+        std.sys.write_text("$dev/numa_node", "0\n")?
+        std.sys.write_text("$hw/power1_cap", "180000000\n")?
+        std.sys.write_text("$hw/power1_average", "125000000\n")?
+        std.sys.write_text("$hw/temp1_label", "edge\n")?
+        std.sys.write_text("$hw/temp1_input", "54000\n")?
+
+        let gpus = bernie.machine.list_gpus(root)
+        assert gpus.len() == 1
+        assert gpus[0].hip_index == 0
+        assert gpus[0].kfd_node == 1
+        assert gpus[0].gfx == "gfx1030"
+        assert gpus[0].device_id == "0x73a1"
+        assert gpus[0].name == "Radeon PRO V620"
+        assert gpus[0].link.gen == 4
+        assert gpus[0].link.width == 16
+        assert gpus[0].power_cap_w == 180.0
+
+        let samples = bernie.machine.telemetry(root, gpus.view_of())
+        assert samples.len() == 1
+        assert samples[0].busy_pct == 75.0
+        assert samples[0].temp_c == 54.0
+        assert samples[0].power_w == 125.0
+        assert samples[0].vram_used == 1073741824
+
+        // Missing KFD proc directory -> .None
+        assert bernie.machine.kfd_evicted_ms(root).is_none()
+
+        // Readable evicted_ms files -> sum
+        let stats1 = "$root/sys/class/kfd/kfd/proc/42/stats_0"
+        let stats2 = "$root/sys/class/kfd/kfd/proc/99/stats_1"
+        std.sys.Fs.make_dir_all(stats1)?
+        std.sys.Fs.make_dir_all(stats2)?
+        std.sys.write_text("$stats1/evicted_ms", "150\n")?
+        std.sys.write_text("$stats2/evicted_ms", "25\n")?
+        assert bernie.machine.kfd_evicted_ms(root) == .Some(175)
+        assert bernie.machine.kfd_evicted_ms_for_pid(root, 42) == .Some(150)
+        assert bernie.machine.kfd_evicted_ms_for_pid(root, 0).is_none()
+
+        // All matched files invalid -> .None
+        let bad = "$root/sys/class/kfd/kfd/proc/77/stats_0"
+        std.sys.Fs.make_dir_all(bad)?
+        std.sys.write_text("$bad/evicted_ms", "not-a-number\n")?
+        assert bernie.machine.kfd_evicted_ms_for_pid(root, 77).is_none()
+
+        // zero_rocm_maps
+        std.sys.Fs.make_dir_all("$root/proc/100")?
+        std.sys.Fs.make_dir_all("$root/proc/200")?
+        std.sys.write_text("$root/proc/100/maps", "00400000-00401000 r-xp /usr/lib/libc.so.6\n")?
+        std.sys.write_text("$root/proc/200/maps", "7f00-7f01 r-xp /opt/rocm/lib/libamdhip64.so\n")?
+        assert bernie.machine.zero_rocm_maps(root, 100) == .Some(true)
+        assert bernie.machine.zero_rocm_maps(root, 200) == .Some(false)
+        assert bernie.machine.zero_rocm_maps(root, 999).is_none()
+    }
+}
+
+test "topo discover_topo classifies PIX PHB and same_switch" {
+    provide { std.sys.MemFs } {
+        let root = "/topo"
+        let sw_us = "$root/sys/devices/pci0000:00/0000:00:01.0/0000:01:00.0"
+        let ds0 = "$sw_us/0000:02:00.0"
+        let ds1 = "$sw_us/0000:02:01.0"
+        let g0_dev = "$ds0/0000:03:00.0"
+        let g1_dev = "$ds1/0000:04:00.0"
+        std.sys.Fs.make_dir_all(g0_dev)?
+        std.sys.Fs.make_dir_all(g1_dev)?
+        std.sys.write_text("$sw_us/class", "0x060400\n")?
+        std.sys.write_text("$sw_us/vendor", "0x1000\n")?
+        std.sys.write_text("$sw_us/device", "0xc010\n")?
+        std.sys.write_text("$ds0/class", "0x060400\n")?
+        std.sys.write_text("$ds1/class", "0x060400\n")?
+
+        std.sys.Fs.make_dir_all("$root/sys/bus/pci/devices")?
+        std.sys.Fs.symlink(g0_dev, "$root/sys/bus/pci/devices/0000:03:00.0")?
+        std.sys.Fs.symlink(g1_dev, "$root/sys/bus/pci/devices/0000:04:00.0")?
+
+        let ldir = "$root/sys/class/kfd/kfd/topology/nodes/1/io_links/0"
+        std.sys.Fs.make_dir_all(ldir)?
+        std.sys.write_text("$ldir/properties", "node_from 1\nnode_to 2\nflags 1\n")?
+
+        let gpus: Vec<bernie.machine.Gpu> = [
+            bernie.machine.Gpu {
+                hip_index: 0, kfd_node: 1, name: "V620", gfx: "gfx1030",
+                gfx_target_version: 100300, pci: "0000:03:00.0", device_id: "0x73a1",
+                vram_bytes: 0, render_minor: 128, numa_node: 0,
+                link: bernie.machine.Link {}, sysfs_path: "",
+            },
+            bernie.machine.Gpu {
+                hip_index: 1, kfd_node: 2, name: "V620", gfx: "gfx1030",
+                gfx_target_version: 100300, pci: "0000:04:00.0", device_id: "0x73a1",
+                vram_bytes: 0, render_minor: 129, numa_node: 0,
+                link: bernie.machine.Link {}, sysfs_path: "",
+            },
+        ]
+        let topo = bernie.machine.discover_topo(root, gpus.view_of())
+        assert topo.nodes.len() == 2
+        assert topo.pairs.len() == 1
+        assert topo.pairs[0].class == "PIX"
+        assert topo.pairs[0].p2p
+        assert bernie.machine.same_switch(topo, [0, 1])
+        assert !bernie.machine.same_switch(topo, [])
+        assert !bernie.machine.same_switch(topo, [0, 99])
+    }
+}
+
+test "host probe_host and probe_rocm read root fixture" {
+    provide { std.sys.MemFs } {
+        let root = "/host"
+        std.sys.Fs.make_dir_all("$root/proc/sys/kernel")?
+        std.sys.Fs.make_dir_all("$root/etc")?
+        std.sys.Fs.make_dir_all("$root/usr/bin")?
+        std.sys.write_text("$root/proc/sys/kernel/hostname", "rig-01\n")?
+        std.sys.write_text("$root/proc/sys/kernel/osrelease", "6.11.0-amd\n")?
+        std.sys.write_text("$root/proc/meminfo", "MemTotal:       131072 kB\nMemFree: 65536 kB\n")?
+        std.sys.write_text("$root/etc/os-release", "ID=fedora\nPRETTY_NAME=\"Fedora Linux 41\"\n")?
+        std.sys.write_text("$root/usr/bin/podman", "")?
+
+        let info = bernie.machine.probe_host(root)
+        assert info.hostname == "rig-01"
+        assert info.kernel == "6.11.0-amd"
+        assert info.os_name == "Fedora Linux 41"
+        assert info.ram_bytes == 131072 * 1024
+        assert info.engines.len() == 1
+        assert info.engines[0] == "podman"
+
+        std.sys.Fs.make_dir_all("$root/opt/rocm-6.3/.info")?
+        std.sys.Fs.make_dir_all("$root/opt/rocm-6.3/lib")?
+        std.sys.write_text("$root/opt/rocm-6.3/.info/version", "6.3.1\n")?
+        std.sys.write_text("$root/opt/rocm-6.3/.info/version-hip", "6.3.42131\n")?
+        std.sys.write_text("$root/opt/rocm-6.3/lib/librocblas.so", "")?
+
+        let rocm = bernie.machine.probe_rocm(root)
+        assert rocm.installs.len() == 1
+        assert rocm.installs[0] == "/opt/rocm-6.3"
+        assert rocm.rocm_version == "6.3.1"
+        assert rocm.hip_version == "6.3.42131"
+        assert rocm.rocblas == "present"
+    }
+}

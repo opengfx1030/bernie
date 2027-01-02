@@ -1,0 +1,49 @@
+namespace bernie.support.paths
+
+// Resolves bernie's on-disk locations using the XDG layout.
+// Never uses /tmp because hosts reboot and /tmp is wiped.
+//
+//   config  $BERNIE_CONFIG_DIR | $XDG_CONFIG_HOME/bernie | ~/.config/bernie
+//   state   $BERNIE_STATE_DIR  | $XDG_STATE_HOME/bernie  | ~/.local/state/bernie
+//   data    $BERNIE_DATA_DIR   | $XDG_DATA_HOME/bernie   | ~/.local/share/bernie
+//   cache   $BERNIE_CACHE_DIR  | $XDG_CACHE_HOME/bernie  | ~/.cache/bernie
+
+priv fn resolve_dir(override_key: str, xdg_key: str, fallback: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var(override_key) is .Some(v) && !v.is_empty() {
+        return v
+    }
+    if std.sys.Env.var(xdg_key) is .Some(v) && !v.is_empty() {
+        return std.path.join(v, "bernie")
+    }
+    let home = if std.sys.Env.var("HOME") is .Some(h) && !h.is_empty() {
+        h
+    } else {
+        "."
+    }
+    std.path.join(std.path.join(home, fallback), "bernie")
+}
+
+/// Config holds user settings and user recipes.
+pub fn config_dir() -> str needs { std.sys.Env } {
+    resolve_dir("BERNIE_CONFIG_DIR", "XDG_CONFIG_HOME", ".config")
+}
+
+/// State holds run records (pid, logs, plans) and benchmark results.
+pub fn state_dir() -> str needs { std.sys.Env } {
+    resolve_dir("BERNIE_STATE_DIR", "XDG_STATE_HOME", ".local/state")
+}
+
+/// Data holds materialized assets (TunableOp rows, generated compose files).
+pub fn data_dir() -> str needs { std.sys.Env } {
+    resolve_dir("BERNIE_DATA_DIR", "XDG_DATA_HOME", ".local/share")
+}
+
+/// Cache holds vLLM/Triton/Inductor compile caches per run.
+pub fn cache_dir() -> str needs { std.sys.Env } {
+    resolve_dir("BERNIE_CACHE_DIR", "XDG_CACHE_HOME", ".cache")
+}
+
+/// Creates path and any missing parent directories.
+pub fn ensure_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(path)?
+}
