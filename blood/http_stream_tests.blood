@@ -16,7 +16,10 @@ priv fn hex_lower(n: u64) -> str {
     let i = rev.len()
     while (i > 0) {
         i -= 1
-        std.text.push_byte(mut out, rev[i])
+        let b = rev[i]
+        if b < 128 {
+            std.text.push_byte(mut out, b)
+        }
     }
     out
 }

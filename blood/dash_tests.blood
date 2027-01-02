@@ -481,3 +481,79 @@ test "dash wave 5 routes cover prefs fleet history onboarding glossary csv refre
         assert csv_miss.starts_with("HTTP/1.1 404 Not Found\r\n")
     }
 }
+
+test "dash wave 6 routes cover logdoc download limit bench jobs and markdown receipt" {
+    provide { std.sys.Env.Test, std.sys.MemFs(), std.sys.Net.Live, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.Env.Test.set("BERNIE_CONFIG_DIR", "/cfg")
+        std.sys.Env.Test.set("BERNIE_STATE_DIR", "/state")
+        std.sys.Env.Test.set("BERNIE_CACHE_DIR", "/cache")
+        std.sys.Fs.make_dir_all("/web")?
+        std.sys.Fs.write("/web/index.html", std.bytes.of_str("<h1>bernie</h1>"))?
+
+        let (dl0_code, dl0_body) = bernie.dash.route_api_get("/api/download/limit", "", "/fake")
+        assert dl0_code == 200
+        assert dl0_body.contains("\"limit\":0")
+
+        let dl_bad: str = bernie.dash.handle_http_request(
+            "POST /api/download/limit HTTP/1.1\r\nHost: 127.0.0.1:7860\r\nX-Bernie: 1\r\nContent-Type: application/json\r\n\r\n{\"limit\":-5}",
+            "/web",
+            "",
+            "/fake",
+            true,
+        )
+        assert dl_bad.starts_with("HTTP/1.1 400 Bad Request\r\n")
+
+        let dl_ok: str = bernie.dash.handle_http_request(
+            "POST /api/download/limit HTTP/1.1\r\nHost: 127.0.0.1:7860\r\nX-Bernie: 1\r\nContent-Type: application/json\r\n\r\n{\"size\":\"5MB\"}",
+            "/web",
+            "",
+            "/fake",
+            true,
+        )
+        assert dl_ok.starts_with("HTTP/1.1 200 OK\r\n")
+        assert dl_ok.contains("\"limit\":5000000")
+
+        let (log_miss_code, _lb) = bernie.dash.route_api_get("/api/runs/missing/log", "", "/fake")
+        assert log_miss_code == 404
+        let (log_bad_code, _lbb) = bernie.dash.route_api_get("/api/runs/missing/log", "level=bogus", "/fake")
+        assert log_bad_code == 400
+        let (fnd_miss_code, _fb) = bernie.dash.route_api_get("/api/runs/missing/findings", "", "/fake")
+        assert fnd_miss_code == 404
+
+        let ssrf_run: str = bernie.dash.handle_http_request(
+            "POST /api/bench/run HTTP/1.1\r\nHost: 127.0.0.1:7860\r\nX-Bernie: 1\r\nContent-Type: application/json\r\n\r\n{\"url\":\"http://169.254.169.254/latest/meta-data\"}",
+            "/web",
+            "",
+            "/fake",
+            true,
+        )
+        assert ssrf_run.starts_with("HTTP/1.1 400 Bad Request\r\n")
+
+        let ssrf_ab: str = bernie.dash.handle_http_request(
+            "POST /api/bench/ab HTTP/1.1\r\nHost: 127.0.0.1:7860\r\nX-Bernie: 1\r\nContent-Type: application/json\r\n\r\n{\"base\":\"http://127.0.0.1:8000\",\"cand\":\"http://169.254.169.254/meta\"}",
+            "/web",
+            "",
+            "/fake",
+            true,
+        )
+        assert ssrf_ab.starts_with("HTTP/1.1 400 Bad Request\r\n")
+
+        let job_miss: str = bernie.dash.handle_http_request(
+            "GET /api/bench/no-such-job HTTP/1.1\r\nHost: 127.0.0.1:7860\r\n\r\n",
+            "/web",
+            "",
+            "/fake",
+            true,
+        )
+        assert job_miss.starts_with("HTTP/1.1 404 Not Found\r\n")
+
+        let del_unconfirmed: str = bernie.dash.handle_http_request(
+            "DELETE /api/bench/sample-1 HTTP/1.1\r\nHost: 127.0.0.1:7860\r\nX-Bernie: 1\r\nContent-Type: application/json\r\n\r\n{\"confirm\":false}",
+            "/web",
+            "",
+            "/fake",
+            true,
+        )
+        assert del_unconfirmed.starts_with("HTTP/1.1 400 Bad Request\r\n")
+    }
+}

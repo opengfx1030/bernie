@@ -8,6 +8,7 @@ pub struct Config {
     pub engine: str = "",
     pub device_access: str = "",
     pub recipes_source: str = "",
+    pub download_limit: u64 = 0,
 }
 
 /// Path to <config>/config.yaml.
@@ -90,6 +91,13 @@ pub fn set_key(mut c: Config, key: str, value: str) -> Result<(), str> {
         "engine" => { c.engine = trimmed },
         "device_access" => { c.device_access = trimmed },
         "recipes_source" => { c.recipes_source = trimmed },
+        "download_limit" => {
+            let lim = match bernie.benchjobs.parse_bytes_per_second(trimmed) {
+                .Ok(n) => n,
+                .Err(msg) => return .Err("config download_limit: $msg"),
+            }
+            c.download_limit = lim
+        },
         _ => { return .Err("unknown config key: ${key}") },
     }
     validate(c)
@@ -116,7 +124,7 @@ pub fn save_file(path: str, c: Config) needs { std.sys.Fs } fails { std.sys.IoEr
 
 priv fn is_managed_key(k: str) -> bool {
     k == "venv" || k == "mode" || k == "hf_home" || k == "engine"
-        || k == "device_access" || k == "recipes_source"
+        || k == "device_access" || k == "recipes_source" || k == "download_limit"
 }
 
 priv fn merge_preserving_unknown_yaml(existing: str, managed: str) -> str {
@@ -152,10 +160,14 @@ priv fn merge_preserving_unknown_yaml(existing: str, managed: str) -> str {
     out
 }
 
-/// Parses simple key: value YAML lines into a Config.
+/// Parses simple top-level key: value YAML lines into a Config.
+/// Indented lines belonging to nested blocks (such as `fleet:` or `set:`) are skipped.
 pub fn parse_yaml(text: str) -> Config {
     let cfg = Config {}
     for raw_line in text.lines() {
+        if raw_line.starts_with(" ") || raw_line.starts_with("\t") {
+            continue
+        }
         let line = raw_line.trim()
         if line.is_empty() || line.starts_with("#") {
             continue
@@ -174,6 +186,11 @@ pub fn parse_yaml(text: str) -> Config {
             "engine" => { cfg.engine = val },
             "device_access" => { cfg.device_access = val },
             "recipes_source" => { cfg.recipes_source = val },
+            "download_limit" => {
+                if bernie.benchjobs.parse_bytes_per_second(val) is .Ok(n) {
+                    cfg.download_limit = n
+                }
+            },
             _ => {},
         }
     }
@@ -189,6 +206,9 @@ pub fn render_yaml(c: Config) -> str {
     push_field(mut out, "engine", c.engine)
     push_field(mut out, "device_access", c.device_access)
     push_field(mut out, "recipes_source", c.recipes_source)
+    if c.download_limit > 0 {
+        out.push("download_limit: ${c.download_limit}\n")
+    }
     out
 }
 

@@ -301,7 +301,7 @@ pub fn fleet_summary(root: str) -> FleetList needs { std.sys.Env, std.sys.Fs, st
 priv fn build_self_summary(root: str) -> Summary needs { std.sys.Env, std.sys.Fs } {
     let host = bernie.machine.probe_host(root)
     let name = if host.hostname.trim().is_empty() {
-        "this box".clone()
+        "this box"
     } else {
         host.hostname.trim().clone()
     }

@@ -1,0 +1,146 @@
+/// Unit tests for `bernie.benchjobs`.
+namespace bernie.benchjobs.tests
+
+test "compare_receipt_markdown formats table, handles NaN/Inf, and redacts secrets" {
+    let v = bernie.bench.CompareVerdict {
+        a_id: "run-a",
+        b_id: "run-b-sk-supersecret1234567890",
+        status: "regressed",
+        deltas: [
+            bernie.bench.CompareDelta {
+                metric: "output_tok_s",
+                a: 100.25,
+                b: 90.5,
+                delta_pct: -9.73,
+                status: "worse",
+            },
+            bernie.bench.CompareDelta {
+                metric: "ttft_p95_ms",
+                a: std.f64.NAN,
+                b: std.f64.INFINITY,
+                delta_pct: std.f64.NEG_INFINITY,
+                status: "unknown",
+            },
+        ],
+    }
+    let md = bernie.benchjobs.compare_receipt_markdown(v)
+    assert md.contains("# bernie benchmark comparison")
+    assert md.contains("run-a")
+    assert md.contains("regressed")
+    assert md.contains("| Metric | A | B | Delta % | Status |")
+    assert md.contains("| output_tok_s | 100.25 | 90.50 | -9.73 | worse |")
+    assert md.contains("| ttft_p95_ms | n/a | n/a | n/a | unknown |")
+    assert !md.contains("sk-supersecret1234567890")
+    assert md.contains("<redacted>")
+}
+
+test "parse_bytes_per_second handles units, plain digits, and rejects bad inputs" {
+    assert bernie.benchjobs.parse_bytes_per_second("") == .Ok(0)
+    assert bernie.benchjobs.parse_bytes_per_second("   ") == .Ok(0)
+    assert bernie.benchjobs.parse_bytes_per_second("0") == .Ok(0)
+    assert bernie.benchjobs.parse_bytes_per_second("0B") == .Ok(0)
+    assert bernie.benchjobs.parse_bytes_per_second("5MB") == .Ok(5_000_000)
+    assert bernie.benchjobs.parse_bytes_per_second("5M") == .Ok(5_000_000)
+    assert bernie.benchjobs.parse_bytes_per_second("500kb") == .Ok(500_000)
+    assert bernie.benchjobs.parse_bytes_per_second("500k") == .Ok(500_000)
+    assert bernie.benchjobs.parse_bytes_per_second("1G") == .Ok(1_000_000_000)
+    assert bernie.benchjobs.parse_bytes_per_second("1gb") == .Ok(1_000_000_000)
+    assert bernie.benchjobs.parse_bytes_per_second("12345") == .Ok(12_345)
+    assert bernie.benchjobs.parse_bytes_per_second(" 12345B ") == .Ok(12_345)
+
+    assert bernie.benchjobs.parse_bytes_per_second("-5MB").is_err()
+    assert bernie.benchjobs.parse_bytes_per_second("-1").is_err()
+    assert bernie.benchjobs.parse_bytes_per_second("B").is_err()
+    assert bernie.benchjobs.parse_bytes_per_second("MB").is_err()
+    assert bernie.benchjobs.parse_bytes_per_second("5TB").is_err()
+    assert bernie.benchjobs.parse_bytes_per_second("5.5MB").is_err()
+    assert bernie.benchjobs.parse_bytes_per_second("abc").is_err()
+    assert bernie.benchjobs.parse_bytes_per_second("5BB").is_err()
+    assert bernie.benchjobs.parse_bytes_per_second("18446744074GB").is_err()
+    assert bernie.benchjobs.parse_bytes_per_second("99999999999999999999999").is_err()
+}
+
+test "validate_job_id accepts safe IDs and rejects traversal" {
+    assert bernie.benchjobs.validate_job_id("bench-123_abc").is_ok()
+    assert bernie.benchjobs.validate_job_id("A").is_ok()
+    assert bernie.benchjobs.validate_job_id("").is_err()
+    assert bernie.benchjobs.validate_job_id("..").is_err()
+    assert bernie.benchjobs.validate_job_id("../escape").is_err()
+    assert bernie.benchjobs.validate_job_id("a/b").is_err()
+    assert bernie.benchjobs.validate_job_id("a\\b").is_err()
+    assert bernie.benchjobs.validate_job_id("a.json").is_err()
+    assert bernie.benchjobs.validate_job_id("has space").is_err()
+
+    let too_long = ""
+    for _ in 0..97 {
+        too_long.push("a")
+    }
+    assert bernie.benchjobs.validate_job_id(too_long).is_err()
+}
+
+test "save_job load_job cancel_job round-trip on MemFs" {
+    provide { std.sys.Env.Test, std.sys.MemFs() } {
+        std.sys.Env.Test.set("BERNIE_STATE_DIR", "/state")
+        assert bernie.benchjobs.jobs_dir() == "/state/bench_jobs"
+        assert bernie.benchjobs.job_path("job-1") == .Ok("/state/bench_jobs/job-1.json")
+        assert bernie.benchjobs.job_path("../bad").is_err()
+
+        let doc = bernie.benchjobs.BenchJobDoc {
+            id: "job-1",
+            kind: "bench",
+            status: bernie.benchjobs.STATUS_RUNNING,
+            phase: "prefill",
+            done: 2,
+            total: 5,
+            result_id: "",
+            error: "",
+            incomplete: false,
+        }
+        assert bernie.benchjobs.save_job(doc).is_ok()
+
+        let .Ok(loaded) = bernie.benchjobs.load_job("job-1") else {
+            assert false
+            return
+        }
+        assert loaded.id == "job-1"
+        assert loaded.kind == "bench"
+        assert loaded.status == bernie.benchjobs.STATUS_RUNNING
+        assert loaded.phase == "prefill"
+        assert loaded.done == 2
+        assert loaded.total == 5
+        assert !loaded.incomplete
+
+        let .Ok((cancelled, changed)) = bernie.benchjobs.cancel_job("job-1") else {
+            assert false
+            return
+        }
+        assert changed
+        assert cancelled.status == bernie.benchjobs.STATUS_FAILED
+        assert cancelled.incomplete
+        assert cancelled.error == "cancelled"
+
+        // Second cancel is a no-op.
+        let .Ok((again, changed2)) = bernie.benchjobs.cancel_job("job-1") else {
+            assert false
+            return
+        }
+        assert !changed2
+        assert again.status == bernie.benchjobs.STATUS_FAILED
+        assert again.error == "cancelled"
+
+        assert bernie.benchjobs.load_job("missing-job").is_err()
+        assert bernie.benchjobs.load_job("../bad").is_err()
+    }
+}
+
+test "new_job_id sanitizes prefix and matches validate_job_id" {
+    provide { std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let id1 = bernie.benchjobs.new_job_id("bench/run:1")
+        assert id1.starts_with("benchrun1-")
+        assert bernie.benchjobs.validate_job_id(id1).is_ok()
+
+        let id2 = bernie.benchjobs.new_job_id("///")
+        assert id2.starts_with("job-")
+        assert bernie.benchjobs.validate_job_id(id2).is_ok()
+    }
+}

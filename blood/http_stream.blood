@@ -839,7 +839,7 @@ priv fn resolve_direct_addr(host: str, port: u16) -> Option<std.sys.SocketAddr> 
 
 priv fn join_request_path(base_path: str, path: str) -> str {
     let p = if path.is_empty() {
-        "/".clone()
+        "/"
     } else if path.starts_with("/") {
         path.clone()
     } else {
@@ -1224,7 +1224,7 @@ priv fn post_curl_fallback(
     }
     if out.timed_out || !exit_ok {
         let msg = if out.timed_out {
-            "request timed out".clone()
+            "request timed out"
         } else {
             bernie.support.redact.scrub_text(out.stderr.trim())
         }

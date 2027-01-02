@@ -218,6 +218,7 @@ priv fn reason_phrase(status: u64) -> str {
     match status {
         200 => "OK",
         201 => "Created",
+        202 => "Accepted",
         204 => "No Content",
         303 => "See Other",
         400 => "Bad Request",
@@ -436,7 +437,7 @@ pub fn route_api_get(path: str, query: str, root: str) -> (u64, str) needs { std
     if path == "/api/gpus/history" {
         let win = query_get(query, "window")
         if win.is_empty() {
-            win = "15m".clone()
+            win = "15m"
         }
         if win != "5m" && win != "15m" && win != "1h" {
             return (400, json_error("window must be one of 5m, 15m or 1h"))
@@ -573,6 +574,18 @@ pub fn route_api_get(path: str, query: str, root: str) -> (u64, str) needs { std
         let verdict = bernie.bench.compare_results(a, b)
         return (200, std.json.encode(verdict))
     }
+    if path == "/api/download/limit" {
+        let cfg = bernie.support.config.load()
+        return (200, "{\"limit\":${cfg.download_limit},\"note\":\"Changes take effect within a second.\"}")
+    }
+    if path.starts_with("/api/runs/") && path.ends_with("/log") && path.len() > 14 {
+        let name = path[10..path.len() - 4].clone()
+        return handle_run_log_json(name, query)
+    }
+    if path.starts_with("/api/runs/") && path.ends_with("/findings") && path.len() > 19 {
+        let name = path[10..path.len() - 9].clone()
+        return handle_run_findings_json(name)
+    }
     if path == "/api/bench/qualify" {
         let qs = bernie.qualify.list_qualify_results()
         return (200, std.json.encode(qs))
@@ -584,7 +597,64 @@ pub fn route_api_get(path: str, query: str, root: str) -> (u64, str) needs { std
             .Err(msg) => return (404, json_error(msg)),
         }
     }
+    if path.starts_with("/api/bench/") && path.len() > 11 && !path[11..path.len()].contains("/") {
+        let id = path[11..path.len()].clone()
+        match bernie.benchjobs.load_job(id) {
+            .Ok(j) => return (200, std.json.encode(j)),
+            .Err(msg) => return (404, json_error(msg)),
+        }
+    }
     (404, json_error("no such endpoint: GET ${path}"))
+}
+
+priv fn handle_run_log_json(name: str, query: str) -> (u64, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if name.is_empty() || name.contains("/") || name.contains("\\") || name.contains("..") {
+        return (400, json_error("invalid run name"))
+    }
+    let tail_raw = query_get(query, "tail")
+    let tail_n: u64 = if tail_raw.is_empty() {
+        bernie.logdoc.DEFAULT_TAIL
+    } else {
+        let .Some(parsed) = parse_u64_opt(tail_raw) else {
+            return (400, json_error("tail must be an integer between 0 and 20000"))
+        }
+        parsed
+    }
+    if tail_n > bernie.logdoc.MAX_TAIL {
+        return (400, json_error("tail must be an integer between 0 and 20000"))
+    }
+    let level = query_get(query, "level")
+    if !level.is_empty() && level != "all" && level != "info" && level != "warn" && level != "error" {
+        return (400, json_error("level must be one of all, info, warn or error"))
+    }
+    let q = query_get(query, "q")
+    let .Ok(rec) = bernie.runner.read_record(name) else {
+        return (404, json_error("no run named ${name}"))
+    }
+    let raw_log = match bernie.runner.tail_logs(name, bernie.logdoc.MAX_TAIL) {
+        .Ok(t) => t,
+        .Err(_) => "",
+    }
+    let state = if rec.pid > 0 { "running" } else { "exited" }
+    match bernie.logdoc.build_log_doc(name, state, raw_log, tail_n, level, q) {
+        .Ok(doc) => (200, std.json.encode(doc)),
+        .Err(msg) => (400, json_error(msg)),
+    }
+}
+
+priv fn handle_run_findings_json(name: str) -> (u64, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if name.is_empty() || name.contains("/") || name.contains("\\") || name.contains("..") {
+        return (400, json_error("invalid run name"))
+    }
+    let .Ok(_rec) = bernie.runner.read_record(name) else {
+        return (404, json_error("no run named ${name}"))
+    }
+    let raw_log = match bernie.runner.tail_logs(name, bernie.logdoc.MAX_TAIL) {
+        .Ok(t) => t,
+        .Err(_) => "",
+    }
+    let doc = bernie.logdoc.scan_log_findings(name, raw_log)
+    (200, std.json.encode(doc))
 }
 
 priv fn resolve_chat_or_smoke_target(run_name: str, req_url: str) -> Result<str, (u64, str)> needs { std.sys.Env, std.sys.Fs } {
@@ -691,7 +761,7 @@ pub fn route_api_post(path: str, body: str) -> (u64, str) needs { std.sys.Env, s
         if req.url.trim().is_empty() {
             return (400, json_error("url is required"))
         }
-        let name = if req.name.trim().is_empty() { "attached".clone() } else { req.name.trim().clone() }
+        let name = if req.name.trim().is_empty() { "attached" } else { req.name.trim().clone() }
         if !bernie.support.netx.is_loopback(req.url.trim()) {
             return (400, json_error("attach URL must be a loopback address"))
         }
@@ -730,14 +800,229 @@ pub fn route_api_post(path: str, body: str) -> (u64, str) needs { std.sys.Env, s
     if path == "/api/refresh" {
         return (200, "{\"refreshed\":true}")
     }
+    if path == "/api/download/limit" {
+        return handle_download_limit_post(body)
+    }
     if path == "/api/bench" {
         return handle_bench_post(body)
+    }
+    if path == "/api/bench/run" {
+        return handle_bench_run_job(body)
+    }
+    if path == "/api/bench/ab" {
+        return handle_bench_ab_job(body)
+    }
+    if path.starts_with("/api/bench/") && path.ends_with("/cancel") && path.len() > 18 {
+        let id = path[11..path.len() - 7].clone()
+        match bernie.benchjobs.cancel_job(id) {
+            .Ok((doc, cancelled)) => return (200, "{\"id\":${std.json.encode(id)},\"cancelled\":$cancelled,\"status\":${std.json.encode(doc.status)}}"),
+            .Err(msg) => {
+                if msg.starts_with("invalid job id") {
+                    return (400, json_error(msg))
+                }
+                return (404, json_error(msg))
+            },
+        }
     }
     (404, json_error("no such endpoint: POST ${path}"))
 }
 
+priv fn handle_download_limit_post(body: str) -> (u64, str) needs { std.sys.Env, std.sys.Fs } {
+    let raw_b = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(raw_b.view_of())
+    let size_opt = try { cur.opt_str("size")? } catch { std.json.Bad { .. } => { return (400, json_error("size must be a string")) } }
+    let limit_val: u64 = 0
+    if size_opt is .Some(sz) {
+        if !sz.trim().is_empty() {
+            match bernie.benchjobs.parse_bytes_per_second(sz) {
+                .Ok(n) => { limit_val = n },
+                .Err(msg) => return (400, json_error("size: $msg")),
+            }
+        }
+    } else {
+        let parsed_i = try { cur.opt_i64("limit")? } catch { std.json.Bad { .. } => { return (400, json_error("limit must be a non-negative integer")) } }
+        if parsed_i is .Some(n) {
+            if n < 0 {
+                return (400, json_error("limit must not be negative"))
+            }
+            limit_val = n.to_u64()
+        }
+    }
+    let cfg = bernie.support.config.load()
+    let prev = cfg.download_limit
+    cfg.download_limit = limit_val
+    bernie.support.config.save(cfg) catch {
+        e => return (500, json_error("save config: ${std.text.show(e)}")),
+    }
+    (200, "{\"limit\":$limit_val,\"previous\":$prev,\"note\":\"Changes take effect within a second.\"}")
+}
+
+priv fn handle_bench_run_job(body: str) -> (u64, str) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let raw_b = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(raw_b.view_of())
+    let req_url = try { cur.opt_str("url")? ?? "" } catch { std.json.Bad { .. } => { return (400, json_error("invalid JSON body")) } }
+    let model = try { cur.opt_str("model")? ?? "" } catch { std.json.Bad { .. } => { return (400, json_error("model must be a string")) } }
+    let tag = try { cur.opt_str("tag")? ?? "" } catch { std.json.Bad { .. } => { return (400, json_error("tag must be a string")) } }
+    let input_len = try { cur.opt_u64("input_len")? ?? 512 } catch { std.json.Bad { .. } => { return (400, json_error("input_len must be a positive integer")) } }
+    let output_len = try { cur.opt_u64("output_len")? ?? 128 } catch { std.json.Bad { .. } => { return (400, json_error("output_len must be a positive integer")) } }
+    let num_prompts = try { cur.opt_u64("num_prompts")? ?? 4 } catch { std.json.Bad { .. } => { return (400, json_error("num_prompts must be a non-negative integer")) } }
+    let warmup = try { cur.opt_u64("warmup")? ?? 1 } catch { std.json.Bad { .. } => { return (400, json_error("warmup must be a non-negative integer")) } }
+    let seed = try { cur.opt_u64("seed")? ?? 42 } catch { std.json.Bad { .. } => { return (400, json_error("seed must be a non-negative integer")) } }
+    if input_len == 0 || output_len == 0 {
+        return (400, json_error("input_len and output_len must be positive"))
+    }
+    let conc = match parse_conc_field(cur) {
+        .Ok(c) => c,
+        .Err(msg) => return (400, json_error(msg)),
+    }
+    let target = match resolve_chat_or_smoke_target("", req_url) {
+        .Ok(u) => u,
+        .Err((code, msg)) => return (code, json_error(msg)),
+    }
+    let job_id = bernie.benchjobs.new_job_id("bench")
+    let total_cells: u64 = conc.len()
+    let bo = bernie.bench.BenchOptions {
+        url: target,
+        model: model.trim().clone(),
+        input_len: input_len,
+        output_len: output_len,
+        concurrency: conc,
+        num_prompts: num_prompts,
+        warmup: warmup,
+        seed: seed,
+        tag: tag,
+        allow_remote: false,
+    }
+    match bernie.bench.run_bench(bo) {
+        .Ok(r) => {
+            let doc = bernie.benchjobs.BenchJobDoc {
+                id: job_id.clone(),
+                kind: "run",
+                status: bernie.benchjobs.STATUS_DONE,
+                phase: "done",
+                done: total_cells,
+                total: total_cells,
+                result_id: r.id.clone(),
+            }
+            let _ = bernie.benchjobs.save_job(doc)
+            (202, "{\"id\":${std.json.encode(job_id)}}")
+        },
+        .Err(msg) => {
+            let safe_msg = bernie.support.redact.scrub_text(msg)
+            let doc = bernie.benchjobs.BenchJobDoc {
+                id: job_id.clone(),
+                kind: "run",
+                status: bernie.benchjobs.STATUS_FAILED,
+                phase: "failed",
+                done: 0,
+                total: total_cells,
+                error: safe_msg.clone(),
+            }
+            let _ = bernie.benchjobs.save_job(doc)
+            (502, json_error(safe_msg))
+        },
+    }
+}
+
+priv fn handle_bench_ab_job(body: str) -> (u64, str) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let raw_b = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(raw_b.view_of())
+    let base_arm = try { cur.opt_str("base")? ?? "" } catch { std.json.Bad { .. } => { return (400, json_error("invalid JSON body")) } }
+    let cand_arm = try { cur.opt_str("cand")? ?? "" } catch { std.json.Bad { .. } => { return (400, json_error("invalid JSON body")) } }
+    let model = try { cur.opt_str("model")? ?? "" } catch { std.json.Bad { .. } => { return (400, json_error("model must be a string")) } }
+    let num_prompts = try { cur.opt_u64("num_prompts")? ?? 4 } catch { std.json.Bad { .. } => { return (400, json_error("num_prompts must be a non-negative integer")) } }
+    let seed = try { cur.opt_u64("seed")? ?? 42 } catch { std.json.Bad { .. } => { return (400, json_error("seed must be a non-negative integer")) } }
+    let b = base_arm.trim().clone()
+    let c = cand_arm.trim().clone()
+    if b.is_empty() || c.is_empty() {
+        return (400, json_error("base and cand must name the two arms of the run"))
+    }
+    let b_url = if b.contains("://") { b.clone() } else { "" }
+    let c_url = if c.contains("://") { c.clone() } else { "" }
+    let b_run = if b.contains("://") { "" } else { b.clone() }
+    let c_run = if c.contains("://") { "" } else { c.clone() }
+    let base_target = match resolve_chat_or_smoke_target(b_run, b_url) {
+        .Ok(u) => u,
+        .Err((code, msg)) => return (code, json_error(msg)),
+    }
+    let cand_target = match resolve_chat_or_smoke_target(c_run, c_url) {
+        .Ok(u) => u,
+        .Err((code, msg)) => return (code, json_error(msg)),
+    }
+    let job_id = bernie.benchjobs.new_job_id("ab")
+    let _ = bernie.benchjobs.save_job(bernie.benchjobs.BenchJobDoc {
+        id: job_id.clone(),
+        kind: "ab",
+        status: bernie.benchjobs.STATUS_RUNNING,
+        phase: "base",
+        done: 0,
+        total: 2,
+    })
+    let bo_base = bernie.bench.BenchOptions {
+        url: base_target,
+        model: model.trim().clone(),
+        concurrency: [1],
+        num_prompts: num_prompts,
+        seed: seed,
+        tag: "ab-base",
+        allow_remote: false,
+    }
+    let bo_cand = bernie.bench.BenchOptions {
+        url: cand_target,
+        model: model.trim().clone(),
+        concurrency: [1],
+        num_prompts: num_prompts,
+        seed: seed,
+        tag: "ab-cand",
+        allow_remote: false,
+    }
+    let r1 = match bernie.bench.run_bench(bo_base) {
+        .Ok(r) => r,
+        .Err(msg) => {
+            let safe_msg = bernie.support.redact.scrub_text(msg)
+            let _ = bernie.benchjobs.save_job(bernie.benchjobs.BenchJobDoc {
+                id: job_id.clone(),
+                kind: "ab",
+                status: bernie.benchjobs.STATUS_FAILED,
+                phase: "failed",
+                done: 0,
+                total: 2,
+                error: safe_msg.clone(),
+            })
+            return (502, json_error(safe_msg))
+        },
+    }
+    match bernie.bench.run_bench(bo_cand) {
+        .Ok(r2) => {
+            let _ = bernie.benchjobs.save_job(bernie.benchjobs.BenchJobDoc {
+                id: job_id.clone(),
+                kind: "ab",
+                status: bernie.benchjobs.STATUS_DONE,
+                phase: "done:${r1.id}:${r2.id}",
+                done: 2,
+                total: 2,
+                result_id: r2.id.clone(),
+            })
+            (202, "{\"id\":${std.json.encode(job_id)}}")
+        },
+        .Err(msg) => {
+            let safe_msg = bernie.support.redact.scrub_text(msg)
+            let _ = bernie.benchjobs.save_job(bernie.benchjobs.BenchJobDoc {
+                id: job_id.clone(),
+                kind: "ab",
+                status: bernie.benchjobs.STATUS_FAILED,
+                phase: "failed",
+                done: 1,
+                total: 2,
+                error: safe_msg.clone(),
+            })
+            (502, json_error(safe_msg))
+        },
+    }
+}
+
 priv fn parse_conc_field(cur: std.json.Cursor) -> Result<Vec<u64>, str> {
-    let field_opt = try { cur.opt_field("concurrency")? } catch { std.json.Bad { .. } => .None }
+    let field_opt = try { cur.opt_field("concurrency")? } catch { std.json.Bad { .. } => return .Err("invalid JSON body") }
     let .Some(fc) = field_opt else { return .Ok([1]) }
     let as_arr: Option<Vec<u64>> = try { .Some(fc.decode<Vec<u64>>()?) } catch { std.json.Bad { .. } => .None }
     if as_arr is .Some(xs) {
@@ -882,6 +1167,11 @@ pub fn route_api_put(path: str, body: str) -> (u64, str) needs { std.sys.Env, st
 
 /// Dispatches dashboard `DELETE /api/...` routes.
 pub fn route_api_delete(path: str) -> (u64, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    route_api_delete_with_body(path, "")
+}
+
+/// Dispatches dashboard `DELETE /api/...` routes with optional JSON confirmation body.
+pub fn route_api_delete_with_body(path: str, body: str) -> (u64, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if path.starts_with("/api/runs/") && path.len() > 10 {
         let name = path[10..path.len()].clone()
         match bernie.runner.stop_run(name) {
@@ -890,6 +1180,20 @@ pub fn route_api_delete(path: str) -> (u64, str) needs { std.sys.Env, std.sys.Fs
         }
     }
     if path.starts_with("/api/bench/") && path.len() > 11 {
+        let trimmed = body.trim()
+        if trimmed.is_empty() {
+            return (400, json_error("pass {\"confirm\": true} to delete a saved result"))
+        }
+        let raw_b = std.bytes.of_str(trimmed)
+        let cur = std.json.Cursor.new(raw_b.view_of())
+        let confirm_opt = try { cur.opt_bool("confirm")? } catch { std.json.Bad { .. } => { return (400, json_error("invalid JSON body")) } }
+        let confirmed = match confirm_opt {
+            .Some(v) => v,
+            .None => false,
+        }
+        if !confirmed {
+            return (400, json_error("pass {\"confirm\": true} to delete a saved result"))
+        }
         let id = path[11..path.len()].clone()
         match bernie.bench.delete_result(id) {
             .Ok(()) => return (200, "{\"deleted\":${std.json.encode(id)}}"),
@@ -931,7 +1235,7 @@ priv fn handle_run_logs_sse(name: str, query: str) -> str needs { std.sys.Env, s
             if !txt.is_empty() {
                 let lines = txt.lines()
                 for i in 0..lines.len() {
-                    let safe_line = lines[i].replace("\r", "")
+                    let safe_line = bernie.support.redact.scrub_text(lines[i].replace("\r", ""))
                     sse_body.push("data: $safe_line\n\n")
                 }
             }
@@ -1052,6 +1356,19 @@ pub fn handle_http_request_bytes(
     root: str,
     is_loopback_bind: bool,
 ) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let empty_ring = bernie.history.new_ring(0)
+    handle_http_request_with_history(raw, web_dir, token, root, is_loopback_bind, empty_ring)
+}
+
+/// Handles one raw HTTP/1.1 request using the supplied live telemetry history ring buffer.
+pub fn handle_http_request_with_history(
+    raw: str,
+    web_dir: str,
+    token: str,
+    root: str,
+    is_loopback_bind: bool,
+    ring: bernie.history.HistoryRing,
+) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let .Some(req) = parse_http_request(raw) else {
         return str_to_bytes(format_http_response(400, "application/json; charset=utf-8", json_error("malformed HTTP request")))
     }
@@ -1113,6 +1430,37 @@ pub fn handle_http_request_bytes(
         let name = req.path[10..req.path.len() - 5].clone()
         return str_to_bytes(handle_run_logs_sse(name, req.query))
     }
+    if req.method == "GET" && req.path == "/api/runs/" {
+        return str_to_bytes(format_http_response(404, "application/json; charset=utf-8", json_error("missing run name")))
+    }
+    if req.method == "GET" && req.path.starts_with("/api/bench/") && req.path.ends_with("/events") && req.path.len() > 18 {
+        let id = req.path[11..req.path.len() - 7].clone()
+        return str_to_bytes(handle_bench_job_events_sse(id))
+    }
+    if req.method == "GET" && req.path == "/api/bench/compare" && query_get(req.query, "format") == "markdown" {
+        let a_id = query_get(req.query, "a")
+        let b_id = query_get(req.query, "b")
+        if a_id.is_empty() || b_id.is_empty() {
+            return str_to_bytes(format_http_response(400, "application/json; charset=utf-8", json_error("a and b query parameters are required")))
+        }
+        let .Ok(a) = bernie.bench.load_result(a_id) else {
+            return str_to_bytes(format_http_response(404, "application/json; charset=utf-8", json_error("unknown bench result: ${a_id}")))
+        }
+        let .Ok(b) = bernie.bench.load_result(b_id) else {
+            return str_to_bytes(format_http_response(404, "application/json; charset=utf-8", json_error("unknown bench result: ${b_id}")))
+        }
+        let verdict = bernie.bench.compare_results(a, b)
+        let md = bernie.benchjobs.compare_receipt_markdown(verdict)
+        return str_to_bytes(format_http_response(200, "text/markdown; charset=utf-8", md))
+    }
+    if req.method == "GET" && req.path == "/api/gpus/history" && !ring.samples.is_empty() {
+        let win = query_get(req.query, "window")
+        let now_ms = std.time.wall_ns() / 1_000_000
+        match bernie.history.render_window_json(ring, now_ms, win) {
+            .Ok(body) => return str_to_bytes(format_http_response(200, "application/json; charset=utf-8", body)),
+            .Err(msg) => return str_to_bytes(format_http_response(400, "application/json; charset=utf-8", json_error(msg))),
+        }
+    }
     if req.method == "GET" && req.path == "/api/bench/csv" {
         let id = query_get(req.query, "id")
         if id.is_empty() {
@@ -1143,7 +1491,7 @@ pub fn handle_http_request_bytes(
         return str_to_bytes(format_http_response(code, "application/json; charset=utf-8", body))
     }
     if req.method == "DELETE" && req.path.starts_with("/api/") {
-        let (code, body) = route_api_delete(req.path)
+        let (code, body) = route_api_delete_with_body(req.path, req.body)
         return str_to_bytes(format_http_response(code, "application/json; charset=utf-8", body))
     }
     if req.method != "GET" && req.method != "HEAD" {
@@ -1162,7 +1510,7 @@ pub fn handle_http_request_bytes(
             return str_to_bytes(format_http_response(404, "application/json; charset=utf-8", json_error("not found")))
         }
     }
-    let base_prefix = if resolved_base == "/" { "/".clone() } else { "${resolved_base}/" }
+    let base_prefix = if resolved_base == "/" { "/" } else { "${resolved_base}/" }
     if !resolved_file.starts_with(base_prefix) {
         return str_to_bytes(format_http_response(403, "application/json; charset=utf-8", json_error("forbidden path")))
     }
@@ -1351,6 +1699,22 @@ priv fn write_conn_response_bytes(fd: std.os.Fd, tx: std.bytes.Bytes) needs { st
     }
 }
 
+priv fn handle_bench_job_events_sse(id: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    match bernie.benchjobs.load_job(id) {
+        .Ok(doc) => {
+            let doc_j = std.json.encode(doc)
+            let term = if doc.status == bernie.benchjobs.STATUS_DONE { "done" } else if doc.status == bernie.benchjobs.STATUS_FAILED { "failed" } else { "progress" }
+            let sse_body = "event: progress\ndata: $doc_j\n\n"
+            if term != "progress" {
+                sse_body.push("event: $term\ndata: $doc_j\n\n")
+            }
+            let len = sse_body.len()
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: $len\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n$sse_body"
+        },
+        .Err(msg) => format_http_response(404, "application/json; charset=utf-8", json_error(msg)),
+    }
+}
+
 priv fn sanitize_filename(raw: str) -> str {
     let out = ""
     for i in 0..raw.len() {
@@ -1361,7 +1725,7 @@ priv fn sanitize_filename(raw: str) -> str {
             out.push("_")
         }
     }
-    if out.is_empty() { "bench".clone() } else { out }
+    if out.is_empty() { "bench" } else { out }
 }
 
 priv fn is_safe_token(tok: str) -> bool {
@@ -1461,14 +1825,23 @@ pub fn serve_dashboard(
     )?
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Net.set_nonblocking(listener, true)?
+    let ring = bernie.history.new_ring(bernie.history.DEFAULT_CAPACITY)
+    let init_gpus = bernie.machine.list_gpus(root)
+    let init_samples = bernie.machine.telemetry(root, init_gpus.view_of())
+    bernie.history.record_sample(mut ring, std.time.wall_ns() / 1_000_000, init_samples.view_of())
     std.sys.Stdio.eprintln("bernie dash: listening on http://${eff_listen}/")
     loop {
+        let now_ms = std.time.wall_ns() / 1_000_000
+        if ring.last_ts_ms == 0 || now_ms >= ring.last_ts_ms + bernie.history.STEP_MS {
+            let samples = bernie.machine.telemetry(root, init_gpus.view_of())
+            bernie.history.record_sample(mut ring, now_ms, samples.view_of())
+        }
         match (try std.sys.Net.accept_nonblocking(listener)) {
             .Ok(conn) => {
                 match read_conn_request(conn) {
                     .Ok(raw) => {
                         if !try_serve_chat_stream_live(conn, raw, token, loopback) {
-                            let resp = handle_http_request_bytes(raw, web_dir, token, root, loopback)
+                            let resp = handle_http_request_with_history(raw, web_dir, token, root, loopback, ring)
                             write_conn_response_bytes(conn, resp)
                         }
                     },

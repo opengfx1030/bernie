@@ -182,7 +182,7 @@ pub fn extract_tar_gz_safe(archive: [u8], dest: str) -> Result<u64, str> needs {
             }
             .EntryEnd => {
                 if cur_keep {
-                    let parent = std.path.parent(cur_path) catch { NotFound {} => dest.clone() }
+                    let parent = std.path.parent(cur_path) catch { NotFound {} => dest }
                     std.sys.Fs.make_dir_all(parent) catch {
                         e => return .Err("mkdir $parent: ${std.text.show(e)}"),
                     }
@@ -319,7 +319,7 @@ priv fn copy_community_dir(src: str, dst: str) -> Result<str, str> needs { std.s
     for i in 0..rels.len() {
         let rel = rels[i]
         let out_path = std.path.join(dst, rel)
-        let parent = std.path.parent(out_path) catch { NotFound {} => dst.clone() }
+        let parent = std.path.parent(out_path) catch { NotFound {} => dst }
         std.sys.Fs.make_dir_all(parent) catch {
             e => return .Err("mkdir $parent: ${std.text.show(e)}"),
         }

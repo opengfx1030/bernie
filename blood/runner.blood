@@ -803,7 +803,7 @@ priv fn read_safe_log_file(run_base: str, candidate: str) -> Result<Option<str>,
     let resolved_log = std.path.resolve(candidate) catch {
         std.sys.IoError { .. } => return .Err("resolve log path failed"),
     }
-    let prefix = if resolved_base == "/" { "/".clone() } else { "$resolved_base/" }
+    let prefix = if resolved_base == "/" { "/" } else { "$resolved_base/" }
     if !resolved_log.starts_with(prefix) {
         return .Err("refusing to read log path outside run directory")
     }

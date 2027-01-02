@@ -192,7 +192,8 @@ priv fn tools_list_json() -> str {
     let prefs_t: str = "{\"name\":\"prefs\",\"description\":\"Show user preferences and effective sources (bernie config show).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
     let topo_check_t: str = "{\"name\":\"topo_check\",\"description\":\"Run P2P readiness checklist.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"recipe\":{\"type\":\"string\",\"description\":\"Optional recipe id\"}}}}"
     let onboarding_t: str = "{\"name\":\"onboarding\",\"description\":\"Return ordered onboarding checklist and facts.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"mode\":{\"type\":\"string\",\"description\":\"host or container\"},\"recipe\":{\"type\":\"string\",\"description\":\"Optional recipe id\"}}}}"
-    "{\"tools\":[${hw},${topo},${doctor},${discover},${recipe_list},${recipe_plan},${ps_t},${power_t},${tuning_t},${bench_t},${qualify_t},${models_t},${setup_t},${fleet_t},${report_t},${prefs_t},${topo_check_t},${onboarding_t}]}"
+    let run_findings_t: str = "{\"name\":\"run_findings\",\"description\":\"Scan a run log for known vLLM/ROCm failure signatures.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Run name\"}},\"required\":[\"name\"]}}"
+    "{\"tools\":[${hw},${topo},${doctor},${discover},${recipe_list},${recipe_plan},${ps_t},${power_t},${tuning_t},${bench_t},${qualify_t},${models_t},${setup_t},${fleet_t},${report_t},${prefs_t},${topo_check_t},${onboarding_t},${run_findings_t}]}"
 }
 
 // --- Tool dispatch ---
@@ -322,8 +323,28 @@ priv fn dispatch_tool_call(
         },
         "onboarding" => {
             let mode: str = object_field_str(args_json, "mode") ?? ""
+            if !mode.is_empty() && mode != "host" && mode != "container" {
+                return rpc_error(id_raw, -32602, "mode must be host or container")
+            }
             let recipe_id: str = object_field_str(args_json, "recipe") ?? ""
             let doc = bernie.flow.build_onboarding(root, mode, recipe_id)
+            tool_text_result(id_raw, std.json.encode(doc))
+        },
+        "run_findings" => {
+            let .Some(name) = object_field_str(args_json, "name") else {
+                return rpc_error(id_raw, -32602, "missing required argument: name")
+            }
+            if name.is_empty() || name.contains("/") || name.contains("\\") || name.contains("..") {
+                return rpc_error(id_raw, -32602, "invalid run name")
+            }
+            let .Ok(_rec) = bernie.runner.read_record(name) else {
+                return rpc_error(id_raw, -32602, "unknown run: ${name}")
+            }
+            let raw_log = match bernie.runner.tail_logs(name, bernie.logdoc.MAX_TAIL) {
+                .Ok(t) => t,
+                .Err(_) => "",
+            }
+            let doc = bernie.logdoc.scan_log_findings(name, raw_log)
             tool_text_result(id_raw, std.json.encode(doc))
         },
         _ => rpc_error(id_raw, -32602, "unknown tool: ${tool_name}"),

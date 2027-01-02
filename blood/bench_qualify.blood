@@ -199,9 +199,9 @@ priv fn highest_matching_cold_tier(
                 found = true
                 best_len = cur_len
                 let label = if !ap.tier.is_empty() {
-                    ap.tier.clone()
+                    ap.tier
                 } else if !bp.tier.is_empty() {
-                    bp.tier.clone()
+                    bp.tier
                 } else {
                     "$cur_len"
                 }

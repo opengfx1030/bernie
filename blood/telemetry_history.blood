@@ -1,0 +1,225 @@
+namespace bernie.history
+
+/// Default ring-buffer retention: 30 minutes at one sample every 2 seconds.
+pub const DEFAULT_CAPACITY: u64 = 900
+
+/// Minimum spacing between accepted samples in milliseconds.
+pub const STEP_MS: i64 = 2000
+
+/// Maximum points emitted per series before even stride downsampling.
+pub const MAX_SERIES_POINTS: u64 = 240
+
+/// One timestamped telemetry snapshot across all sampled GPUs.
+pub struct HistorySample {
+    pub ts_ms: i64,
+    pub cards: Vec<bernie.machine.GpuSample>,
+}
+
+/// Bounded ring buffer of recent GPU telemetry samples.
+pub struct HistoryRing {
+    pub samples: Vec<HistorySample>,
+    pub capacity: u64 = 900,
+    pub last_ts_ms: i64 = 0,
+}
+
+/// Creates an empty ring buffer. Zero capacity falls back to DEFAULT_CAPACITY.
+pub fn new_ring(capacity: u64) -> HistoryRing {
+    let cap = if capacity == 0 { DEFAULT_CAPACITY } else { capacity }
+    HistoryRing {
+        samples: [],
+        capacity: cap,
+        last_ts_ms: 0,
+    }
+}
+
+/// Records a snapshot if at least STEP_MS has elapsed since the previous accepted sample.
+/// Evicts oldest sample(s) when the ring reaches capacity.
+pub fn record_sample(mut ring: HistoryRing, ts_ms: i64, cards: [bernie.machine.GpuSample]) {
+    if ring.last_ts_ms > 0 && ts_ms < ring.last_ts_ms + STEP_MS {
+        return
+    }
+    let cap = if ring.capacity == 0 { DEFAULT_CAPACITY } else { ring.capacity }
+    if ring.samples.len() >= cap {
+        let keep = cap - 1
+        let drop = ring.samples.len() - keep
+        let kept: Vec<HistorySample> = Vec.with_capacity(cap)
+        for i in drop..ring.samples.len() {
+            if ring.samples.get_view(i) is .Some(s) {
+                kept.push(HistorySample {
+                    ts_ms: s.ts_ms,
+                    cards: clone_cards(s.cards.view_of()),
+                })
+            }
+        }
+        ring.samples = kept
+    }
+    ring.samples.push(HistorySample {
+        ts_ms,
+        cards: clone_cards(cards),
+    })
+    ring.last_ts_ms = ts_ms
+}
+
+/// Renders a JSON telemetry history document for the given window ("5m", "15m", "1h", or "" for "15m").
+pub fn render_window_json(ring: HistoryRing, now_ms: i64, window: str) -> Result<str, str> {
+    let win = if window == "" { "15m" } else { window }
+    let dur_ms: i64 = match win {
+        "5m" => 300_000,
+        "15m" => 900_000,
+        "1h" => 3_600_000,
+        _ => return .Err("window must be one of 5m, 15m or 1h"),
+    }
+    let cutoff: i64 = if now_ms < -8_000_000_000_000_000_000 {
+        now_ms
+    } else {
+        now_ms - dur_ms
+    }
+    let sel: Vec<u64> = []
+    for i in 0..ring.samples.len() {
+        if ring.samples.get_view(i) is .Some(s) {
+            if s.ts_ms >= cutoff {
+                sel.push(i)
+            }
+        }
+    }
+
+    let chosen: Vec<u64> = []
+    let stride: u64 = 1
+    if sel.len() > MAX_SERIES_POINTS {
+        stride = (sel.len() + MAX_SERIES_POINTS - 1) / MAX_SERIES_POINTS
+        let idx: u64 = 0
+        while idx < sel.len() {
+            chosen.push(sel[idx])
+            idx += stride
+        }
+    } else {
+        for i in 0..sel.len() {
+            chosen.push(sel[i])
+        }
+    }
+
+    let raw_interval_s = stride * 2
+    let interval_s: u64 = if raw_interval_s < 2 { 2 } else { raw_interval_s }
+    let points = chosen.len()
+
+    let hips: Vec<u64> = []
+    for i in 0..chosen.len() {
+        if ring.samples.get_view(chosen[i]) is .Some(s) {
+            for j in 0..s.cards.len() {
+                if s.cards.get_view(j) is .Some(c) {
+                    if !contains_u64(hips.view_of(), c.hip_index) {
+                        hips.push(c.hip_index)
+                    }
+                }
+            }
+        }
+    }
+    hips.sort_u64()
+
+    let out = "{\"window\":\"$win\",\"interval_s\":$interval_s,\"points\":$points,\"series\":["
+    for hi in 0..hips.len() {
+        let hip = hips[hi]
+        if hi > 0 {
+            out.push(",")
+        }
+        let busy = ""
+        let power = ""
+        let vram = ""
+        let tokens = ""
+        let prompt = ""
+        let temp = ""
+        let sclk = ""
+        let mclk = ""
+        for pi in 0..chosen.len() {
+            if pi > 0 {
+                busy.push(",")
+                power.push(",")
+                vram.push(",")
+                tokens.push(",")
+                prompt.push(",")
+                temp.push(",")
+                sclk.push(",")
+                mclk.push(",")
+            }
+            tokens.push("0.0")
+            prompt.push("0.0")
+            sclk.push("null")
+            mclk.push("null")
+            let found = false
+            if ring.samples.get_view(chosen[pi]) is .Some(s) {
+                if find_card_index(s.cards.view_of(), hip) is .Some(ci) {
+                    if s.cards.get_view(ci) is .Some(c) {
+                        found = true
+                        busy.push(json_f64(c.busy_pct))
+                        power.push(json_f64(c.power_w))
+                        vram.push("${c.vram_used}")
+                        temp.push(json_f64(c.temp_c))
+                    }
+                }
+            }
+            if !found {
+                busy.push("0.0")
+                power.push("0.0")
+                vram.push("0")
+                temp.push("null")
+            }
+        }
+        out.push("{\"hip_index\":$hip,\"busy_pct\":[$busy],\"power_w\":[$power],\"vram_used\":[$vram],\"tokens_per_s\":[$tokens],\"prompt_tok_s\":[$prompt],\"temp_c\":[$temp],\"sclk_mhz\":[$sclk],\"mclk_mhz\":[$mclk]}")
+    }
+    out.push("]}")
+    .Ok(out)
+}
+
+priv fn clone_cards(xs: [bernie.machine.GpuSample]) -> Vec<bernie.machine.GpuSample> {
+    let out: Vec<bernie.machine.GpuSample> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        let c = xs[i]
+        out.push(bernie.machine.GpuSample {
+            hip_index: c.hip_index,
+            busy_pct: c.busy_pct,
+            temp_c: c.temp_c,
+            power_w: c.power_w,
+            power_cap_w: c.power_cap_w,
+            vram_used: c.vram_used,
+            vram_total: c.vram_total,
+        })
+    }
+    out
+}
+
+priv fn contains_u64(xs: [u64], needle: u64) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_card_index(cards: [bernie.machine.GpuSample], hip: u64) -> Option<u64> {
+    for i in 0..cards.len() {
+        if cards[i].hip_index == hip {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn json_f64(v: f64) -> str {
+    if (v - v) != 0.0 {
+        return "null"
+    }
+    if v == 0.0 {
+        return "0.0"
+    }
+    let neg = v < 0.0
+    let mag = if neg { -v } else { v }
+    if mag > 1.0e15 {
+        return std.text.show(v)
+    }
+    let scaled = std.f64.floor(mag * 10.0 + 0.5).to_u64()
+    let whole = scaled / 10
+    let frac = scaled % 10
+    let sign = if neg && scaled > 0 { "-" } else { "" }
+    "$sign$whole.$frac"
+}

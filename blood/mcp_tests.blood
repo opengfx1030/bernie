@@ -53,6 +53,7 @@ test "mcp tools_list exposes read-only catalog" {
         assert resp.contains("\"name\":\"prefs\"")
         assert resp.contains("\"name\":\"topo_check\"")
         assert resp.contains("\"name\":\"onboarding\"")
+        assert resp.contains("\"name\":\"run_findings\"")
     }
 }
 
@@ -171,6 +172,18 @@ test "mcp tools_call dispatches read-only tools" {
         )
         assert ob_resp.contains("\"id\":25")
         assert ob_resp.contains("\"type\":\"text\"")
+
+        let ob_bad: str = bernie.mcp.handle_jsonrpc(
+            "{\"jsonrpc\":\"2.0\",\"id\":26,\"method\":\"tools/call\",\"params\":{\"name\":\"onboarding\",\"arguments\":{\"mode\":\"bogus\"}}}",
+            "/fake",
+        )
+        assert ob_bad.contains("-32602")
+
+        let rf_bad: str = bernie.mcp.handle_jsonrpc(
+            "{\"jsonrpc\":\"2.0\",\"id\":27,\"method\":\"tools/call\",\"params\":{\"name\":\"run_findings\",\"arguments\":{\"name\":\"../evil\"}}}",
+            "/fake",
+        )
+        assert rf_bad.contains("-32602")
     }
 }
 

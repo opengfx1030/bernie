@@ -24,6 +24,7 @@ pub struct CliOpts {
     pub tail: u64 = 200
     pub max_tokens: u64 = 512
     pub quick: bool = false
+    pub findings: bool = false
     pub allow_remote: bool = false
     pub sets: Vec<str> = []
     pub pos: Vec<str> = []
@@ -99,6 +100,9 @@ fn parse_opts(args: [str]) -> CliOpts {
             i += 2
         } else if (a == "--quick") {
             opts.quick = true
+            i += 1
+        } else if (a == "--findings") {
+            opts.findings = true
             i += 1
         } else if (a == "--allow-remote") {
             opts.allow_remote = true
@@ -193,7 +197,7 @@ fn print_help() needs { std.sys.Stdio } {
     writeln("  serve <id> [flags]             start a recipe run")
     writeln("  ps [--json]                    list recorded and attached runs")
     writeln("  stop [name] [--json]           stop a run or forget attached")
-    writeln("  logs <name> [--tail N]         tail run logs")
+    writeln("  logs <name> [--tail N] [--findings]  tail or diagnose run logs")
     writeln("  attach <url> [--name N]        attach an external server")
     writeln("  compose <id> [flags]           render docker-compose.yml")
     writeln("  smoke [url] [--model M]        run one-shot smoke check")
@@ -202,11 +206,11 @@ fn print_help() needs { std.sys.Stdio } {
     writeln("  connect [app] [flags]          print client config snippet")
     writeln("  models [--json]                list live and cached HF models")
     writeln("  setup [--root R] [--json]      read-only host remediation plan")
-    writeln("  fleet [list|add|remove]        manage peer bernie hosts")
+    writeln("  fleet [list|add <name> <url> [--token T]|remove <name>]")
     writeln("  up [recipe] [flags]            doctor, select recipe, and serve")
     writeln("  tune [status|power ...]        TunableOp and power caps")
-    writeln("  bench [run|list|show|compare|qualify] [--json]")
-    writeln("  dash serve [--listen L]        serve HTTP/SSE dashboard")
+    writeln("  bench [run|list|show|compare|suites|qualify] [--json]")
+    writeln("  dash [serve] [--listen L]      serve HTTP/SSE dashboard")
     writeln("  mcp                            JSON-RPC 2.0 MCP over stdio")
 }
 
@@ -285,7 +289,7 @@ fn run_discover(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
 }
 
 fn run_recipe_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
-    let sub = if (opts.pos.len() > 1) { opts.pos[1].clone() } else { "list".clone() }
+    let sub = if (opts.pos.len() > 1) { opts.pos[1].clone() } else { "list" }
     if (sub == "sync") {
         let res = bernie.recipe.sync_recipes(opts.source)
         match res {
@@ -307,6 +311,17 @@ fn run_recipe_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
         }
     }
     let (recipes, errs) = load_all_recipes()
+    if (sub == "suites") {
+        let suites = bernie.flow.bench_suites()
+        if (opts.json) {
+            writeln(std.json.encode(suites))
+        } else {
+            for s in suites {
+                writeln("${s.id}  ${s.cells} cells  ~${s.est_s}s  ${s.name}")
+            }
+        }
+        return 0
+    }
     if (sub == "list") {
         let gpus = bernie.machine.list_gpus(opts.root)
         let has_gpu = !gpus.is_empty()
@@ -509,9 +524,28 @@ fn run_logs_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
         std.sys.Stdio.eprintln("logs requires a run name")
         return 2
     }
-    match bernie.runner.tail_logs(opts.pos[1], opts.tail) {
+    let name = opts.pos[1].clone()
+    let lines = if (opts.findings) { bernie.logdoc.MAX_TAIL } else { opts.tail }
+    match bernie.runner.tail_logs(name, lines) {
         .Ok(txt) => {
-            if (opts.json) { writeln("{\"name\":${std.json.encode(opts.pos[1])},\"logs\":${std.json.encode(txt)}}") } else { writeln(txt) }
+            if (opts.findings) {
+                let doc = bernie.logdoc.scan_log_findings(name, txt)
+                if (opts.json) {
+                    writeln(std.json.encode(doc))
+                } else if (doc.matches.is_empty()) {
+                    writeln("no known failure signatures found in ${name}")
+                } else {
+                    for m in doc.matches {
+                        writeln("[${m.severity}] ${m.id} (line ${m.line_no}): ${m.cause}")
+                        writeln("  fix: ${m.fix}")
+                    }
+                }
+            } else if (opts.json) {
+                let safe_txt = bernie.support.redact.scrub_text(txt)
+                writeln("{\"name\":${std.json.encode(name)},\"logs\":${std.json.encode(safe_txt)}}")
+            } else {
+                writeln(txt)
+            }
             0
         }
         .Err(msg) => {
@@ -732,6 +766,17 @@ fn run_tune_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
 
 fn run_bench_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let sub = if (opts.pos.len() > 1) { opts.pos[1].clone() } else { "list" }
+    if (sub == "suites") {
+        let suites = bernie.flow.bench_suites()
+        if (opts.json) {
+            writeln(std.json.encode(suites))
+        } else {
+            for s in suites {
+                writeln("${s.id}  ${s.cells} cells  ~${s.est_s}s  ${s.name}")
+            }
+        }
+        return 0
+    }
     if (sub == "list") {
         let rs = bernie.bench.list_results()
         if (opts.json) { writeln(std.json.encode(rs)) } else { for r in rs { writeln("${r.id}  ${r.model}  ${r.tag}") } }
@@ -823,7 +868,7 @@ fn run_mcp(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process
 }
 
 fn run_config_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let sub = if (opts.pos.len() > 1) { opts.pos[1].clone() } else { "show".clone() }
+    let sub = if (opts.pos.len() > 1) { opts.pos[1].clone() } else { "show" }
     if (sub == "show") {
         let rep = bernie.flow.prefs_report()
         if (opts.json) {
@@ -873,7 +918,7 @@ fn run_config_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
 }
 
 fn run_connect_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let app_name = if (opts.pos.len() > 1) { opts.pos[1].clone() } else { "openai".clone() }
+    let app_name = if (opts.pos.len() > 1) { opts.pos[1].clone() } else { "openai" }
     let target = opts.url.trim().clone()
     let run_name = opts.name.trim().clone()
     let model = opts.model.trim().clone()
@@ -896,13 +941,13 @@ fn run_connect_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
         }
     }
     if (target.is_empty()) {
-        target = "http://127.0.0.1:8000".clone()
+        target = "http://127.0.0.1:8000"
     }
     if (run_name.is_empty()) {
-        run_name = "default".clone()
+        run_name = "default"
     }
     if (model.is_empty()) {
-        model = "model".clone()
+        model = "model"
     }
     match bernie.flow.build_connection(app_name, run_name, target, model) {
         .Ok(conn) => {
@@ -961,7 +1006,7 @@ fn run_setup_cmd(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
 }
 
 fn run_fleet_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    let sub = if (opts.pos.len() > 1) { opts.pos[1].clone() } else { "list".clone() }
+    let sub = if (opts.pos.len() > 1) { opts.pos[1].clone() } else { "list" }
     if (sub == "list") {
         let fl = bernie.fleet.fleet_summary(opts.root)
         if (opts.json) {
@@ -1034,7 +1079,8 @@ fn run_up_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Proc
     if (opts.pos.len() > 1) {
         chosen = find_recipe(recipes.view_of(), opts.pos[1])
         if (chosen.is_none()) {
-            std.sys.Stdio.eprintln("unknown recipe: ${opts.pos[1]}")
+            let msg = "unknown recipe: ${opts.pos[1]}"
+            if (opts.json) { writeln("{\"error\":${std.json.encode(msg)}}") } else { std.sys.Stdio.eprintln(msg) }
             return 1
         }
     } else {
@@ -1065,7 +1111,7 @@ fn run_up_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Proc
     let plan = match bernie.recipe.build_plan(r, po) {
         .Ok(p) => p,
         .Err(msg) => {
-            std.sys.Stdio.eprintln("up: plan failed: ${msg}")
+            if (opts.json) { writeln("{\"error\":${std.json.encode(msg)}}") } else { std.sys.Stdio.eprintln("up: plan failed: ${msg}") }
             return 1
         }
     }
@@ -1085,7 +1131,7 @@ fn run_up_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Proc
             0
         }
         .Err(msg) => {
-            std.sys.Stdio.eprintln("up: start failed: ${msg}")
+            if (opts.json) { writeln("{\"error\":${std.json.encode(msg)}}") } else { std.sys.Stdio.eprintln("up: start failed: ${msg}") }
             1
         }
     }
@@ -1110,7 +1156,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
         let opts = parse_opts(args.view_of())
-        let cmd = if (opts.pos.is_empty()) { "status".clone() } else { opts.pos[0].clone() }
+        let cmd = if (opts.pos.is_empty()) { "status" } else { opts.pos[0].clone() }
         if (cmd == "help" || cmd == "-h" || cmd == "--help") {
             print_help()
             return 0
@@ -1153,6 +1199,10 @@ pub fn main() -> u8 {
         }
         if (cmd == "mcp") { return run_mcp(opts) }
         if (cmd == "dash") {
+            if (opts.pos.len() > 1 && opts.pos[1] != "serve") {
+                std.sys.Stdio.eprintln("unknown dash subcommand: ${opts.pos[1]}")
+                return 2
+            }
             let err_msg = ""
             let ok = true
             provide { std.tasks.PoolTasks } {

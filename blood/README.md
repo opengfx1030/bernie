@@ -16,11 +16,16 @@ All networking, streaming SSE, SHA-256, JSON, gzip, concurrency (`std.tasks.all_
 Requires Blood `0.0.30` on `PATH` (`~/.blood/bin`).
 
 ```bash
-cd blood
-blood pkg lock
-blood check
-blood test --all-reaching
-blood build -o ../bin/bernie-blood
+scripts/check-blood.sh --build   # hygiene + check + lint + test + build
+```
+
+Or via `Makefile`:
+
+```bash
+make blood-check
+make blood-lint
+make blood-test
+make blood-build
 ```
 
 ## CLI Commands
@@ -41,7 +46,7 @@ bernie-blood recipe export <id> [--qualify ID] [--format v2|env]
 bernie-blood serve <id> [--mode M] [--variant V] [--name N] [--venv V] [--engine E] [--set K=V]
 bernie-blood ps [--json]
 bernie-blood stop [name] [--json]
-bernie-blood logs <name> [--tail N] [--json]
+bernie-blood logs <name> [--tail N] [--findings] [--json]
 bernie-blood attach <url> [--name N] [--model M] [--json]
 bernie-blood compose <id> [--variant V] [--set K=V]
 bernie-blood smoke [url] [--model M] [--json]
@@ -53,8 +58,8 @@ bernie-blood setup [--root R] [--json]
 bernie-blood fleet [list | add <name> <url> [--token T] | remove <name>] [--json]
 bernie-blood up [recipe] [--root R] [--mode M] [--variant V] [--set K=V] [--json]
 bernie-blood tune [status | power [status | set W | apply [--file F] | units]] [--json]
-bernie-blood bench [run | list | show ID | compare A B | delete ID | qualify [run | list | show ID]] [--json]
-bernie-blood dash [--listen 127.0.0.1:7860] [--web-dir ../dashboard/web] [--token T] [--root R]
+bernie-blood bench [run | list | show ID | compare A B | suites | delete ID | qualify [run | list | show ID]] [--json]
+bernie-blood dash [serve] [--listen 127.0.0.1:7860] [--web-dir ../dashboard/web] [--token T] [--root R]
 bernie-blood mcp [--root R]
 ```
 
@@ -69,11 +74,12 @@ bernie-blood mcp [--root R]
 | Engines | `engines_discover.blood`, `engines_metrics.blood` |
 | Streaming HTTP | `http_stream.blood` |
 | Runner | `runner_types.blood`, `runner.blood` |
-| Bench & Qualify | `bench.blood`, `bench_qualify.blood` |
+| Bench & Qualify | `bench.blood`, `bench_qualify.blood`, `bench_jobs.blood` |
+| Log Doctor & History | `logdoc.blood`, `telemetry_history.blood` |
 | Tuning & Power | `tuning.blood` |
 | Fleet & Models | `fleet.blood`, `models.blood` |
 | Setup, Flow & Glossary | `setup_flow.blood`, `report_glossary.blood` |
-| Dashboard & MCP | `dash_server.blood`, `mcp_server.blood`, `main.blood` (18 read-only MCP tools) |
+| Dashboard & MCP | `dash_server.blood`, `mcp_server.blood`, `main.blood` (19 read-only MCP tools) |
 
 ## Security Notes
 
@@ -83,4 +89,5 @@ bernie-blood mcp [--root R]
 - HF cache scanning uses `lstat` no-follow checks, rejects symlinks and non-hex `refs/main` SHAs.
 - Bench CSV export sanitizes `Content-Disposition` filenames, neutralizes spreadsheet formula prefixes, and scrubs secrets.
 - Redacts secrets in plans, `show --json`, `compose`, share reports, stderr, and persisted URLs.
-- Dashboard enforces loopback `Host` validation when `--token` is empty, `HttpOnly; SameSite=Lax` cookie exchange on `GET /?token=`, `X-Bernie: 1` CSRF guard on `POST`/`PUT`/`DELETE`, live chunked SSE on `POST /api/chat`, SSRF guards on `POST /api/smoke`/`POST /api/chat`/`POST /api/bench`, and loopback-only `Origin` validation on `/mcp`.
+- Dashboard enforces loopback `Host` validation when `--token` is empty, `HttpOnly; SameSite=Lax` cookie exchange on `GET /?token=`, `X-Bernie: 1` CSRF guard on `POST`/`PUT`/`DELETE`, live chunked SSE on `POST /api/chat`, SSRF guards on `POST /api/smoke`/`POST /api/chat`/`POST /api/bench`/`POST /api/bench/run`/`POST /api/bench/ab`, and loopback-only `Origin` validation on `/mcp`.
+- Known single-loop limitation: `POST /api/bench/run` and `POST /api/bench/ab` execute inside the single-threaded dashboard accept loop before returning `202` with the saved job document.
