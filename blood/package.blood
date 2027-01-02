@@ -1,0 +1,10 @@
+Package {
+    name: "bernie"
+    version: "0.1.0"
+    entry: "bernie.main"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "yaml", source: .Blood },
+        Dep { name: "tar", source: .Blood },
+    ]
+}

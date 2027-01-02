@@ -1,0 +1,613 @@
+/// Recipe schema v2 and legacy types, constants, and core metadata helpers.
+namespace bernie.recipe
+
+pub const DEFAULT_SYNC_URL: str = "https://opengfx1030-recipes.kev29lt.workers.dev/v1/bundle.tar.gz"
+pub const FALLBACK_SYNC_URL: str = "https://github.com/opengfx1030/recipes/archive/refs/heads/main.tar.gz"
+
+pub const MODE_HOST: str = "host"
+pub const MODE_CONTAINER: str = "container"
+pub const DEFAULT_PORT: u64 = 8000
+pub const DEFAULT_SHM_SIZE: str = "16g"
+pub const IMAGE_TUNED_MOE: str = "/src/vllm/tuned-moe"
+
+pub const FIT_YES: str = "fits"
+pub const FIT_TIGHT: str = "tight"
+pub const FIT_NO: str = "no"
+pub const FIT_UNKNOWN: str = "unknown"
+
+/// Internal marker preserving YAML `null` in `Map<str, str>` (unset env / delete inherited arg).
+pub const NULL_SENTINEL: str = "\x00null"
+
+priv const GIB: f64 = 1073741824.0
+
+@derive(std.Json)
+pub struct Model {
+    pub source: str = ""
+    pub hf_repo: str = ""
+    pub revision: str = ""
+    pub format: str = ""
+    pub served_name: str = ""
+    pub max_seq_len: u64 = 0
+    pub download_gb: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct Hardware {
+    pub arch: Vec<str>
+    pub gpus: u64 = 1
+    pub min_vram_gib_per_gpu: f64 = 0.0
+    pub min_ram_gib: f64 = 0.0
+    pub rocm_min: str = ""
+    pub topology: str = ""
+    pub tested_gpus: Vec<str>
+}
+
+@derive(std.Json)
+pub struct EnginePin {
+    pub name: str = ""
+    pub repo: str = ""
+    pub git_ref: str = ""
+    pub commit: str = ""
+}
+
+@derive(std.Json)
+pub struct DockerRuntime {
+    pub image: str = ""
+    pub digest: str = ""
+    pub shm_size: str = "16g"
+    pub device_access: str = "auto"
+    pub pull: bool = true
+}
+
+@derive(std.Json)
+pub struct BareRuntime {
+    pub command: Vec<str>
+    pub entrypoint: str = ""
+    pub backend: str = ""
+    pub requires_venv: bool = false
+}
+
+@derive(std.Json)
+pub struct Runtime {
+    pub default_mode: str = ""
+    pub docker: Option<DockerRuntime> = .None
+    pub bare: Option<BareRuntime> = .None
+}
+
+@derive(std.Json)
+pub struct InputSpec {
+    pub description: str = ""
+    pub required: bool = false
+    pub is_path: bool = false
+    pub default_val: str = ""
+}
+
+@derive(std.Json)
+pub struct VariantSpec {
+    pub description: str = ""
+    pub env: Map<str, str>
+    pub args: Map<str, str>
+}
+
+@derive(std.Json)
+pub struct PerfHeadline {
+    pub decode_c1_tok_s: f64 = 0.0
+    pub peak_agg_tok_s: f64 = 0.0
+    pub prefill_tok_s: f64 = 0.0
+    pub power_cap_w: f64 = 0.0
+    pub vram_per_gpu_gib: f64 = 0.0
+    pub mode: str = ""
+    pub stage: str = ""
+    pub host_gpu: str = ""
+    pub receipt_count: u64 = 0
+}
+
+@derive(std.Json)
+pub struct ColdPrefillPoint {
+    pub tier: str = ""
+    pub prompt_tok: u64 = 0
+    pub eff_pf_tok_s: f64 = 0.0
+    pub ttft_s: f64 = 0.0
+    pub dec_tok_s: f64 = 0.0
+    pub needle: str = ""
+}
+
+@derive(std.Json)
+pub struct ReceiptGates {
+    pub loopback_only: Option<bool> = .None
+    pub clean_flags: Option<bool> = .None
+    pub kfd_evicted_ms_delta: Option<i64> = .None
+    pub cached_tokens_cold: Option<i64> = .None
+    pub zero_rocm_maps: Option<bool> = .None
+    pub zero_nans: Option<bool> = .None
+    pub needle_all_pass: Option<bool> = .None
+}
+
+@derive(std.Json)
+pub struct Receipt {
+    pub date: str = ""
+    pub stage: str = ""
+    pub mode: str = ""
+    pub engine_commit: str = ""
+    pub image_digest: str = ""
+    pub power_cap_w: f64 = 0.0
+    pub max_seqs: u64 = 0
+    pub max_seq_len: u64 = 0
+    pub kv_dtype: str = ""
+    pub speculator: str = ""
+    pub host: str = ""
+    pub gpu: str = ""
+    pub arch: str = ""
+    pub gpus: u64 = 0
+    pub gates: ReceiptGates
+    pub cold_prefill: Vec<ColdPrefillPoint>
+    pub math512_dec_tok_s: f64 = 0.0
+    pub code512_dec_tok_s: f64 = 0.0
+    pub concurrent_c4_agg_tok_s: f64 = 0.0
+    pub has_concurrent_c4: bool = false
+    pub has_mixed: bool = false
+    pub mixed_stalls_250ms: Option<i64> = .None
+    pub notes: str = ""
+}
+
+@derive(std.Json)
+pub struct Recipe {
+    pub id: str
+    pub source: str = ""
+    pub schema: u64 = 2
+    pub name: str = ""
+    pub description: str = ""
+    pub status: str = "reference"
+    pub extends: Vec<str>
+    pub engine: str = ""
+    pub model: Model
+    pub hardware: Hardware
+    pub engine_pin: EnginePin
+    pub runtime: Runtime
+    pub inputs: Map<str, InputSpec>
+    pub variants: Map<str, VariantSpec>
+    pub env: Map<str, str>
+    pub args: Map<str, str>
+    pub receipts: Vec<Receipt>
+    pub fragment: bool = false
+}
+
+@derive(std.Json)
+pub struct Fit {
+    pub status: str
+    pub reasons: Vec<str>
+    pub modes: Vec<str>
+}
+
+@derive(std.Json)
+pub struct ListEntry {
+    pub id: str
+    pub name: str
+    pub description: str = ""
+    pub status: str
+    pub schema: u64
+    pub engine: str
+    pub model: str
+    pub gpus: u64
+    pub arch: Vec<str>
+    pub max_seq_len: u64 = 0
+    pub context_tier: str = ""
+    pub variants: Vec<str>
+    pub engine_commit: str = ""
+    pub image_digest: str = ""
+    pub perf: Option<PerfHeadline> = .None
+    pub modes: Vec<str>
+    pub fit: Fit
+    pub source: str
+}
+
+@derive(std.Json)
+pub struct LoadError {
+    pub source: str
+    pub error: str
+}
+
+@derive(std.Json)
+pub struct Listing {
+    pub recipes: Vec<ListEntry>
+    pub errors: Vec<LoadError>
+}
+
+@derive(std.Json)
+pub struct Plan {
+    pub recipe: str
+    pub name: str
+    pub mode: str
+    pub engine: str
+    pub variant: str = ""
+    pub engine_commit: str = ""
+    pub image: str = ""
+    pub image_digest: str = ""
+    pub model: str
+    pub port: u64 = 8000
+    pub env: Map<str, str>
+    pub args: Vec<str>
+    pub command: Vec<str>
+    pub warnings: Vec<str>
+}
+
+pub struct PlanOptions {
+    pub mode: str = ""
+    pub name: str = ""
+    pub variant: str = ""
+    pub use_latest_tag: bool = false
+    pub sets: Vec<str>
+    pub gpus: Vec<bernie.machine.Gpu>
+    pub has_gpu_data: bool = false
+}
+
+@derive(std.Json)
+pub struct SyncStatus {
+    pub active: bool = false
+    pub source: str = ""
+    pub default_source: str = ""
+    pub synced_at: str = ""
+    pub sha256: str = ""
+    pub etag: str = ""
+    pub not_modified: bool = false
+    pub recipe_count: u64 = 0
+    pub engines: Vec<str>
+    pub errors: Vec<str>
+}
+
+/// Returns an empty `ReceiptGates` value.
+pub fn empty_gates() -> ReceiptGates {
+    ReceiptGates {}
+}
+
+/// Returns an empty `Recipe` with initialized collections.
+pub fn empty_recipe(id: str) -> Recipe {
+    Recipe {
+        id: id.clone(),
+        model: Model {},
+        hardware: Hardware { arch: [], tested_gpus: [] },
+        engine_pin: EnginePin {},
+        runtime: Runtime {},
+        inputs: Map.new(),
+        variants: Map.new(),
+        env: Map.new(),
+        args: Map.new(),
+        extends: [],
+        receipts: [],
+    }
+}
+
+/// Normalizes community engine names (`vllm-rdna` -> `vllm`, `llama-cpp` -> `llama.cpp`).
+pub fn normalize_engine_name(name: str) -> str {
+    match name {
+        "vllm-rdna" => "vllm",
+        "llama-cpp" => "llama.cpp",
+        _ => name.clone(),
+    }
+}
+
+/// Maps normalized engine names back to schema-2 YAML names.
+pub fn v2_engine_name(name: str) -> str {
+    if name == "vllm" { "vllm-rdna" } else { name.clone() }
+}
+
+/// Returns the display tier for a context length.
+pub fn context_tier(max_seq_len: u64) -> str {
+    if max_seq_len >= 262144 {
+        "262K+"
+    } else if max_seq_len >= 204800 {
+        "200K"
+    } else if max_seq_len >= 131072 {
+        "128K"
+    } else if max_seq_len >= 65536 {
+        "64K"
+    } else {
+        ""
+    }
+}
+
+/// Returns the effective `max_seq_len` from `model.max_seq_len` or `args["max-model-len"]`.
+pub fn recipe_max_seq_len(r: Recipe) -> u64 {
+    if r.model.max_seq_len > 0 {
+        return r.model.max_seq_len
+    }
+    let .Some(raw) = r.args.get_view_str("max-model-len") else { return 0 }
+    std.num.parse_u64(raw.to_owned().trim()) ?? 0
+}
+
+/// Returns the launch modes a recipe supports (`host` always; `container` when docker image is set).
+pub fn recipe_modes(r: Recipe) -> Vec<str> {
+    let modes: Vec<str> = [MODE_HOST]
+    if r.runtime.docker is .Some(dk) {
+        if !dk.image.is_empty() {
+            modes.push(MODE_CONTAINER.clone())
+        }
+    }
+    modes
+}
+
+/// Builds a concise headline from the first Stage B receipt, falling back to the first receipt.
+pub fn extract_perf_headline(receipts: [Receipt]) -> Option<PerfHeadline> {
+    if receipts.len() == 0 {
+        return .None
+    }
+    let chosen: u64 = 0
+    for i in 0..receipts.len() {
+        if receipts[i].stage == "B" {
+            chosen = i
+            break
+        }
+    }
+    let rc = receipts[chosen]
+    let decode = if rc.math512_dec_tok_s > 0.0 {
+        rc.math512_dec_tok_s
+    } else {
+        rc.code512_dec_tok_s
+    }
+    let prefill: f64 = if rc.cold_prefill.len() > 0 {
+        rc.cold_prefill[0].eff_pf_tok_s
+    } else {
+        0.0
+    }
+    .Some(PerfHeadline {
+        decode_c1_tok_s: decode,
+        peak_agg_tok_s: rc.concurrent_c4_agg_tok_s,
+        prefill_tok_s: prefill,
+        power_cap_w: rc.power_cap_w,
+        vram_per_gpu_gib: 0.0,
+        mode: rc.mode.clone(),
+        stage: rc.stage.clone(),
+        host_gpu: rc.gpu.clone(),
+        receipt_count: receipts.len(),
+    })
+}
+
+/// Strips any mutable `:tag` (preserving registry `host:port/repo`) and existing `@digest`,
+/// then appends `@digest` (prepending `sha256:` if no algorithm prefix is present).
+pub fn pinned_image(image: str, digest: str) -> str {
+    if image.is_empty() || digest.is_empty() {
+        return image.clone()
+    }
+    let base: str = image.clone()
+    let at_pos = base.find("@") catch { NotFound {} => base.len() }
+    if at_pos < base.len() {
+        base = base[0..at_pos].clone()
+    }
+    let last_slash: i64 = -1
+    let last_colon: i64 = -1
+    for i in 0..base.len() {
+        let b = base.byte(i)
+        if b == '/' { last_slash = i.to_i64() }
+        if b == ':' { last_colon = i.to_i64() }
+    }
+    if last_colon > last_slash {
+        base = base[0..last_colon.to_u64()].clone()
+    }
+    let d: str = if digest.contains(":") {
+        digest.clone()
+    } else {
+        "sha256:$digest"
+    }
+    "$base@$d"
+}
+
+pub fn sorted_str_keys(m: Map<str, str>) -> Vec<str> {
+    let ks = m.keys()
+    ks.sort()
+    ks
+}
+
+pub fn sorted_input_keys(m: Map<str, InputSpec>) -> Vec<str> {
+    let ks = m.keys()
+    ks.sort()
+    ks
+}
+
+pub fn sorted_variant_keys(m: Map<str, VariantSpec>) -> Vec<str> {
+    let ks = m.keys()
+    ks.sort()
+    ks
+}
+
+pub fn clone_vec_str(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        out.push(xs[i].clone())
+    }
+    out
+}
+
+pub fn clone_map_str(m: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.with_capacity(m.len())
+    let ks = m.keys()
+    for i in 0..ks.len() {
+        let k = ks[i]
+        if m.get_view_str(k) is .Some(v) {
+            out.insert(k.clone(), v.to_owned())
+        }
+    }
+    out
+}
+
+pub fn clone_model(m: Model) -> Model {
+    Model {
+        source: m.source.clone(),
+        hf_repo: m.hf_repo.clone(),
+        revision: m.revision.clone(),
+        format: m.format.clone(),
+        served_name: m.served_name.clone(),
+        max_seq_len: m.max_seq_len,
+        download_gb: m.download_gb,
+    }
+}
+
+pub fn clone_hardware(h: Hardware) -> Hardware {
+    Hardware {
+        arch: clone_vec_str(h.arch.view_of()),
+        gpus: h.gpus,
+        min_vram_gib_per_gpu: h.min_vram_gib_per_gpu,
+        min_ram_gib: h.min_ram_gib,
+        rocm_min: h.rocm_min.clone(),
+        topology: h.topology.clone(),
+        tested_gpus: clone_vec_str(h.tested_gpus.view_of()),
+    }
+}
+
+pub fn clone_engine_pin(p: EnginePin) -> EnginePin {
+    EnginePin {
+        name: p.name.clone(),
+        repo: p.repo.clone(),
+        git_ref: p.git_ref.clone(),
+        commit: p.commit.clone(),
+    }
+}
+
+pub fn clone_docker(d: DockerRuntime) -> DockerRuntime {
+    DockerRuntime {
+        image: d.image.clone(),
+        digest: d.digest.clone(),
+        shm_size: d.shm_size.clone(),
+        device_access: d.device_access.clone(),
+        pull: d.pull,
+    }
+}
+
+pub fn clone_bare(b: BareRuntime) -> BareRuntime {
+    BareRuntime {
+        command: clone_vec_str(b.command.view_of()),
+        entrypoint: b.entrypoint.clone(),
+        backend: b.backend.clone(),
+        requires_venv: b.requires_venv,
+    }
+}
+
+pub fn clone_runtime(rt: Runtime) -> Runtime {
+    let dk: Option<DockerRuntime> = match rt.docker {
+        .Some(d) => .Some(clone_docker(d)),
+        .None => .None,
+    }
+    let br: Option<BareRuntime> = match rt.bare {
+        .Some(b) => .Some(clone_bare(b)),
+        .None => .None,
+    }
+    Runtime {
+        default_mode: rt.default_mode.clone(),
+        docker: dk,
+        bare: br,
+    }
+}
+
+priv fn clone_inputs(m: Map<str, InputSpec>) -> Map<str, InputSpec> {
+    let out: Map<str, InputSpec> = Map.with_capacity(m.len())
+    let ks = m.keys()
+    for i in 0..ks.len() {
+        let k = ks[i]
+        if m.get_view_str(k) is .Some(v) {
+            out.insert(k.clone(), InputSpec {
+                description: v.description.clone(),
+                required: v.required,
+                is_path: v.is_path,
+                default_val: v.default_val.clone(),
+            })
+        }
+    }
+    out
+}
+
+priv fn clone_variants(m: Map<str, VariantSpec>) -> Map<str, VariantSpec> {
+    let out: Map<str, VariantSpec> = Map.with_capacity(m.len())
+    let ks = m.keys()
+    for i in 0..ks.len() {
+        let k = ks[i]
+        if m.get_view_str(k) is .Some(v) {
+            out.insert(k.clone(), VariantSpec {
+                description: v.description.clone(),
+                env: clone_map_str(v.env),
+                args: clone_map_str(v.args),
+            })
+        }
+    }
+    out
+}
+
+priv fn clone_cold_prefill(xs: [ColdPrefillPoint]) -> Vec<ColdPrefillPoint> {
+    let out: Vec<ColdPrefillPoint> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        let p = xs[i]
+        out.push(ColdPrefillPoint {
+            tier: p.tier.clone(),
+            prompt_tok: p.prompt_tok,
+            eff_pf_tok_s: p.eff_pf_tok_s,
+            ttft_s: p.ttft_s,
+            dec_tok_s: p.dec_tok_s,
+            needle: p.needle.clone(),
+        })
+    }
+    out
+}
+
+priv fn clone_receipts(xs: [Receipt]) -> Vec<Receipt> {
+    let out: Vec<Receipt> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        let rc = xs[i]
+        out.push(Receipt {
+            date: rc.date.clone(),
+            stage: rc.stage.clone(),
+            mode: rc.mode.clone(),
+            engine_commit: rc.engine_commit.clone(),
+            image_digest: rc.image_digest.clone(),
+            power_cap_w: rc.power_cap_w,
+            max_seqs: rc.max_seqs,
+            max_seq_len: rc.max_seq_len,
+            kv_dtype: rc.kv_dtype.clone(),
+            speculator: rc.speculator.clone(),
+            host: rc.host.clone(),
+            gpu: rc.gpu.clone(),
+            arch: rc.arch.clone(),
+            gpus: rc.gpus,
+            gates: ReceiptGates {
+                loopback_only: rc.gates.loopback_only,
+                clean_flags: rc.gates.clean_flags,
+                kfd_evicted_ms_delta: rc.gates.kfd_evicted_ms_delta,
+                cached_tokens_cold: rc.gates.cached_tokens_cold,
+                zero_rocm_maps: rc.gates.zero_rocm_maps,
+                zero_nans: rc.gates.zero_nans,
+                needle_all_pass: rc.gates.needle_all_pass,
+            },
+            cold_prefill: clone_cold_prefill(rc.cold_prefill.view_of()),
+            math512_dec_tok_s: rc.math512_dec_tok_s,
+            code512_dec_tok_s: rc.code512_dec_tok_s,
+            concurrent_c4_agg_tok_s: rc.concurrent_c4_agg_tok_s,
+            has_concurrent_c4: rc.has_concurrent_c4,
+            has_mixed: rc.has_mixed,
+            mixed_stalls_250ms: rc.mixed_stalls_250ms,
+            notes: rc.notes.clone(),
+        })
+    }
+    out
+}
+
+pub fn clone_recipe(r: Recipe) -> Recipe {
+    Recipe {
+        id: r.id.clone(),
+        source: r.source.clone(),
+        schema: r.schema,
+        name: r.name.clone(),
+        description: r.description.clone(),
+        status: r.status.clone(),
+        extends: clone_vec_str(r.extends.view_of()),
+        engine: r.engine.clone(),
+        model: clone_model(r.model),
+        hardware: clone_hardware(r.hardware),
+        engine_pin: clone_engine_pin(r.engine_pin),
+        runtime: clone_runtime(r.runtime),
+        inputs: clone_inputs(r.inputs),
+        variants: clone_variants(r.variants),
+        env: clone_map_str(r.env),
+        args: clone_map_str(r.args),
+        receipts: clone_receipts(r.receipts.view_of()),
+        fragment: r.fragment,
+    }
+}
+
+pub fn gib_bytes() -> f64 { GIB }

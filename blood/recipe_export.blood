@@ -1,0 +1,443 @@
+/// Exporters for schema-2 YAML recipes and legacy community `.env` + sidecar bundles.
+namespace bernie.recipe
+
+/// Returns a copy of `env` with sensitive keys and secret-bearing values removed.
+pub fn scrub_env(env: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let ks = env.keys()
+    for i in 0..ks.len() {
+        let k = ks[i]
+        if bernie.support.redact.is_sensitive_key(k) {
+            continue
+        }
+        if env.get_view_str(k) is .Some(v) {
+            let owned = v.to_owned()
+            if bernie.support.redact.is_sensitive_value(owned) {
+                continue
+            }
+            out.insert(k.clone(), owned)
+        }
+    }
+    out
+}
+
+priv fn yaml_quote(s: str) -> str {
+    let escaped = s.replace("\\", "\\\\")
+    escaped = escaped.replace("\"", "\\\"")
+    escaped = escaped.replace("\n", "\\n")
+    "\"$escaped\""
+}
+
+priv fn yaml_scalar(s: str) -> str {
+    if s == NULL_SENTINEL {
+        return "null"
+    }
+    if s.is_empty() {
+        return "\"\""
+    }
+    let low = std.text.ascii_lower_str(s)
+    if low == "true" || low == "false" || low == "null" || low == "~" {
+        return yaml_quote(s)
+    }
+    let needs_quote = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == ':' || b == '#' || b == '"' || b == '\'' || b == '\n' || b == '\r'
+            || b == '{' || b == '}' || b == '[' || b == ']' || b == ',' || b == '&'
+            || b == '*' || b == '!' || b == '|' || b == '>' || b == '%' || b == '@'
+            || b == '`' || b == '$' || b == ' ' || b == '\t' {
+            needs_quote = true
+            break
+        }
+    }
+    if needs_quote { yaml_quote(s) } else { s.clone() }
+}
+
+priv fn yaml_str_list(items: [str]) -> str {
+    let parts: Vec<str> = []
+    for i in 0..items.len() {
+        parts.push(yaml_scalar(items[i]))
+    }
+    "[${std.text.join(parts, ", ")}]"
+}
+
+priv fn push_kv_block(mut out: str, indent: str, m: Map<str, str>) {
+    let ks = sorted_str_keys(m)
+    for i in 0..ks.len() {
+        let k = ks[i]
+        if m.get_view_str(k) is .Some(v) {
+            let owned = v.to_owned()
+            let rendered = if owned == NULL_SENTINEL {
+                "null"
+            } else {
+                yaml_scalar(owned)
+            }
+            out.push("$indent$k: $rendered\n")
+        }
+    }
+}
+
+priv fn push_env_scalar(v: str) -> str {
+    if v == NULL_SENTINEL {
+        "null"
+    } else if v == "true" || v == "false" {
+        v.clone()
+    } else {
+        yaml_quote(v)
+    }
+}
+
+/// Renders a recipe as clean schema-2 YAML (including `model.download_gb` when set).
+pub fn export_v2_yaml(r: Recipe) -> str {
+    let out: str = "schema: 2\n"
+    if !r.id.is_empty() { out.push("id: ${yaml_scalar(r.id)}\n") }
+    if !r.name.is_empty() { out.push("name: ${yaml_quote(r.name)}\n") }
+    if !r.description.is_empty() { out.push("description: ${yaml_quote(r.description)}\n") }
+    if !r.status.is_empty() { out.push("status: ${yaml_scalar(r.status)}\n") }
+
+    if r.extends.len() > 0 {
+        out.push("extends: ${yaml_str_list(r.extends.view_of())}\n")
+    }
+
+    let has_model = !r.model.source.is_empty() || !r.model.hf_repo.is_empty()
+        || !r.model.revision.is_empty() || !r.model.format.is_empty()
+        || !r.model.served_name.is_empty() || r.model.max_seq_len > 0
+        || r.model.download_gb > 0.0
+    if has_model {
+        out.push("model:\n")
+        if !r.model.source.is_empty() { out.push("  source: ${yaml_scalar(r.model.source)}\n") }
+        if !r.model.hf_repo.is_empty() { out.push("  hf_repo: ${yaml_scalar(r.model.hf_repo)}\n") }
+        if !r.model.revision.is_empty() { out.push("  revision: ${yaml_scalar(r.model.revision)}\n") }
+        if !r.model.format.is_empty() { out.push("  format: ${yaml_scalar(r.model.format)}\n") }
+        if !r.model.served_name.is_empty() { out.push("  served_name: ${yaml_scalar(r.model.served_name)}\n") }
+        if r.model.max_seq_len > 0 { out.push("  max_seq_len: ${r.model.max_seq_len}\n") }
+        if r.model.download_gb > 0.0 { out.push("  download_gb: ${r.model.download_gb}\n") }
+    }
+
+    let has_hw = r.hardware.arch.len() > 0 || r.hardware.gpus > 0
+        || r.hardware.min_vram_gib_per_gpu > 0.0 || r.hardware.min_ram_gib > 0.0
+        || !r.hardware.rocm_min.is_empty() || !r.hardware.topology.is_empty()
+        || r.hardware.tested_gpus.len() > 0
+    if has_hw {
+        out.push("hardware:\n")
+        if r.hardware.arch.len() > 0 { out.push("  arch: ${yaml_str_list(r.hardware.arch.view_of())}\n") }
+        if r.hardware.gpus > 0 { out.push("  gpus: ${r.hardware.gpus}\n") }
+        if r.hardware.min_vram_gib_per_gpu > 0.0 { out.push("  min_vram_gib_per_gpu: ${r.hardware.min_vram_gib_per_gpu}\n") }
+        if r.hardware.min_ram_gib > 0.0 { out.push("  min_ram_gib: ${r.hardware.min_ram_gib}\n") }
+        if !r.hardware.rocm_min.is_empty() { out.push("  rocm_min: ${yaml_quote(r.hardware.rocm_min)}\n") }
+        if !r.hardware.topology.is_empty() { out.push("  topology: ${yaml_scalar(r.hardware.topology)}\n") }
+        if r.hardware.tested_gpus.len() > 0 { out.push("  tested_gpus: ${yaml_str_list(r.hardware.tested_gpus.view_of())}\n") }
+    }
+
+    let eng_name = if !r.engine_pin.name.is_empty() {
+        r.engine_pin.name.clone()
+    } else {
+        v2_engine_name(r.engine)
+    }
+    if !eng_name.is_empty() || !r.engine_pin.commit.is_empty() || !r.engine_pin.repo.is_empty() {
+        out.push("engine:\n")
+        if !eng_name.is_empty() { out.push("  name: ${yaml_scalar(eng_name)}\n") }
+        if !r.engine_pin.repo.is_empty() { out.push("  repo: ${yaml_scalar(r.engine_pin.repo)}\n") }
+        if !r.engine_pin.git_ref.is_empty() { out.push("  ref: ${yaml_scalar(r.engine_pin.git_ref)}\n") }
+        if !r.engine_pin.commit.is_empty() { out.push("  commit: ${yaml_scalar(r.engine_pin.commit)}\n") }
+    }
+
+    let has_rt = r.runtime.docker is .Some(_) || r.runtime.bare is .Some(_) || !r.runtime.default_mode.is_empty()
+    if has_rt {
+        out.push("runtime:\n")
+        if !r.runtime.default_mode.is_empty() {
+            out.push("  default_mode: ${yaml_scalar(r.runtime.default_mode)}\n")
+        }
+        if r.runtime.docker is .Some(dk) {
+            out.push("  docker:\n")
+            if !dk.image.is_empty() { out.push("    image: ${yaml_scalar(dk.image)}\n") }
+            if !dk.digest.is_empty() { out.push("    digest: ${yaml_scalar(dk.digest)}\n") }
+            if !dk.shm_size.is_empty() { out.push("    shm_size: ${yaml_scalar(dk.shm_size)}\n") }
+            if !dk.device_access.is_empty() { out.push("    device_access: ${yaml_scalar(dk.device_access)}\n") }
+            out.push("    pull: ${dk.pull}\n")
+        }
+        if r.runtime.bare is .Some(br) {
+            out.push("  bare:\n")
+            if br.command.len() > 0 { out.push("    command: ${yaml_str_list(br.command.view_of())}\n") }
+            if !br.entrypoint.is_empty() { out.push("    entrypoint: ${yaml_scalar(br.entrypoint)}\n") }
+            if !br.backend.is_empty() { out.push("    backend: ${yaml_scalar(br.backend)}\n") }
+            if br.requires_venv { out.push("    requires_venv: true\n") }
+        }
+    }
+
+    if r.inputs.len() > 0 {
+        out.push("inputs:\n")
+        let iks = sorted_input_keys(r.inputs)
+        for i in 0..iks.len() {
+            let k = iks[i]
+            if r.inputs.get_view_str(k) is .Some(sp) {
+                out.push("  $k:\n")
+                if !sp.description.is_empty() { out.push("    description: ${yaml_quote(sp.description.clone())}\n") }
+                if sp.required { out.push("    required: true\n") }
+                if sp.is_path { out.push("    path: true\n") }
+                if !sp.default_val.is_empty() { out.push("    default: ${yaml_quote(sp.default_val.clone())}\n") }
+            }
+        }
+    }
+
+    if r.env.len() > 0 {
+        out.push("env:\n")
+        let eks = sorted_str_keys(r.env)
+        for i in 0..eks.len() {
+            let k = eks[i]
+            if r.env.get_view_str(k) is .Some(v) {
+                out.push("  $k: ${push_env_scalar(v.to_owned())}\n")
+            }
+        }
+    }
+
+    if r.args.len() > 0 {
+        out.push("args:\n")
+        push_kv_block(mut out, "  ", r.args)
+    }
+
+    if r.variants.len() > 0 {
+        out.push("variants:\n")
+        let vks = sorted_variant_keys(r.variants)
+        for i in 0..vks.len() {
+            let k = vks[i]
+            if r.variants.get_view_str(k) is .Some(vs) {
+                out.push("  $k:\n")
+                if !vs.description.is_empty() {
+                    out.push("    description: ${yaml_quote(vs.description.clone())}\n")
+                }
+                if vs.env.len() > 0 {
+                    out.push("    env:\n")
+                    let veks = sorted_str_keys(vs.env)
+                    for j in 0..veks.len() {
+                        let vk = veks[j]
+                        if vs.env.get_view_str(vk) is .Some(vv) {
+                            out.push("      $vk: ${push_env_scalar(vv.to_owned())}\n")
+                        }
+                    }
+                }
+                if vs.args.len() > 0 {
+                    out.push("    args:\n")
+                    push_kv_block(mut out, "      ", vs.args)
+                }
+            }
+        }
+    }
+
+    if r.receipts.len() > 0 {
+        out.push("receipts:\n")
+        for i in 0..r.receipts.len() {
+            let rc = r.receipts[i]
+            out.push("  - stage: ${yaml_quote(rc.stage)}\n")
+            if !rc.date.is_empty() { out.push("    date: ${yaml_quote(rc.date)}\n") }
+            if !rc.mode.is_empty() { out.push("    mode: ${yaml_scalar(rc.mode)}\n") }
+            if !rc.engine_commit.is_empty() { out.push("    engine_commit: ${yaml_scalar(rc.engine_commit)}\n") }
+            if !rc.image_digest.is_empty() { out.push("    image_digest: ${yaml_scalar(rc.image_digest)}\n") }
+            if rc.power_cap_w > 0.0 || rc.max_seqs > 0 || !rc.gpu.is_empty() {
+                out.push("    envelope:\n")
+                if rc.power_cap_w > 0.0 { out.push("      power_cap_w: ${rc.power_cap_w}\n") }
+                if rc.max_seqs > 0 { out.push("      max_seqs: ${rc.max_seqs}\n") }
+                if !rc.gpu.is_empty() { out.push("      gpu: ${yaml_quote(rc.gpu)}\n") }
+                if !rc.arch.is_empty() { out.push("      arch: ${yaml_scalar(rc.arch)}\n") }
+                if rc.gpus > 0 { out.push("      gpus: ${rc.gpus}\n") }
+                if !rc.kv_dtype.is_empty() { out.push("      kv_dtype: ${yaml_scalar(rc.kv_dtype)}\n") }
+                if !rc.speculator.is_empty() { out.push("      speculator: ${yaml_scalar(rc.speculator)}\n") }
+            }
+            if rc.gates.kfd_evicted_ms_delta is .Some(_) || rc.gates.zero_nans is .Some(_)
+                || rc.gates.needle_all_pass is .Some(_) || rc.gates.cached_tokens_cold is .Some(_) {
+                out.push("    gates:\n")
+                if rc.gates.kfd_evicted_ms_delta is .Some(v) { out.push("      kfd_evicted_ms_delta: $v\n") }
+                if rc.gates.cached_tokens_cold is .Some(v) { out.push("      cached_tokens_cold: $v\n") }
+                if rc.gates.zero_nans is .Some(v) { out.push("      zero_nans: $v\n") }
+                if rc.gates.needle_all_pass is .Some(v) { out.push("      needle_all_pass: $v\n") }
+            }
+            if rc.cold_prefill.len() > 0 {
+                out.push("    cold_prefill:\n")
+                for j in 0..rc.cold_prefill.len() {
+                    let cp = rc.cold_prefill[j]
+                    out.push("      - prompt_tok: ${cp.prompt_tok}\n")
+                    if !cp.tier.is_empty() { out.push("        tier: ${yaml_scalar(cp.tier)}\n") }
+                    if cp.eff_pf_tok_s > 0.0 { out.push("        eff_pf_tok_s: ${cp.eff_pf_tok_s}\n") }
+                    if !cp.needle.is_empty() { out.push("        needle: ${yaml_scalar(cp.needle)}\n") }
+                }
+            }
+            if rc.math512_dec_tok_s > 0.0 || rc.code512_dec_tok_s > 0.0 {
+                out.push("    decode_c1:\n")
+                if rc.math512_dec_tok_s > 0.0 { out.push("      math512: { dec_tok_s: ${rc.math512_dec_tok_s} }\n") }
+                if rc.code512_dec_tok_s > 0.0 { out.push("      code512: { dec_tok_s: ${rc.code512_dec_tok_s} }\n") }
+            }
+            if rc.has_concurrent_c4 {
+                out.push("    concurrent:\n      - { c: 4, agg_tok_s: ${rc.concurrent_c4_agg_tok_s} }\n")
+            }
+            if rc.has_mixed {
+                if rc.mixed_stalls_250ms is .Some(st) {
+                    out.push("    mixed: { stalls_250ms: $st }\n")
+                }
+            }
+            if !rc.notes.is_empty() { out.push("    notes: ${yaml_quote(rc.notes)}\n") }
+        }
+    }
+    out
+}
+
+priv fn gpu_index_csv(n: u64, sep: str) -> str {
+    let count = if n > 0 { n } else { 1 }
+    let parts: Vec<str> = []
+    for i in 0..count {
+        parts.push("$i")
+    }
+    std.text.join(parts, sep)
+}
+
+/// Exports a recipe as an `opengfx1030/recipes` `.env` file plus its sibling
+/// `.yaml` (`vllm`/`radiance`) or `.args` (`hix2`) sidecar.
+pub fn export_env_bundle(r: Recipe) -> (str, str, str) {
+    let env: str = ""
+    let side: str = ""
+    if !r.name.is_empty() {
+        env.push("# ${r.name.replace("\n", " ")}\n")
+    }
+    if !r.description.is_empty() {
+        env.push("# ${r.description.replace("\n", " ")}\n")
+    }
+    let host = r.args.lookup_str("host") ?? "127.0.0.1"
+    let port = r.args.lookup_str("port") ?? "$DEFAULT_PORT"
+    let tp = r.args.lookup_str("tensor-parallel-size") ?? "${if r.hardware.gpus > 0 { r.hardware.gpus } else { 1 }}"
+    let served = r.model.served_name
+    let skip: Map<str, bool> = Map.new()
+
+    match r.engine {
+        "hix2" => {
+            let gpus = r.args.lookup_str("gpus") ?? gpu_index_csv(r.hardware.gpus, ",")
+            env.push("HOST=$host\nPORT=$port\nGPUS=$gpus\n")
+            let eks = sorted_str_keys(r.env)
+            for i in 0..eks.len() {
+                let k = eks[i]
+                if r.env.get_view_str(k) is .Some(v) {
+                    let owned = v.to_owned()
+                    if owned != NULL_SENTINEL { env.push("$k=$owned\n") }
+                }
+            }
+            let sub: str = "serve"
+            if r.runtime.bare is .Some(br) {
+                if br.command.len() >= 2 && !br.command[1].is_empty() {
+                    sub = br.command[1].clone()
+                }
+            }
+            let src = if r.model.source.is_empty() { "$${MODEL}" } else { r.model.source }
+            side.push("$sub\n--model\n$src\n--host\n$${HOST}\n--port\n$${PORT}\n--gpus\n$${GPUS}\n")
+            if !served.is_empty() {
+                side.push("--served-model-name\n$served\n")
+            }
+            let aks = sorted_str_keys(r.args)
+            for i in 0..aks.len() {
+                let k = aks[i]
+                if k == "model" || k == "host" || k == "port" || k == "gpus" || k == "served-model-name" {
+                    continue
+                }
+                if r.args.get_view_str(k) is .Some(v) {
+                    let owned = v.to_owned()
+                    if owned == NULL_SENTINEL || owned == "false" { continue }
+                    side.push("--$k\n")
+                    if owned != "true" { side.push("$owned\n") }
+                }
+            }
+            (env, ".args", side)
+        }
+        "radiance" => {
+            let sname = if served.is_empty() { "model" } else { served }
+            let cards = r.args.lookup_str("cards") ?? ""
+            if cards.trim().is_empty() {
+                let tp_n = std.num.parse_u64(tp.trim()) ?? r.hardware.gpus
+                let n = if tp_n > r.hardware.gpus { tp_n } else { r.hardware.gpus }
+                cards = gpu_index_csv(n, ", ")
+            }
+            env.push("SERVED_NAME=$sname\nHOST=$host\nPORT=$port\nTP=$tp\nCARDS=$cards\n")
+            let eks = sorted_str_keys(r.env)
+            for i in 0..eks.len() {
+                let k = eks[i]
+                if r.env.get_view_str(k) is .Some(v) {
+                    let owned = v.to_owned()
+                    if owned != NULL_SENTINEL { env.push("$k=$owned\n") }
+                }
+            }
+            side.push("server:\n  host: \"$${HOST}\"\n  port: $${PORT}\ncards: [$${CARDS}]\nmodels:\n  $${SERVED_NAME}:\n    model: \"$${MODEL}\"\n    tp: $${TP}\n")
+            let aks = sorted_str_keys(r.args)
+            for i in 0..aks.len() {
+                let k = aks[i]
+                if k == "host" || k == "port" || k == "cards" || k == "tensor-parallel-size" || k == "model" || k == "served-model-name" {
+                    continue
+                }
+                if r.args.get_view_str(k) is .Some(v) {
+                    let owned = v.to_owned()
+                    if owned != NULL_SENTINEL { side.push("    $k: ${yaml_scalar(owned)}\n") }
+                }
+            }
+            (env, ".yaml", side)
+        }
+        _ => {
+            if !served.is_empty() { env.push("SERVED_NAME=$served\n") }
+            let pp = r.args.lookup_str("pipeline-parallel-size") ?? "1"
+            env.push("HOST=$host\nPORT=$port\nTP=$tp\nPP=$pp\n")
+            if r.runtime.bare is .Some(br) {
+                if br.entrypoint == "cli" || br.entrypoint == "api" {
+                    env.push("SERVE_ENTRY=${br.entrypoint}\n")
+                }
+            }
+            if (r.env.lookup_str("VLLM_TUNED_CONFIG_FOLDER") ?? "") == IMAGE_TUNED_MOE {
+                env.push("TUNED_CONFIG=1\n")
+                skip.insert("VLLM_TUNED_CONFIG_FOLDER", true)
+            }
+            if r.env.get_view_str("VLLM_PP_LAYER_PARTITION") is .Some(pp_part) {
+                if !pp_part.is_empty() {
+                    env.push("PP_PARTITION=${pp_part.to_owned()}\n")
+                    skip.insert("VLLM_PP_LAYER_PARTITION", true)
+                }
+            }
+            if (r.env.lookup_str("VLLM_USE_RUST_FRONTEND") ?? "") == "1" {
+                env.push("RUST_FRONTEND=1\n")
+                skip.insert("VLLM_USE_RUST_FRONTEND", true)
+            }
+            let req_inputs: Vec<str> = []
+            let iks = sorted_input_keys(r.inputs)
+            for i in 0..iks.len() {
+                let k = iks[i]
+                if k == "MODEL" { continue }
+                if r.inputs.get_view_str(k) is .Some(sp) {
+                    if sp.required { req_inputs.push(k.clone()) }
+                }
+            }
+            if req_inputs.len() > 0 {
+                env.push("REQUIRED_VARS=${std.text.join(req_inputs, " ")}\n")
+            }
+            let eks = sorted_str_keys(r.env)
+            for i in 0..eks.len() {
+                let k = eks[i]
+                if skip.contains_str(k) { continue }
+                if r.env.get_view_str(k) is .Some(v) {
+                    let owned = v.to_owned()
+                    if owned != NULL_SENTINEL { env.push("$k=$owned\n") }
+                }
+            }
+            if !served.is_empty() {
+                side.push("served-model-name: \"$${SERVED_NAME}\"\n")
+            }
+            side.push("host: \"$${HOST}\"\nport: $${PORT}\ntensor-parallel-size: $${TP}\n")
+            if r.args.contains_str("pipeline-parallel-size") {
+                side.push("pipeline-parallel-size: $${PP}\n")
+            }
+            let aks = sorted_str_keys(r.args)
+            for i in 0..aks.len() {
+                let k = aks[i]
+                if k == "host" || k == "port" || k == "tensor-parallel-size" || k == "pipeline-parallel-size" || k == "served-model-name" || k == "model" {
+                    continue
+                }
+                if r.args.get_view_str(k) is .Some(v) {
+                    let owned = v.to_owned()
+                    if owned != NULL_SENTINEL { side.push("$k: ${yaml_scalar(owned)}\n") }
+                }
+            }
+            (env, ".yaml", side)
+        }
+    }
+}

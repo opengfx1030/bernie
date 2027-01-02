@@ -1,0 +1,139 @@
+// Unit tests for bernie.mcp JSON-RPC 2.0 server dispatcher.
+
+namespace bernie.mcp.tests
+
+test "mcp initialize ping and notifications" {
+    provide { std.sys.Env.Empty, std.sys.MemFs(), std.sys.Process.Test } {
+        let init_resp: str = bernie.mcp.handle_jsonrpc(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}",
+            "/fake",
+        )
+        assert init_resp.contains("\"id\":1")
+        assert init_resp.contains("\"protocolVersion\":\"2025-03-26\"")
+        assert init_resp.contains("\"tools\":{}")
+        assert init_resp.contains("\"name\":\"bernie-blood\"")
+        assert init_resp.contains("\"version\":\"0.1.0\"")
+
+        let ping_resp: str = bernie.mcp.handle_jsonrpc(
+            "{\"jsonrpc\":\"2.0\",\"id\":\"p-1\",\"method\":\"ping\"}",
+            "/fake",
+        )
+        assert ping_resp == "{\"jsonrpc\":\"2.0\",\"id\":\"p-1\",\"result\":{}}"
+
+        let notif_resp: str = bernie.mcp.handle_jsonrpc(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+            "/fake",
+        )
+        assert notif_resp.is_empty()
+    }
+}
+
+test "mcp tools_list exposes read-only catalog" {
+    provide { std.sys.Env.Empty, std.sys.MemFs(), std.sys.Process.Test } {
+        let resp: str = bernie.mcp.handle_jsonrpc(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}",
+            "/fake",
+        )
+        assert resp.contains("\"id\":2")
+        assert resp.contains("\"name\":\"hw\"")
+        assert resp.contains("\"name\":\"topo\"")
+        assert resp.contains("\"name\":\"doctor\"")
+        assert resp.contains("\"name\":\"discover\"")
+        assert resp.contains("\"name\":\"recipe_list\"")
+        assert resp.contains("\"name\":\"recipe_plan\"")
+    }
+}
+
+test "mcp tools_call dispatches read-only tools" {
+    provide { std.sys.Env.Empty, std.sys.MemFs(), std.sys.Process.Test } {
+        let hw_resp: str = bernie.mcp.handle_jsonrpc(
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"hw\",\"arguments\":{}}}",
+            "/fake",
+        )
+        assert hw_resp.contains("\"id\":10")
+        assert hw_resp.contains("\"type\":\"text\"")
+        assert hw_resp.contains("host")
+        assert hw_resp.contains("gpus")
+
+        let doc_resp: str = bernie.mcp.handle_jsonrpc(
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"doctor\",\"arguments\":{\"venv\":\"\"}}}",
+            "/fake",
+        )
+        assert doc_resp.contains("\"id\":11")
+        assert doc_resp.contains("\"type\":\"text\"")
+
+        let topo_resp: str = bernie.mcp.handle_jsonrpc(
+            "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"topo\"}}",
+            "/fake",
+        )
+        assert topo_resp.contains("\"id\":12")
+        assert topo_resp.contains("\"type\":\"text\"")
+
+        let disc_resp: str = bernie.mcp.handle_jsonrpc(
+            "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"discover\"}}",
+            "/fake",
+        )
+        assert disc_resp.contains("\"id\":13")
+        assert disc_resp.contains("\"type\":\"text\"")
+    }
+}
+
+test "mcp returns jsonrpc error codes" {
+    provide { std.sys.Env.Empty, std.sys.MemFs(), std.sys.Process.Test } {
+        let parse_err: str = bernie.mcp.handle_jsonrpc("{not-json", "/fake")
+        assert parse_err.contains("-32700")
+        assert parse_err.contains("\"id\":null")
+
+        let empty_err: str = bernie.mcp.handle_jsonrpc("   ", "/fake")
+        assert empty_err.contains("-32700")
+
+        let method_err: str = bernie.mcp.handle_jsonrpc(
+            "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"unknown/method\"}",
+            "/fake",
+        )
+        assert method_err.contains("-32601")
+        assert method_err.contains("\"id\":99")
+
+        let missing_params: str = bernie.mcp.handle_jsonrpc(
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\"}",
+            "/fake",
+        )
+        assert missing_params.contains("-32602")
+
+        let missing_name: str = bernie.mcp.handle_jsonrpc(
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"arguments\":{}}}",
+            "/fake",
+        )
+        assert missing_name.contains("-32602")
+
+        let unknown_tool: str = bernie.mcp.handle_jsonrpc(
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"rm_rf\",\"arguments\":{}}}",
+            "/fake",
+        )
+        assert unknown_tool.contains("-32602")
+
+        let missing_id: str = bernie.mcp.handle_jsonrpc(
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"recipe_plan\",\"arguments\":{}}}",
+            "/fake",
+        )
+        assert missing_id.contains("-32602")
+
+        let bad_id: str = bernie.mcp.handle_jsonrpc(
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"recipe_plan\",\"arguments\":{\"id\":\"../evil\"}}}",
+            "/fake",
+        )
+        assert bad_id.contains("-32602")
+
+        let non_obj_arr: str = bernie.mcp.handle_jsonrpc("[1,2,3]", "/fake")
+        assert non_obj_arr.contains("-32600")
+
+        let non_obj_null: str = bernie.mcp.handle_jsonrpc("null", "/fake")
+        assert non_obj_null.contains("-32600")
+
+        let unknown_notif: str = bernie.mcp.handle_jsonrpc(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/unknown\"}",
+            "/fake",
+        )
+        assert unknown_notif.is_empty()
+    }
+}

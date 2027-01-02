@@ -1,0 +1,804 @@
+// Embedded dashboard HTTP server, routing, auth, static-file safety, and SSE helpers.
+// Mirrors Go dashboard/server.go, dashboard/internal/auth/auth.go, and dashboard/internal/api/*.
+
+namespace bernie.dash
+
+/// Cookie holding the dashboard bearer token after `GET /?token=...`.
+pub const TOKEN_COOKIE_NAME: str = "bernie_token"
+
+/// Default loopback listen address for the dashboard.
+pub const DEFAULT_LISTEN: str = "127.0.0.1:7860"
+
+/// Parsed HTTP/1.1 request used by the raw request dispatcher and tests.
+pub struct HttpRequest {
+    pub method: str,
+    pub path: str,
+    pub query: str,
+    pub host: str,
+    pub authorization: str,
+    pub cookie: str,
+    pub x_bernie: str,
+    pub body: str,
+}
+
+/// Optional JSON body accepted by `POST /api/recipes/sync`.
+@derive(std.Json)
+priv struct SyncRequest {
+    pub source: str = "",
+}
+
+/// Constant-time token equality using SHA-256 digests and `std.crypto.ct_eq_fixed`.
+priv fn ct_eq_str(a: str, b: str) -> bool {
+    let ha = std.crypto.sha256(std.bytes.of_str(a).view_of())
+    let hb = std.crypto.sha256(std.bytes.of_str(b).view_of())
+    std.crypto.ct_eq_fixed(ha, hb)
+}
+
+/// Extracts the bearer token from an `Authorization` header (case-insensitive `Bearer ` prefix).
+priv fn extract_bearer_token(auth_header: str) -> str {
+    let trimmed: str = auth_header.trim()
+    if trimmed.len() <= 7 {
+        return ""
+    }
+    let prefix: str = std.text.lower(trimmed[0..7])
+    if prefix != "bearer " {
+        return ""
+    }
+    trimmed[7..trimmed.len()].trim().clone()
+}
+
+/// Extracts the `bernie_token` cookie value from a raw `Cookie` header.
+priv fn extract_cookie_token(cookie_header: str) -> str {
+    let parts: Vec<str> = cookie_header.split(";")
+    for i in 0..parts.len() {
+        let part: str = parts[i].trim()
+        let .Ok(eq_idx) = try part.find("=") else { continue }
+        let name: str = part[0..eq_idx].trim()
+        if name == TOKEN_COOKIE_NAME {
+            return part[eq_idx + 1..part.len()].trim().clone()
+        }
+    }
+    ""
+}
+
+/// Checks whether a dashboard request is authorized.
+/// When `token != ""`, compares Authorization Bearer, query token, and `bernie_token` cookie
+/// using constant-time-ish length+byte comparison.
+/// When `token == ""`, returns `true` (callers MUST also enforce loopback bind/Host).
+pub fn check_auth(token: str, auth_header: str, query_token: str, cookie_header: str) -> bool {
+    if token.is_empty() {
+        return true
+    }
+    let bearer: str = extract_bearer_token(auth_header)
+    let has_bearer: bool = !bearer.is_empty() && ct_eq_str(bearer, token)
+    let has_query: bool = !query_token.is_empty() && ct_eq_str(query_token, token)
+    let cookie_val: str = extract_cookie_token(cookie_header)
+    let has_cookie: bool = !cookie_val.is_empty() && ct_eq_str(cookie_val, token)
+    has_bearer || has_query || has_cookie
+}
+
+/// Returns the MIME content type for a static dashboard asset path.
+pub fn content_type_for(path: str) -> str {
+    let lower: str = std.text.lower(path)
+    if lower.ends_with(".html") {
+        "text/html; charset=utf-8"
+    } else if lower.ends_with(".js") {
+        "application/javascript; charset=utf-8"
+    } else if lower.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else if lower.ends_with(".svg") {
+        "image/svg+xml"
+    } else if lower.ends_with(".woff2") {
+        "font/woff2"
+    } else if lower.ends_with(".json") {
+        "application/json; charset=utf-8"
+    } else if lower.ends_with(".png") {
+        "image/png"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+/// Checks whether a raw string contains a NUL byte.
+priv fn contains_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0 {
+            return true
+        }
+    }
+    false
+}
+
+/// Resolves a request path safely inside `web_dir`.
+/// Rejects `..` segments, backslashes, NUL bytes, and encoded separators/traversal sequences.
+/// Maps `/` and empty path to `<web_dir>/index.html`.
+pub fn safe_static_path(web_dir: str, req_path: str) -> Option<str> {
+    if web_dir.is_empty() || contains_nul(web_dir) || contains_nul(req_path) {
+        return .None
+    }
+    if req_path.contains("\\") {
+        return .None
+    }
+    let lower: str = std.text.lower(req_path)
+    if lower.contains("%00") || lower.contains("%2f") || lower.contains("%5c") || lower.contains("%2e") {
+        return .None
+    }
+    let base: str = web_dir.trim().clone()
+    while base.len() > 1 && base.ends_with("/") {
+        base = base[0..base.len() - 1].clone()
+    }
+    let rel: str = req_path.clone()
+    while rel.starts_with("/") {
+        rel = rel[1..rel.len()].clone()
+    }
+    if rel.is_empty() {
+        return .Some("${base}/index.html")
+    }
+    let segments: Vec<str> = rel.split("/")
+    let clean: Vec<str> = []
+    for i in 0..segments.len() {
+        let seg: str = segments[i]
+        if seg.is_empty() {
+            continue
+        }
+        if seg == "." || seg == ".." {
+            return .None
+        }
+        clean.push(seg.clone())
+    }
+    if clean.is_empty() {
+        return .Some("${base}/index.html")
+    }
+    let joined: str = std.text.join(clean, "/")
+    .Some("${base}/${joined}")
+}
+
+/// Encodes an error message into a JSON object `{"error":"..."}`.
+priv fn json_error(msg: str) -> str {
+    let q: str = std.json.encode(msg)
+    "{\"error\":${q}}"
+}
+
+/// Formats an HTTP/1.1 reason phrase for common status codes.
+priv fn reason_phrase(status: u64) -> str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        303 => "See Other",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Payload Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        _ => "OK",
+    }
+}
+
+/// Sanitizes an SSE field value so CR/LF cannot inject new fields.
+priv fn sanitize_sse_field(s: str) -> str {
+    s.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+}
+
+/// Formats a complete HTTP/1.1 response with standard dashboard security headers.
+pub fn format_http_response(status: u64, content_type: str, body: str) -> str {
+    let reason: str = reason_phrase(status)
+    let len: u64 = body.len()
+    "HTTP/1.1 ${status} ${reason}\r\nContent-Type: ${content_type}\r\nContent-Length: ${len}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n${body}"
+}
+
+/// Converts a UTF-8 string into an owned `std.bytes.Bytes` buffer.
+priv fn str_to_bytes(s: str) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(s)
+    out
+}
+
+/// Formats an HTTP/1.1 response carrying binary bytes (for static assets like `.png`/`.woff2`).
+pub fn format_http_response_bytes(status: u64, content_type: str, body: [u8]) -> std.bytes.Bytes {
+    let reason: str = reason_phrase(status)
+    let len: u64 = body.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 ${status} ${reason}\r\nContent-Type: ${content_type}\r\nContent-Length: ${len}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n")
+    out.push_bytes(body)
+    out
+}
+
+/// Formats a `303 See Other` response setting the `HttpOnly; SameSite=Lax` auth cookie.
+priv fn format_cookie_redirect(token: str) -> str {
+    "HTTP/1.1 303 See Other\r\nLocation: /\r\nSet-Cookie: ${TOKEN_COOKIE_NAME}=${token}; Path=/; HttpOnly; SameSite=Lax\r\nContent-Length: 0\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n"
+}
+
+/// Formats an HTTP/1.1 SSE response (`GET /api/events`) carrying one named event snapshot.
+pub fn format_sse_response(event_name: str, data: str) -> str {
+    let safe_event: str = sanitize_sse_field(event_name)
+    let body: str = ""
+    if !safe_event.is_empty() {
+        body.push("event: ${safe_event}\n")
+    }
+    let lines: Vec<str> = data.split("\n")
+    for i in 0..lines.len() {
+        let line: str = lines[i].replace("\r", "")
+        body.push("data: ${line}\n")
+    }
+    body.push("\n")
+    let len: u64 = body.len()
+    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${len}\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n${body}"
+}
+
+/// Parses a single query parameter value (first occurrence) from a raw query string.
+priv fn query_get(query: str, target_key: str) -> str {
+    let at: u64 = 0
+    loop {
+        let param_opt: Option<std.url.Param> = try std.url.next_param(query, mut at)
+        let .Some(param) = param_opt else { break }
+        if param.key == target_key {
+            return param.value.clone()
+        }
+        continue
+    }
+    ""
+}
+
+/// Collects all occurrences of a repeated query parameter (e.g. `set=K=V`).
+priv fn query_get_all(query: str, target_key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    loop {
+        let param_opt: Option<std.url.Param> = try std.url.next_param(query, mut at)
+        let .Some(param) = param_opt else { break }
+        if param.key == target_key {
+            out.push(param.value.clone())
+        }
+        continue
+    }
+    out
+}
+
+/// Extracts `{id}` from `/api/recipes/{id}/plan`, rejecting empty or nested IDs.
+priv fn extract_recipe_plan_id(path: str) -> Option<str> {
+    let prefix: str = "/api/recipes/"
+    let suffix: str = "/plan"
+    if !path.starts_with(prefix) || !path.ends_with(suffix) {
+        return .None
+    }
+    if path.len() <= prefix.len() + suffix.len() {
+        return .None
+    }
+    let id: str = path[prefix.len()..path.len() - suffix.len()].clone()
+    if id.is_empty() || id.contains("/") || id.contains("\\") || id.contains("..") {
+        return .None
+    }
+    .Some(id)
+}
+
+// --- Wave 1A–1D adapters ---
+
+priv fn encode_hw_json(root: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let host = bernie.machine.probe_host(root)
+    let rocm = bernie.machine.probe_rocm(root)
+    let gpus = bernie.machine.list_gpus(root)
+    let host_j: str = std.json.encode(host)
+    let rocm_j: str = std.json.encode(rocm)
+    let gpus_j: str = std.json.encode(gpus)
+    "{\"host\":${host_j},\"rocm\":${rocm_j},\"gpus\":${gpus_j}}"
+}
+
+priv fn encode_status_json(root: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let host = bernie.machine.probe_host(root)
+    let gpus = bernie.machine.list_gpus(root)
+    let doc = bernie.doctor.run_doctor(root, "")
+    let servers = bernie.engines.discover_servers()
+    let host_j: str = std.json.encode(host)
+    let gpus_j: str = std.json.encode(gpus)
+    let doc_j: str = std.json.encode(doc)
+    let srv_j: str = std.json.encode(servers)
+    "{\"host\":${host_j},\"gpus\":${gpus_j},\"doctor\":${doc_j},\"servers\":${srv_j}}"
+}
+
+priv fn encode_telemetry_json(root: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let gpus = bernie.machine.list_gpus(root)
+    std.json.encode(bernie.machine.telemetry(root, gpus.view_of()))
+}
+
+priv fn find_recipe_by_id(recipes: [bernie.recipe.Recipe], id: str) -> Option<bernie.recipe.Recipe> {
+    for r in recipes {
+        if r.id == id {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+priv fn encode_recipe_plan_json(id: str, query: str, root: str) -> (u64, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let mode: str = query_get(query, "mode")
+    let variant: str = query_get(query, "variant")
+    let latest_raw: str = query_get(query, "latest")
+    let latest: bool = latest_raw == "1" || latest_raw == "true"
+    let sets: Vec<str> = query_get_all(query, "set")
+    let (recipes, _errs) = bernie.recipe.load_community_dir(bernie.recipe.sync_dir())
+    let .Some(r) = find_recipe_by_id(recipes.view_of(), id) else {
+        return (404, json_error("unknown recipe: ${id}"))
+    }
+    let gpus = bernie.machine.list_gpus(root)
+    let opts = bernie.recipe.PlanOptions {
+        mode: mode,
+        name: id.clone(),
+        variant: variant,
+        use_latest_tag: latest,
+        sets: sets,
+        gpus: gpus.clone(),
+        has_gpu_data: !gpus.is_empty(),
+    }
+    match bernie.recipe.build_plan(r, opts) {
+        .Ok(plan) => (200, std.json.encode(bernie.recipe.redact_plan(plan))),
+        .Err(msg) => (400, json_error(msg)),
+    }
+}
+
+/// Dispatches dashboard `GET /api/...` routes. Returns `(status_code, json_body)`.
+pub fn route_api_get(path: str, query: str, root: str) -> (u64, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if path == "/api/status" {
+        return (200, encode_status_json(root))
+    }
+    if path == "/api/hw" {
+        return (200, encode_hw_json(root))
+    }
+    if path == "/api/topo" {
+        let gpus = bernie.machine.list_gpus(root)
+        let topo = bernie.machine.discover_topo(root, gpus.view_of())
+        return (200, std.json.encode(topo))
+    }
+    if path == "/api/doctor" {
+        let report: bernie.doctor.Report = bernie.doctor.run_doctor(root, "")
+        return (200, std.json.encode(report))
+    }
+    if path == "/api/discover" {
+        let servers: Vec<bernie.engines.ServerInfo> = bernie.engines.discover_servers()
+        return (200, std.json.encode(servers))
+    }
+    if path == "/api/runs" {
+        return (200, "{\"runs\":[]}")
+    }
+    if path == "/api/recipes" {
+        let (recipes, errs) = bernie.recipe.load_community_dir(bernie.recipe.sync_dir())
+        let gpus = bernie.machine.list_gpus(root)
+        let listing = bernie.recipe.list_recipes(recipes.view_of(), errs.view_of(), gpus.view_of(), !gpus.is_empty(), true)
+        return (200, std.json.encode(listing))
+    }
+    if path == "/api/recipes/sync" {
+        let st = bernie.recipe.read_sync_status()
+        return (200, std.json.encode(st))
+    }
+    if extract_recipe_plan_id(path) is .Some(id) {
+        return encode_recipe_plan_json(id, query, root)
+    }
+    if path == "/api/bench/qualify" {
+        return (200, "[]")
+    }
+    (404, json_error("no such endpoint: GET ${path}"))
+}
+
+/// Dispatches dashboard `POST /api/...` routes. Returns `(status_code, json_body)`.
+pub fn route_api_post(path: str, body: str) -> (u64, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if path == "/api/recipes/sync" {
+        let source: str = ""
+        if !body.trim().is_empty() {
+            let .Ok(parsed) = try std.json.decode<SyncRequest>(body) else {
+                return (400, json_error("invalid JSON body"))
+            }
+            source = parsed.source.trim().clone()
+        }
+        if !source.is_empty() && !source.starts_with("http://") && !source.starts_with("https://") {
+            return (400, json_error("sync source must use http:// or https://"))
+        }
+        match bernie.recipe.sync_recipes(source) {
+            .Ok(st) => return (200, std.json.encode(st)),
+            .Err(msg) => return (502, json_error(msg)),
+        }
+    }
+    (404, json_error("no such endpoint: POST ${path}"))
+}
+
+/// Parses a raw HTTP/1.1 request message into an `HttpRequest`.
+pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
+    let sep_len: u64 = 4
+    let head_end: u64 = 0
+    if (try raw.find("\r\n\r\n")) is .Ok(pos) {
+        head_end = pos
+    } else if (try raw.find("\n\n")) is .Ok(pos2) {
+        sep_len = 2
+        head_end = pos2
+    } else {
+        return .None
+    }
+    let head: str = raw[0..head_end].clone()
+    let body: str = raw[head_end + sep_len..raw.len()].clone()
+    let lines: Vec<str> = head.replace("\r\n", "\n").split("\n")
+    if lines.is_empty() {
+        return .None
+    }
+    let parts: Vec<str> = lines[0].trim().split(" ")
+    if parts.len() < 2 {
+        return .None
+    }
+    let method: str = parts[0].trim().clone()
+    let target: str = parts[1].trim().clone()
+    let path: str = target.clone()
+    let query: str = ""
+    let q_idx: u64 = target.find("?") catch { NotFound {} => target.len() }
+    if q_idx < target.len() {
+        path = target[0..q_idx].clone()
+        query = target[q_idx + 1..target.len()].clone()
+    }
+    let host: str = ""
+    let authorization: str = ""
+    let cookie: str = ""
+    let x_bernie: str = ""
+    for i in 1..lines.len() {
+        let line: str = lines[i]
+        let .Ok(colon) = try line.find(":") else { continue }
+        let key: str = std.text.lower(line[0..colon].trim())
+        let val: str = line[colon + 1..line.len()].trim().clone()
+        match key {
+            "host" => host = val,
+            "authorization" => authorization = val,
+            "cookie" => cookie = val,
+            "x-bernie" => x_bernie = val,
+            _ => (),
+        }
+    }
+    .Some(HttpRequest {
+        method,
+        path,
+        query,
+        host,
+        authorization,
+        cookie,
+        x_bernie,
+        body,
+    })
+}
+
+/// Handles one raw HTTP/1.1 request and returns response bytes (supporting binary static assets).
+/// Enforces token/loopback auth, cookie exchange on `GET /?token=`, `X-Bernie: 1` CSRF guard,
+/// `/api/*`, `/api/events` SSE, loopback-only `/mcp`, and symlink/traversal-safe static serving.
+pub fn handle_http_request_bytes(
+    raw: str,
+    web_dir: str,
+    token: str,
+    root: str,
+    is_loopback_bind: bool,
+) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(req) = parse_http_request(raw) else {
+        return str_to_bytes(format_http_response(400, "application/json; charset=utf-8", json_error("malformed HTTP request")))
+    }
+    let query_token: str = query_get(req.query, "token")
+    if token.is_empty() {
+        if !is_loopback_bind {
+            return str_to_bytes(format_http_response(403, "application/json; charset=utf-8", json_error("token required on non-loopback bind")))
+        }
+        if req.host.is_empty() || !bernie.support.netx.is_loopback_hostport(req.host) {
+            return str_to_bytes(format_http_response(403, "application/json; charset=utf-8", json_error("host header is not a loopback name")))
+        }
+    }
+    if !token.is_empty() && req.method == "GET" && req.path == "/" && !query_token.is_empty() {
+        if ct_eq_str(query_token, token) {
+            return str_to_bytes(format_cookie_redirect(token))
+        }
+        return str_to_bytes(format_http_response(401, "application/json; charset=utf-8", json_error("invalid token")))
+    }
+    if req.path == "/mcp" {
+        if !is_loopback_bind {
+            return str_to_bytes(format_http_response(404, "application/json; charset=utf-8", json_error("/mcp is served on loopback addresses only")))
+        }
+        if !check_auth(token, req.authorization, "", req.cookie) {
+            return str_to_bytes(format_http_response(401, "application/json; charset=utf-8", json_error("unauthorized")))
+        }
+        if req.method != "POST" {
+            return str_to_bytes(format_http_response(405, "application/json; charset=utf-8", json_error("method not allowed")))
+        }
+        let reply: str = bernie.mcp.handle_jsonrpc(req.body, root)
+        if reply.is_empty() {
+            return str_to_bytes(format_http_response(204, "application/json; charset=utf-8", ""))
+        }
+        return str_to_bytes(format_http_response(200, "application/json; charset=utf-8", reply))
+    }
+    let eff_query_tok: str = if req.path.starts_with("/api/") { "" } else { query_token }
+    if !check_auth(token, req.authorization, eff_query_tok, req.cookie) {
+        return str_to_bytes(format_http_response(401, "application/json; charset=utf-8", json_error("token required")))
+    }
+    if req.method != "GET" && req.method != "HEAD" && req.x_bernie != "1" {
+        return str_to_bytes(format_http_response(403, "application/json; charset=utf-8", json_error("missing header X-Bernie: 1")))
+    }
+    if req.method == "GET" && req.path == "/api/events" {
+        let snap: str = encode_telemetry_json(root)
+        return str_to_bytes(format_sse_response("telemetry", snap))
+    }
+    if req.method == "GET" && req.path.starts_with("/api/") {
+        let (code, body) = route_api_get(req.path, req.query, root)
+        return str_to_bytes(format_http_response(code, "application/json; charset=utf-8", body))
+    }
+    if req.method == "POST" && req.path.starts_with("/api/") {
+        let (code, body) = route_api_post(req.path, req.body)
+        return str_to_bytes(format_http_response(code, "application/json; charset=utf-8", body))
+    }
+    if req.method != "GET" && req.method != "HEAD" {
+        return str_to_bytes(format_http_response(405, "application/json; charset=utf-8", json_error("method not allowed")))
+    }
+    let .Some(file_path) = safe_static_path(web_dir, req.path) else {
+        return str_to_bytes(format_http_response(400, "application/json; charset=utf-8", json_error("invalid path")))
+    }
+    let resolved_base = std.path.resolve(web_dir) catch {
+        std.sys.IoError { .. } => {
+            return str_to_bytes(format_http_response(404, "application/json; charset=utf-8", json_error("not found")))
+        }
+    }
+    let resolved_file = std.path.resolve(file_path) catch {
+        std.sys.IoError { .. } => {
+            return str_to_bytes(format_http_response(404, "application/json; charset=utf-8", json_error("not found")))
+        }
+    }
+    let base_prefix = if resolved_base == "/" { "/".clone() } else { "${resolved_base}/" }
+    if !resolved_file.starts_with(base_prefix) {
+        return str_to_bytes(format_http_response(403, "application/json; charset=utf-8", json_error("forbidden path")))
+    }
+    let body: Vec<u8> = std.sys.Fs.read(resolved_file) catch {
+        std.sys.IoError { .. } => {
+            return str_to_bytes(format_http_response(404, "application/json; charset=utf-8", json_error("not found")))
+        }
+    }
+    let ct: str = content_type_for(file_path)
+    if req.method == "HEAD" {
+        let len: u64 = body.len()
+        return str_to_bytes("HTTP/1.1 200 OK\r\nContent-Type: ${ct}\r\nContent-Length: ${len}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n")
+    }
+    format_http_response_bytes(200, ct, body.view_of())
+}
+
+/// UTF-8 wrapper around `handle_http_request_bytes` for text endpoints and unit tests.
+pub fn handle_http_request(
+    raw: str,
+    web_dir: str,
+    token: str,
+    root: str,
+    is_loopback_bind: bool,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let resp = handle_http_request_bytes(raw, web_dir, token, root, is_loopback_bind)
+    std.text.from_utf8_lossy(resp.view_of())
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    try std.num.parse_u64(s)
+}
+
+/// Parses an IPv4 dotted-quad string into host-byte-order `u32`, rejecting octets > 255.
+priv fn parse_ipv4_host(host: str) -> Option<u32> {
+    if host == "localhost" || host == "127.0.0.1" {
+        return .Some(2130706433)
+    }
+    if host.is_empty() || host == "0.0.0.0" {
+        return .Some(0)
+    }
+    let parts: Vec<str> = host.split(".")
+    if parts.len() != 4 {
+        return .None
+    }
+    let .Some(a) = parse_u64_opt(parts[0]) else { return .None }
+    let .Some(b) = parse_u64_opt(parts[1]) else { return .None }
+    let .Some(c) = parse_u64_opt(parts[2]) else { return .None }
+    let .Some(d) = parse_u64_opt(parts[3]) else { return .None }
+    if a > 255 || b > 255 || c > 255 || d > 255 {
+        return .None
+    }
+    .Some((a.to_u32() << 24) | (b.to_u32() << 16) | (c.to_u32() << 8) | d.to_u32())
+}
+
+/// Splits `host:port` into `(ipv4_bits, port)`. Rejects invalid hosts or ports.
+priv fn parse_listen_addr(listen: str) -> Result<(u32, u16), str> {
+    let raw: str = if listen.trim().is_empty() { DEFAULT_LISTEN } else { listen.trim() }
+    let .Ok(colon) = try raw.rfind(":") else {
+        let .Some(bits) = parse_ipv4_host(raw) else {
+            return .Err("invalid listen address: ${raw}")
+        }
+        return .Ok((bits, 7860))
+    }
+    let host: str = raw[0..colon].trim()
+    let port_str: str = raw[colon + 1..raw.len()].trim()
+    let .Some(bits) = parse_ipv4_host(host) else {
+        return .Err("invalid listen IPv4 host: ${host}")
+    }
+    let .Some(port_u64) = parse_u64_opt(port_str) else {
+        return .Err("invalid listen port: ${port_str}")
+    }
+    if port_u64 == 0 || port_u64 > 65535 {
+        return .Err("listen port out of range (1..=65535): ${port_str}")
+    }
+    .Ok((bits, port_u64.to_u16()))
+}
+
+priv enum ReadResult {
+    Ok(str),
+    Err(u64, str),
+    Empty,
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<(u64, u64)> {
+    let n = buf.len()
+    let i: u64 = 0
+    while i + 1 < n {
+        if i + 3 < n && buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
+            return .Some((i, 4))
+        }
+        if buf[i] == '\n' && buf[i + 1] == '\n' {
+            return .Some((i, 2))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_content_length_and_te(head: str) -> Result<(Option<u64>, bool), str> {
+    let cl: Option<u64> = .None
+    let chunked = false
+    let lines = head.replace("\r\n", "\n").split("\n")
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let .Ok(colon) = try line.find(":") else { continue }
+        let key = std.text.lower(line[0..colon].trim())
+        let val = line[colon + 1..line.len()].trim()
+        if key == "content-length" {
+            let .Some(parsed) = parse_u64_opt(val) else {
+                return .Err("invalid content-length")
+            }
+            cl = .Some(parsed)
+        } else if key == "transfer-encoding" {
+            if std.text.lower(val).contains("chunked") {
+                chunked = true
+            }
+        }
+    }
+    .Ok((cl, chunked))
+}
+
+/// Reads a single HTTP/1.1 request, honoring `Content-Length` up to 64 KiB and rejecting chunked bodies.
+priv fn read_conn_request(fd: std.os.Fd) -> ReadResult needs { std.sys.Net } {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let max_bytes: u64 = 65_536
+    let chunk: u64 = 4096
+    let head_end: Option<(u64, u64)> = .None
+    let expected_total: u64 = 0
+    loop {
+        if rx.len() >= max_bytes {
+            break
+        }
+        let .Ok(n) = try std.sys.Net.recv_upto(fd, mut rx, chunk) else { break }
+        if n == 0 {
+            break
+        }
+        if head_end.is_none() {
+            let found = find_header_end(rx.view_of())
+            if found is .Some((h_end, sep_len)) {
+                let head_str = std.text.from_utf8_lossy(rx.view_of()[0..h_end])
+                let (cl_opt, is_chunked) = match parse_content_length_and_te(head_str) {
+                    .Ok(pair) => pair,
+                    .Err(msg) => return .Err(400, msg),
+                }
+                if is_chunked {
+                    return .Err(501, "chunked transfer-encoding is not supported")
+                }
+                let body_len = cl_opt ?? 0
+                if body_len > max_bytes || h_end + sep_len + body_len > max_bytes {
+                    return .Err(413, "request exceeds maximum size")
+                }
+                expected_total = h_end + sep_len + body_len
+                head_end = .Some((h_end, sep_len))
+            }
+        }
+        if head_end.is_some() && rx.len() >= expected_total {
+            break
+        }
+        continue
+    }
+    if rx.is_empty() {
+        return .Empty
+    }
+    let view = rx.view_of()
+    let sliced = if expected_total > 0 && view.len() > expected_total {
+        view[0..expected_total]
+    } else {
+        view
+    }
+    .Ok(std.text.from_utf8_lossy(sliced))
+}
+
+/// Writes the full HTTP response buffer to a connected socket.
+priv fn write_conn_response_bytes(fd: std.os.Fd, tx: std.bytes.Bytes) needs { std.sys.Net } {
+    let sent: u64 = 0
+    loop {
+        if sent >= tx.len() {
+            break
+        }
+        let .Ok(n) = try std.sys.Net.send_from(fd, tx, sent) else { break }
+        if n == 0 {
+            break
+        }
+        sent += n
+        continue
+    }
+}
+
+priv fn is_safe_token(tok: str) -> bool {
+    for i in 0..tok.len() {
+        let b = tok.byte(i)
+        if b == '\r' || b == '\n' || b == ';' || b == 0 {
+            return false
+        }
+    }
+    true
+}
+
+/// Binds a TCP listener and serves dashboard HTTP/1.1 requests, `/api/events` SSE snapshots,
+/// loopback `/mcp`, and static assets from `web_dir`.
+/// Refuses to serve on a non-loopback address when `token` is empty.
+pub fn serve_dashboard(
+    listen: str,
+    web_dir: str,
+    token: str,
+    root: str,
+) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    if !is_safe_token(token) {
+        return .Err("invalid token characters")
+    }
+    let eff_listen: str = if listen.trim().is_empty() { DEFAULT_LISTEN } else { listen.trim() }
+    let loopback: bool = bernie.support.netx.is_loopback_hostport(eff_listen)
+    if !loopback && token.is_empty() {
+        return .Err("refusing non-loopback listen without a token: ${eff_listen}")
+    }
+    let (addr_bits, port) = match parse_listen_addr(eff_listen) {
+        .Ok(pair) => pair,
+        .Err(msg) => return .Err(msg),
+    }
+    let listener: std.os.Fd = std.sys.Net.listen(
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(addr_bits), port),
+        std.sys.ListenOptions { backlog: 128 },
+    )?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    std.sys.Stdio.eprintln("bernie dash: listening on http://${eff_listen}/")
+    loop {
+        match (try std.sys.Net.accept_nonblocking(listener)) {
+            .Ok(conn) => {
+                match read_conn_request(conn) {
+                    .Ok(raw) => {
+                        let resp = handle_http_request_bytes(raw, web_dir, token, root, loopback)
+                        write_conn_response_bytes(conn, resp)
+                    },
+                    .Err(code, msg) => {
+                        let resp = str_to_bytes(format_http_response(code, "application/json; charset=utf-8", json_error(msg)))
+                        write_conn_response_bytes(conn, resp)
+                    },
+                    .Empty => (),
+                }
+                std.sys.Net.close_quiet(move conn)
+            },
+            .Err(_) => {
+                let cancelled = false
+                try {
+                    std.tasks.sleep(std.time.millis(10))?
+                } catch {
+                    std.tasks.Cancelled { .. } => { cancelled = true }
+                }
+                if cancelled {
+                    break
+                }
+            },
+        }
+        continue
+    }
+    .Ok(())
+}

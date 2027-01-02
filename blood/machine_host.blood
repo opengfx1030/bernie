@@ -1,0 +1,217 @@
+namespace bernie.machine
+
+/// Best-effort host summary read from files under root.
+@derive(std.Json)
+pub struct HostInfo {
+    pub hostname: str = "",
+    pub kernel: str = "",
+    pub os_name: str = "",
+    pub ram_bytes: u64 = 0,
+    pub shm_bytes: u64 = 0,
+    pub engines: Vec<str>,
+}
+
+/// Summary of ROCm installations discovered under <root>/opt/rocm*.
+@derive(std.Json)
+pub struct RocmReport {
+    pub installs: Vec<str>,
+    pub rocm_version: str = "",
+    pub hip_version: str = "",
+    pub rocblas: str = "",
+}
+
+/// Inspects host identity, OS release, kernel version, memory, and container engines under root.
+pub fn probe_host(root: str) -> HostInfo needs { std.sys.Fs } {
+    let base = if root.is_empty() { "/" } else { root }
+    let hostname = host_read_trimmed(std.path.join(base, "proc/sys/kernel/hostname"))
+    if hostname.is_empty() {
+        hostname = host_read_trimmed(std.path.join(base, "etc/hostname"))
+    }
+    let kernel = host_read_trimmed(std.path.join(base, "proc/sys/kernel/osrelease"))
+    if kernel.is_empty() {
+        kernel = host_read_trimmed(std.path.join(base, "proc/version"))
+    }
+    let os_name = read_os_name(base)
+    let ram_bytes = parse_mem_total(host_read_trimmed(std.path.join(base, "proc/meminfo")))
+    let engines: Vec<str> = []
+    if host_exists_opt(std.path.join(base, "usr/bin/docker")) {
+        engines.push("docker")
+    }
+    if host_exists_opt(std.path.join(base, "usr/bin/podman")) {
+        engines.push("podman")
+    }
+    HostInfo {
+        hostname: hostname,
+        kernel: kernel,
+        os_name: os_name,
+        ram_bytes: ram_bytes,
+        shm_bytes: 0,
+        engines: engines,
+    }
+}
+
+/// Discovers ROCm installs under <root>/opt/rocm* (including TheRock core-* trees).
+pub fn probe_rocm(root: str) -> RocmReport needs { std.sys.Fs } {
+    let base = if root.is_empty() { "/" } else { root }
+    let opt_dir = std.path.join(base, "opt")
+    let installs: Vec<str> = []
+    let candidates: Vec<str> = []
+
+    for e in host_list_opt(opt_dir) {
+        if !e.name.starts_with("rocm") {
+            continue
+        }
+        let abs = std.path.join(opt_dir, e.name)
+        let rel = "/opt/${e.name}"
+        if is_rocm_tree(abs) {
+            candidates.push(abs.clone())
+            installs.push(rel.clone())
+        }
+        for sub in host_list_opt(abs) {
+            if sub.name.starts_with("core-") {
+                let sub_abs = std.path.join(abs, sub.name)
+                if is_rocm_tree(sub_abs) {
+                    candidates.push(sub_abs)
+                    installs.push("$rel/${sub.name}")
+                }
+            }
+        }
+    }
+    installs.sort()
+
+    let rocm_version = ""
+    let hip_version = ""
+    let rocblas = ""
+    for dir in candidates {
+        if rocm_version.is_empty() {
+            let v = host_read_trimmed(std.path.join(dir, ".info/version"))
+            if !v.is_empty() {
+                rocm_version = v
+            }
+        }
+        if hip_version.is_empty() {
+            let h = host_read_trimmed(std.path.join(dir, ".info/version-hip"))
+            if h.is_empty() {
+                h = host_read_trimmed(std.path.join(dir, "share/hip/version"))
+            }
+            if !h.is_empty() {
+                hip_version = h
+            }
+        }
+        if rocblas.is_empty() {
+            let rb_ver = host_read_trimmed(std.path.join(dir, ".info/version-rocblas"))
+            if !rb_ver.is_empty() {
+                rocblas = rb_ver
+            } else if host_exists_opt(std.path.join(dir, "lib/librocblas.so")) {
+                rocblas = "present"
+            } else if host_exists_opt(std.path.join(dir, "lib/rocblas/library")) {
+                rocblas = "present"
+            }
+        }
+    }
+
+    RocmReport {
+        installs: installs,
+        rocm_version: rocm_version,
+        hip_version: hip_version,
+        rocblas: rocblas,
+    }
+}
+
+priv fn read_os_name(root: str) -> str needs { std.sys.Fs } {
+    let text = host_read_trimmed(std.path.join(root, "etc/os-release"))
+    if text.is_empty() {
+        text = host_read_trimmed(std.path.join(root, "usr/lib/os-release"))
+    }
+    if text.is_empty() {
+        return ""
+    }
+    let pretty = ""
+    let name = ""
+    let version = ""
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        let pair = try {
+            std.text.split_once(trimmed, "=")?
+        } catch {
+            NotFound {} => { continue },
+        }
+        let k = pair.before.trim()
+        let v = strip_quotes(pair.after.trim())
+        match k {
+            "PRETTY_NAME" => { pretty = v },
+            "NAME" => { name = v },
+            "VERSION_ID" => { version = v },
+            _ => {},
+        }
+    }
+    if !pretty.is_empty() {
+        return pretty
+    }
+    if !name.is_empty() && !version.is_empty() {
+        return "$name $version"
+    }
+    name
+}
+
+priv fn strip_quotes(s: str) -> str {
+    if s.len() >= 2 && s.starts_with("\"") && s.ends_with("\"") {
+        return s[1..s.len() - 1].clone()
+    }
+    if s.len() >= 2 && s.starts_with("'") && s.ends_with("'") {
+        return s[1..s.len() - 1].clone()
+    }
+    s.clone()
+}
+
+priv fn parse_mem_total(meminfo: str) -> u64 {
+    for line in meminfo.lines() {
+        let fields = std.text.split_whitespace(line)
+        if fields.len() >= 2 && fields[0] == "MemTotal:" {
+            let kb = try {
+                std.num.parse_u64(fields[1])?
+            } catch {
+                std.Malformed { .. } => { return 0 },
+                std.Overflow {} => { return 0 },
+            }
+            return kb * 1024
+        }
+    }
+    0
+}
+
+priv fn is_rocm_tree(dir: str) -> bool needs { std.sys.Fs } {
+    host_exists_opt(std.path.join(dir, ".info/version"))
+        || host_exists_opt(std.path.join(dir, "bin/rocminfo"))
+        || host_exists_opt(std.path.join(dir, "bin/hipcc"))
+        || host_exists_opt(std.path.join(dir, "lib/libamdhip64.so"))
+}
+
+priv fn host_read_trimmed(path: str) -> str needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => { return "" },
+        std.Malformed { .. } => { return "" },
+    }
+    text.trim().clone()
+}
+
+priv fn host_list_opt(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => [],
+    }
+}
+
+priv fn host_exists_opt(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}

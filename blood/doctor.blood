@@ -1,0 +1,552 @@
+/// Host diagnostics mirroring internal/doctor checks against a root path.
+namespace bernie.doctor
+
+priv const GIB: u64 = 1073741824
+
+priv const DOC_GENERAL: str = "https://blivioniag.github.io/gfx1030-wiki/troubleshooting/general.html"
+priv const DOC_HARDWARE: str = "https://blivioniag.github.io/gfx1030-wiki/setup/hardware.html"
+priv const DOC_INSTALL: str = "https://blivioniag.github.io/gfx1030-wiki/setup/installing-rocm.html"
+priv const DOC_RECIPES: str = "https://blivioniag.github.io/gfx1030-wiki/vllm/recipes.html"
+priv const DOC_RUNNING: str = "https://blivioniag.github.io/gfx1030-wiki/vllm/running.html"
+priv const DOC_P2P: str = "https://blivioniag.github.io/gfx1030-wiki/tuning/p2p.html"
+priv const DOC_VENV: str = "https://blivioniag.github.io/gfx1030-wiki/vllm/host-venv.html"
+
+@derive(Copy, Eq, std.Json)
+pub enum Status {
+    Ok,
+    Warn,
+    Fail,
+    Skip,
+}
+
+pub fn status_str(s: Status) -> str {
+    match s {
+        .Ok => "ok",
+        .Warn => "warn",
+        .Fail => "fail",
+        .Skip => "skip",
+    }
+}
+
+@derive(std.Json)
+pub struct Summary {
+    pub ok: u64 = 0,
+    pub warn: u64 = 0,
+    pub fail: u64 = 0,
+    pub skip: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct Check {
+    pub id: str,
+    pub category: str,
+    pub status: str,
+    pub title: str,
+    pub detail: str,
+    pub fix: str = "",
+    pub doc: str = "",
+}
+
+@derive(std.Json)
+pub struct Report {
+    pub summary: Summary,
+    pub checks: Vec<Check>,
+}
+
+pub fn Report.failed(r: Report) -> bool {
+    r.summary.fail > 0
+}
+
+priv fn bump_summary(mut s: Summary, status: Status) {
+    match status {
+        .Ok => { s.ok += 1 },
+        .Warn => { s.warn += 1 },
+        .Fail => { s.fail += 1 },
+        .Skip => { s.skip += 1 },
+    }
+}
+
+priv fn record(
+    mut checks: Vec<Check>,
+    mut summary: Summary,
+    id: str,
+    category: str,
+    status: Status,
+    title: str,
+    detail: str,
+    fix: str = "",
+    doc: str = "",
+) {
+    bump_summary(mut summary, status)
+    checks.push(Check {
+        id: id.clone(),
+        category: category.clone(),
+        status: status_str(status),
+        title: title.clone(),
+        detail: detail.clone(),
+        fix: fix.clone(),
+        doc: doc.clone(),
+    })
+}
+
+priv fn format_gib(bytes: u64) -> str {
+    let whole = bytes / GIB
+    let tenths = ((bytes % GIB) * 10) / GIB
+    if tenths == 0 {
+        "${whole} GiB"
+    } else {
+        "${whole}.${tenths} GiB"
+    }
+}
+
+priv fn arch_summary(gpus: [bernie.machine.Gpu]) -> str {
+    let counts: Map<str, u64> = Map.new()
+    for i in 0..gpus.len() {
+        let gfx = if gpus[i].gfx.is_empty() { "unknown" } else { gpus[i].gfx.clone() }
+        let old = counts.lookup(gfx) ?? 0
+        counts.insert(gfx, old + 1)
+    }
+    let parts: Vec<str> = []
+    counts.for_each { gfx, n =>
+        parts.push("${n}x $gfx")
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn check_gpu_detected(
+    mut checks: Vec<Check>,
+    mut summary: Summary,
+    gpus: [bernie.machine.Gpu],
+) {
+    if gpus.len() == 0 {
+        record(
+            mut checks,
+            mut summary,
+            "gpu.detected",
+            "gpu",
+            .Fail,
+            "At least one GPU",
+            "no KFD GPU nodes",
+            "sudo modprobe amdgpu",
+            DOC_HARDWARE,
+        )
+    } else {
+        let label = if gpus.len() == 1 { "GPU" } else { "GPUs" }
+        let arch = arch_summary(gpus)
+        record(
+            mut checks,
+            mut summary,
+            "gpu.detected",
+            "gpu",
+            .Ok,
+            "At least one GPU",
+            "${gpus.len()} $label: $arch",
+            "",
+            DOC_HARDWARE,
+        )
+    }
+}
+
+priv fn check_gpu_vram(
+    mut checks: Vec<Check>,
+    mut summary: Summary,
+    gpus: [bernie.machine.Gpu],
+) {
+    if gpus.len() == 0 {
+        record(
+            mut checks,
+            mut summary,
+            "gpu.vram",
+            "gpu",
+            .Skip,
+            "GPU VRAM",
+            "no GPUs detected",
+            "",
+            DOC_HARDWARE,
+        )
+        return
+    }
+    let min_required: u64 = 16 * GIB
+    let low: Vec<str> = []
+    let min_seen: u64 = gpus[0].vram_bytes
+    for i in 0..gpus.len() {
+        let vram = gpus[i].vram_bytes
+        if vram < min_seen {
+            min_seen = vram
+        }
+        if vram < min_required {
+            low.push("GPU ${gpus[i].hip_index} (${format_gib(vram)})")
+        }
+    }
+    if low.len() > 0 {
+        let joined = std.text.join(low, ", ")
+        record(
+            mut checks,
+            mut summary,
+            "gpu.vram",
+            "gpu",
+            .Warn,
+            "GPU VRAM",
+            "below 16 GiB: $joined",
+            "Use a smaller model or quantization that fits in VRAM.",
+            DOC_HARDWARE,
+        )
+    } else {
+        record(
+            mut checks,
+            mut summary,
+            "gpu.vram",
+            "gpu",
+            .Ok,
+            "GPU VRAM",
+            "all ${gpus.len()} GPUs have >= 16 GiB VRAM (min ${format_gib(min_seen)})",
+            "",
+            DOC_HARDWARE,
+        )
+    }
+}
+
+priv fn check_kfd_device(
+    mut checks: Vec<Check>,
+    mut summary: Summary,
+    root: str,
+) needs { std.sys.Fs } {
+    let kfd_path = std.path.join(root, "dev/kfd")
+    let kfd_ok = std.sys.Fs.exists(kfd_path) ?? false
+    let evicted = bernie.machine.kfd_evicted_ms(root)
+    if !kfd_ok {
+        let detail = "$kfd_path is missing (amdgpu KFD not loaded)"
+        if evicted is .Some(ms) {
+            detail.push("; kfd evicted_ms=$ms")
+        }
+        record(
+            mut checks,
+            mut summary,
+            "kfd.device",
+            "kfd",
+            .Fail,
+            "KFD device",
+            detail,
+            "sudo modprobe amdgpu",
+            DOC_GENERAL,
+        )
+    } else if evicted is .Some(ms) {
+        if ms > 0 {
+            record(
+                mut checks,
+                mut summary,
+                "kfd.device",
+                "kfd",
+                .Warn,
+                "KFD device",
+                "$kfd_path present; kfd evicted_ms=$ms (GPU memory eviction detected)",
+                "Check dmesg for KFD eviction events and reduce VRAM pressure.",
+                DOC_GENERAL,
+            )
+        } else {
+            record(
+                mut checks,
+                mut summary,
+                "kfd.device",
+                "kfd",
+                .Ok,
+                "KFD device",
+                "$kfd_path present; kfd evicted_ms=0",
+                "",
+                DOC_GENERAL,
+            )
+        }
+    } else {
+        record(
+            mut checks,
+            mut summary,
+            "kfd.device",
+            "kfd",
+            .Ok,
+            "KFD device",
+            "$kfd_path present",
+            "",
+            DOC_GENERAL,
+        )
+    }
+}
+
+priv fn check_rocm_install(
+    mut checks: Vec<Check>,
+    mut summary: Summary,
+    root: str,
+) needs { std.sys.Fs } {
+    let rocm = bernie.machine.probe_rocm(root)
+    if rocm.installs.len() > 0 {
+        let installs: Vec<str> = []
+        for i in 0..rocm.installs.len() {
+            installs.push(rocm.installs[i].clone())
+        }
+        let detail = std.text.join(installs, ", ")
+        if !rocm.rocm_version.is_empty() {
+            detail.push(" (version ${rocm.rocm_version})")
+        }
+        record(
+            mut checks,
+            mut summary,
+            "rocm.install",
+            "rocm",
+            .Ok,
+            "ROCm installation",
+            detail,
+            "",
+            DOC_INSTALL,
+        )
+    } else {
+        record(
+            mut checks,
+            mut summary,
+            "rocm.install",
+            "rocm",
+            .Warn,
+            "ROCm installation",
+            "no ROCm install found; zero-ROCm engines such as hix2 do not require it",
+            "Install ROCm if using ROCm-based engines.",
+            DOC_INSTALL,
+        )
+    }
+}
+
+priv fn check_container_engine(
+    mut checks: Vec<Check>,
+    mut summary: Summary,
+    host: bernie.machine.HostInfo,
+) {
+    let matched: Vec<str> = []
+    let seen_all: Vec<str> = []
+    for i in 0..host.engines.len() {
+        let eng = host.engines[i].clone()
+        if eng == "docker" || eng == "podman" || eng.contains("docker") || eng.contains("podman") {
+            matched.push(eng.clone())
+        }
+        seen_all.push(eng)
+    }
+    if matched.len() > 0 {
+        record(
+            mut checks,
+            mut summary,
+            "container.engine",
+            "container",
+            .Ok,
+            "Container engine",
+            std.text.join(matched, ", "),
+            "",
+            DOC_RECIPES,
+        )
+    } else if seen_all.len() > 0 {
+        let list = std.text.join(seen_all, ", ")
+        record(
+            mut checks,
+            mut summary,
+            "container.engine",
+            "container",
+            .Warn,
+            "Container engine",
+            "no docker or podman found (detected: $list)",
+            "Install Docker or Podman for container mode.",
+            DOC_RECIPES,
+        )
+    } else {
+        record(
+            mut checks,
+            mut summary,
+            "container.engine",
+            "container",
+            .Warn,
+            "Container engine",
+            "no docker or podman found; host mode still works",
+            "Install Docker or Podman for container mode.",
+            DOC_RECIPES,
+        )
+    }
+}
+
+priv fn check_memory(
+    mut checks: Vec<Check>,
+    mut summary: Summary,
+    host: bernie.machine.HostInfo,
+) {
+    let ram = host.ram_bytes
+    if ram == 0 {
+        record(mut checks, mut summary, "memory.ram", "memory", .Skip, "Host RAM", "unknown")
+    } else if ram < 16 * GIB {
+        record(
+            mut checks,
+            mut summary,
+            "memory.ram",
+            "memory",
+            .Fail,
+            "Host RAM",
+            "${format_gib(ram)}: below 16 GiB minimum",
+            "Add system RAM (32+ GiB recommended).",
+        )
+    } else if ram < 32 * GIB {
+        record(
+            mut checks,
+            mut summary,
+            "memory.ram",
+            "memory",
+            .Warn,
+            "Host RAM",
+            "${format_gib(ram)}: below 32 GiB, model loading may swap",
+            "32+ GiB RAM recommended for large models.",
+        )
+    } else {
+        record(mut checks, mut summary, "memory.ram", "memory", .Ok, "Host RAM", format_gib(ram))
+    }
+
+    let shm = host.shm_bytes
+    if shm == 0 {
+        record(
+            mut checks,
+            mut summary,
+            "memory.shm",
+            "memory",
+            .Skip,
+            "/dev/shm size",
+            "unknown",
+            "",
+            DOC_RUNNING,
+        )
+    } else if shm < 8 * GIB {
+        record(
+            mut checks,
+            mut summary,
+            "memory.shm",
+            "memory",
+            .Warn,
+            "/dev/shm size",
+            "${format_gib(shm)}: below 8 GiB, tensor parallel needs 8+ GiB",
+            "sudo mount -o remount,size=16G /dev/shm",
+            DOC_RUNNING,
+        )
+    } else {
+        record(
+            mut checks,
+            mut summary,
+            "memory.shm",
+            "memory",
+            .Ok,
+            "/dev/shm size",
+            format_gib(shm),
+            "",
+            DOC_RUNNING,
+        )
+    }
+}
+
+priv fn check_topo_pcie(
+    mut checks: Vec<Check>,
+    mut summary: Summary,
+    root: str,
+    gpus: [bernie.machine.Gpu],
+) needs { std.sys.Fs } {
+    if gpus.len() < 2 {
+        record(
+            mut checks,
+            mut summary,
+            "topo.pcie",
+            "topo",
+            .Skip,
+            "PCIe topology",
+            "need at least 2 GPUs",
+            "",
+            DOC_P2P,
+        )
+        return
+    }
+    let topo = bernie.machine.discover_topo(root, gpus)
+    let pix: u64 = 0
+    let p2p: u64 = 0
+    for i in 0..topo.pairs.len() {
+        if topo.pairs[i].class == "PIX" {
+            pix += 1
+        }
+        if topo.pairs[i].p2p {
+            p2p += 1
+        }
+    }
+    let total = topo.pairs.len()
+    record(
+        mut checks,
+        mut summary,
+        "topo.pcie",
+        "topo",
+        .Ok,
+        "PCIe topology",
+        "${gpus.len()} GPUs, $total pairs: $pix same-switch (PIX), $p2p P2P",
+        "",
+        DOC_P2P,
+    )
+}
+
+priv fn check_system_venv(
+    mut checks: Vec<Check>,
+    mut summary: Summary,
+    venv: str,
+) needs { std.sys.Fs } {
+    if venv.is_empty() {
+        record(
+            mut checks,
+            mut summary,
+            "system.venv",
+            "system",
+            .Skip,
+            "Python venv",
+            "no venv specified",
+            "",
+            DOC_VENV,
+        )
+        return
+    }
+    let py = std.path.join(venv, "bin/python")
+    if std.sys.Fs.exists(py) ?? false {
+        record(
+            mut checks,
+            mut summary,
+            "system.venv",
+            "system",
+            .Ok,
+            "Python venv",
+            "$py exists",
+            "",
+            DOC_VENV,
+        )
+    } else {
+        record(
+            mut checks,
+            mut summary,
+            "system.venv",
+            "system",
+            .Fail,
+            "Python venv",
+            "$py not found",
+            "Create the venv or pass the right --venv path.",
+            DOC_VENV,
+        )
+    }
+}
+
+pub fn run_doctor(root: str, venv: str) -> Report needs { std.sys.Fs } {
+    let r = if root.is_empty() { "/" } else { root }
+    let gpus = bernie.machine.list_gpus(r)
+    let host = bernie.machine.probe_host(r)
+    let checks: Vec<Check> = []
+    let summary = Summary {}
+
+    check_gpu_detected(mut checks, mut summary, gpus.view_of())
+    check_gpu_vram(mut checks, mut summary, gpus.view_of())
+    check_kfd_device(mut checks, mut summary, r)
+    check_rocm_install(mut checks, mut summary, r)
+    check_container_engine(mut checks, mut summary, host)
+    check_memory(mut checks, mut summary, host)
+    check_topo_pcie(mut checks, mut summary, r, gpus.view_of())
+    check_system_venv(mut checks, mut summary, venv)
+
+    Report { summary, checks }
+}

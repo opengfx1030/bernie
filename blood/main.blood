@@ -1,0 +1,407 @@
+namespace bernie
+
+const VERSION: str = "0.1.0-blood"
+
+pub struct CliOpts {
+    pub json: bool = false
+    pub root: str = "/"
+    pub venv: str = ""
+    pub all: bool = false
+    pub mode: str = ""
+    pub variant: str = ""
+    pub latest: bool = false
+    pub source: str = ""
+    pub format: str = "v2"
+    pub listen: str = "127.0.0.1:7860"
+    pub web_dir: str = "../dashboard/web"
+    pub token: str = ""
+    pub sets: Vec<str> = []
+    pub pos: Vec<str> = []
+}
+
+fn parse_opts(args: [str]) -> CliOpts {
+    let opts = CliOpts {}
+    let i: u64 = 0
+    while (i < args.len()) {
+        let a = args[i]
+        if (a == "--json") {
+            opts.json = true
+            i += 1
+        } else if (a == "--all") {
+            opts.all = true
+            i += 1
+        } else if (a == "--latest") {
+            opts.latest = true
+            i += 1
+        } else if (a == "--root" && i + 1 < args.len()) {
+            opts.root = args[i + 1].clone()
+            i += 2
+        } else if (a == "--venv" && i + 1 < args.len()) {
+            opts.venv = args[i + 1].clone()
+            i += 2
+        } else if (a == "--mode" && i + 1 < args.len()) {
+            opts.mode = args[i + 1].clone()
+            i += 2
+        } else if (a == "--variant" && i + 1 < args.len()) {
+            opts.variant = args[i + 1].clone()
+            i += 2
+        } else if (a == "--set" && i + 1 < args.len()) {
+            opts.sets.push(args[i + 1].clone())
+            i += 2
+        } else if (a == "--source" && i + 1 < args.len()) {
+            opts.source = args[i + 1].clone()
+            i += 2
+        } else if (a == "--format" && i + 1 < args.len()) {
+            opts.format = args[i + 1].clone()
+            i += 2
+        } else if (a == "--listen" && i + 1 < args.len()) {
+            opts.listen = args[i + 1].clone()
+            i += 2
+        } else if (a == "--web-dir" && i + 1 < args.len()) {
+            opts.web_dir = args[i + 1].clone()
+            i += 2
+        } else if (a == "--token" && i + 1 < args.len()) {
+            opts.token = args[i + 1].clone()
+            i += 2
+        } else if (a.starts_with("--root=")) {
+            opts.root = a[7..a.len()].clone()
+            i += 1
+        } else if (a.starts_with("--venv=")) {
+            opts.venv = a[7..a.len()].clone()
+            i += 1
+        } else if (a.starts_with("--source=")) {
+            opts.source = a[9..a.len()].clone()
+            i += 1
+        } else if (a.starts_with("--mode=")) {
+            opts.mode = a[7..a.len()].clone()
+            i += 1
+        } else if (a.starts_with("--variant=")) {
+            opts.variant = a[10..a.len()].clone()
+            i += 1
+        } else if (a.starts_with("--set=")) {
+            opts.sets.push(a[6..a.len()].clone())
+            i += 1
+        } else if (a.starts_with("--format=")) {
+            opts.format = a[9..a.len()].clone()
+            i += 1
+        } else if (a.starts_with("--listen=")) {
+            opts.listen = a[9..a.len()].clone()
+            i += 1
+        } else if (a.starts_with("--web-dir=")) {
+            opts.web_dir = a[10..a.len()].clone()
+            i += 1
+        } else if (a.starts_with("--token=")) {
+            opts.token = a[8..a.len()].clone()
+            i += 1
+        } else {
+            opts.pos.push(a.clone())
+            i += 1
+        }
+    }
+    opts
+}
+
+fn writeln(s: str) needs { std.sys.Stdio } {
+    let out = s.clone()
+    out.push("\n")
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+fn print_help() needs { std.sys.Stdio } {
+    writeln("bernie ${VERSION} (Blood rewrite)")
+    writeln("usage: bernie [command] [flags]")
+    writeln("  status                         host summary (default)")
+    writeln("  version                        print version")
+    writeln("  hw [--root R] [--json]         detected GPUs and telemetry")
+    writeln("  topo [--root R] [--json]       PCIe topology and P2P links")
+    writeln("  doctor [--root R] [--json]     readiness checks")
+    writeln("  discover [--json]              auto-detect running engines")
+    writeln("  recipe list [--all] [--json]   list recipes and host fit")
+    writeln("  recipe show <id> [--json]      show merged recipe")
+    writeln("  recipe validate [--json]       validate synced recipes")
+    writeln("  recipe plan <id> [flags]       preview launch plan")
+    writeln("  recipe sync [--source URL]     sync community recipes")
+    writeln("  recipe export <id> [--format]  export v2 YAML or env bundle")
+    writeln("  dash serve [--listen L]        serve HTTP/SSE dashboard")
+    writeln("  mcp                            JSON-RPC 2.0 MCP over stdio")
+}
+
+fn find_recipe(recipes: [bernie.recipe.Recipe], id: str) -> Option<bernie.recipe.Recipe> {
+    for r in recipes {
+        if (r.id == id) {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+fn load_all_recipes() -> (Vec<bernie.recipe.Recipe>, Vec<bernie.recipe.LoadError>) needs { std.sys.Env, std.sys.Fs } {
+    let dir = bernie.recipe.sync_dir()
+    bernie.recipe.load_community_dir(dir)
+}
+
+fn run_hw(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let gpus = bernie.machine.list_gpus(opts.root)
+    if (opts.json) {
+        writeln(std.json.encode(gpus))
+        return 0
+    }
+    if (gpus.is_empty()) {
+        writeln("no AMD GPUs detected")
+        return 0
+    }
+    for g in gpus {
+        let gib = g.vram_bytes / 1_073_741_824
+        writeln("HIP ${g.hip_index}: ${g.name} (${g.gfx}, ${gib} GiB, ${g.pci})")
+    }
+    0
+}
+
+fn run_topo(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let gpus = bernie.machine.list_gpus(opts.root)
+    let topo = bernie.machine.discover_topo(opts.root, gpus.view_of())
+    if (opts.json) {
+        writeln(std.json.encode(topo))
+        return 0
+    }
+    writeln("topology: ${topo.nodes.len()} nodes, ${topo.pairs.len()} pairs")
+    for p in topo.pairs {
+        writeln("  GPU ${p.a} <-> GPU ${p.b}: ${p.class} hops=${p.hops} p2p=${p.p2p}")
+    }
+    0
+}
+
+fn run_doctor_cmd(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let rep = bernie.doctor.run_doctor(opts.root, opts.venv)
+    if (opts.json) {
+        writeln(std.json.encode(rep))
+    } else {
+        for c in rep.checks {
+            writeln("[${c.status}] ${c.id}: ${c.detail}")
+        }
+        writeln("summary: ${rep.summary.ok} ok, ${rep.summary.warn} warn, ${rep.summary.fail} fail, ${rep.summary.skip} skip")
+    }
+    if (rep.failed()) { 1 } else { 0 }
+}
+
+fn run_discover(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let servers = bernie.engines.discover_servers()
+    if (opts.json) {
+        writeln(std.json.encode(servers))
+        return 0
+    }
+    if (servers.is_empty()) {
+        writeln("no running inference engines detected")
+        return 0
+    }
+    for s in servers {
+        writeln("${s.engine}  ${s.url}  model=${s.model}  healthy=${s.healthy}  metrics=${s.has_metrics}")
+    }
+    0
+}
+
+fn run_recipe_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let sub = if (opts.pos.len() > 1) { opts.pos[1].clone() } else { "list".clone() }
+    if (sub == "sync") {
+        let res = bernie.recipe.sync_recipes(opts.source)
+        match res {
+            .Ok(st) => {
+                if (opts.json) {
+                    writeln(std.json.encode(st))
+                } else {
+                    let note = if (st.not_modified) { " (up to date)" } else { "" }
+                    writeln("source:  ${st.source}")
+                    writeln("recipes: ${st.recipe_count}${note}")
+                    writeln("sha256:  ${st.sha256}")
+                }
+                return 0
+            }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("recipe sync failed: ${msg}")
+                return 1
+            }
+        }
+    }
+    let (recipes, errs) = load_all_recipes()
+    if (sub == "list") {
+        let gpus = bernie.machine.list_gpus(opts.root)
+        let has_gpu = !gpus.is_empty()
+        let listing = bernie.recipe.list_recipes(recipes.view_of(), errs.view_of(), gpus.view_of(), has_gpu, opts.all)
+        if (opts.json) {
+            writeln(std.json.encode(listing))
+        } else {
+            for e in listing.recipes {
+                writeln("${e.id}  ${e.status}  ${e.context_tier}  ${e.fit.status}  ${e.engine}  ${e.name}")
+            }
+        }
+        return 0
+    }
+    if (sub == "validate") {
+        let bad: u64 = 0
+        for r in recipes {
+            let verrs = bernie.recipe.validate_recipe(r)
+            if (verrs.is_empty()) {
+                if (!opts.json) { writeln("ok    ${r.id}") }
+            } else {
+                bad += 1
+                if (!opts.json) {
+                    writeln("FAIL  ${r.id}")
+                    for ve in verrs { writeln("        ${ve}") }
+                }
+            }
+        }
+        if (opts.json) {
+            writeln("{\"checked\":${recipes.len()},\"failed\":${bad}}")
+        }
+        return if (bad > 0) { 1 } else { 0 }
+    }
+    if (opts.pos.len() < 3) {
+        std.sys.Stdio.eprintln("recipe ${sub} requires a recipe id")
+        return 2
+    }
+    let id = opts.pos[2].clone()
+    let .Some(r) = find_recipe(recipes.view_of(), id) else {
+        std.sys.Stdio.eprintln("unknown recipe: ${id}")
+        return 1
+    }
+    if (sub == "show") {
+        if (opts.json) {
+            writeln(std.json.encode(bernie.recipe.redact_recipe(r)))
+        } else {
+            writeln(bernie.recipe.export_v2_yaml(r))
+        }
+        return 0
+    }
+    if (sub == "export") {
+        if (opts.format == "env") {
+            let (env_text, ext, side_text) = bernie.recipe.export_env_bundle(r)
+            writeln("# ${r.id}.env")
+            writeln(env_text)
+            writeln("# ${r.id}${ext}")
+            writeln(side_text)
+        } else {
+            writeln(bernie.recipe.export_v2_yaml(r))
+        }
+        return 0
+    }
+    if (sub == "plan") {
+        let gpus = bernie.machine.list_gpus(opts.root)
+        let po = bernie.recipe.PlanOptions {
+            mode: opts.mode.clone()
+            name: id.clone()
+            variant: opts.variant.clone()
+            use_latest_tag: opts.latest
+            sets: opts.sets.clone()
+            gpus: gpus.clone()
+            has_gpu_data: !gpus.is_empty()
+        }
+        match bernie.recipe.build_plan(r, po) {
+            .Ok(plan) => {
+                if (opts.json) {
+                    writeln(std.json.encode(bernie.recipe.redact_plan(plan)))
+                } else {
+                    writeln("# recipe: ${plan.recipe} (mode ${plan.mode}, engine ${plan.engine})")
+                    if (!plan.variant.is_empty()) { writeln("# variant: ${plan.variant}") }
+                    if (!plan.engine_commit.is_empty()) { writeln("# commit: ${plan.engine_commit}") }
+                    if (!plan.image.is_empty()) { writeln("# image: ${plan.image}") }
+                    writeln("# port: ${plan.port}")
+                    for w in plan.warnings { writeln("# WARNING: ${w}") }
+                }
+                return 0
+            }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("plan failed: ${msg}")
+                return 1
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("unknown recipe subcommand: ${sub}")
+    2
+}
+
+fn run_mcp(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let input = std.sys.Stdio.read_all_bytes(16_777_216) catch {
+        std.sys.IoError { .. } => { return 1 }
+    }
+    let text = input.to_str() catch {
+        std.Malformed { .. } => { return 1 }
+    }
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if (trimmed.is_empty()) { continue }
+        let resp = bernie.mcp.handle_jsonrpc(trimmed, opts.root)
+        if (!resp.is_empty()) { writeln(resp) }
+    }
+    0
+}
+
+fn run_status(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let gpus = bernie.machine.list_gpus(opts.root)
+    let rep = bernie.doctor.run_doctor(opts.root, opts.venv)
+    let sync = bernie.recipe.read_sync_status()
+    if (opts.json) {
+        writeln("{\"version\":\"${VERSION}\",\"gpus\":${gpus.len()},\"doctor_ok\":${rep.summary.ok},\"doctor_warn\":${rep.summary.warn},\"doctor_fail\":${rep.summary.fail},\"synced_recipes\":${sync.recipe_count}}")
+        return 0
+    }
+    writeln("bernie ${VERSION}")
+    writeln("gpus:    ${gpus.len()}")
+    writeln("doctor:  ${rep.summary.ok} ok, ${rep.summary.warn} warn, ${rep.summary.fail} fail")
+    writeln("recipes: ${sync.recipe_count} synced")
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let opts = parse_opts(args.view_of())
+        let cmd = if (opts.pos.is_empty()) { "status".clone() } else { opts.pos[0].clone() }
+        if (cmd == "help" || cmd == "-h" || cmd == "--help") {
+            print_help()
+            return 0
+        }
+        if (cmd == "version") {
+            if (opts.json) {
+                writeln("{\"version\":\"${VERSION}\",\"runtime\":\"blood-0.0.30\"}")
+            } else {
+                writeln("bernie ${VERSION}")
+            }
+            return 0
+        }
+        if (cmd == "status") { return run_status(opts) }
+        if (cmd == "hw") { return run_hw(opts) }
+        if (cmd == "topo") { return run_topo(opts) }
+        if (cmd == "doctor") { return run_doctor_cmd(opts) }
+        if (cmd == "discover") { return run_discover(opts) }
+        if (cmd == "recipe") { return run_recipe_cmd(opts) }
+        if (cmd == "mcp") { return run_mcp(opts) }
+        if (cmd == "dash") {
+            let err_msg = ""
+            let ok = true
+            provide { std.tasks.PoolTasks } {
+                let res = bernie.dash.serve_dashboard(opts.listen, opts.web_dir, opts.token, opts.root) catch {
+                    std.sys.IoError { .. } => {
+                        ok = false
+                        err_msg = "failed to bind or serve on ${opts.listen}"
+                        .Ok(())
+                    }
+                }
+                if res is .Err(m) {
+                    ok = false
+                    err_msg = m
+                }
+            }
+            if (!ok) {
+                std.sys.Stdio.eprintln("bernie dash: ${err_msg}")
+                return 1
+            }
+            return 0
+        }
+        std.sys.Stdio.eprintln("unknown command: ${cmd}")
+        print_help()
+        2
+    }
+}

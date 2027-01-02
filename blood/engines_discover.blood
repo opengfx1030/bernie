@@ -1,0 +1,582 @@
+namespace bernie.engines
+
+/// Discovered OpenAI-compatible inference server.
+@derive(std.Json)
+pub struct ServerInfo {
+    pub url: str,
+    pub port: u64,
+    pub engine: str,
+    pub model: str = "",
+    pub source: str = "port",
+    pub container: str = "",
+    pub pid: u64 = 0,
+    pub healthy: bool = false,
+    pub has_metrics: bool = false,
+}
+
+/// Default loopback ports probed for running inference servers.
+pub fn default_ports() -> Vec<u64> {
+    let ports: Vec<u64> = Vec.with_capacity(8)
+    ports.push(8000)
+    ports.push(8080)
+    ports.push(18094)
+    ports.push(18220)
+    ports.push(18310)
+    ports.push(18320)
+    ports.push(18096)
+    ports.push(18227)
+    ports
+}
+
+/// Classifies an inference engine from container image, command line, and Prometheus metrics text.
+/// Specific engine prefixes are checked before `vllm:` because other engines also emit `vllm:*`
+/// compatibility metrics.
+pub fn classify_engine(image: str, cmdline: str, metrics_text: str) -> str {
+    let m_eng = classify_from_metrics_specific(metrics_text)
+    if !m_eng.is_empty() {
+        return m_eng
+    }
+    let blob = std.text.ascii_lower_str("$image $cmdline")
+    let c_eng = classify_from_blob(blob)
+    if !c_eng.is_empty() {
+        return c_eng
+    }
+    if metrics_text.contains("vllm:") {
+        return "vllm"
+    }
+    "openai"
+}
+
+priv fn classify_from_metrics_specific(metrics_text: str) -> str {
+    if metrics_text.is_empty() {
+        return ""
+    }
+    if metrics_text.contains("hix2_") {
+        return "hix2"
+    }
+    if metrics_text.contains("radiance:") || metrics_text.contains("radiance_") {
+        return "radiance"
+    }
+    if metrics_text.contains("strata:") || metrics_text.contains("strata_") {
+        return "strata"
+    }
+    if metrics_text.contains("tensorfold:") || metrics_text.contains("tensorfold_") {
+        return "tensorfold"
+    }
+    if metrics_text.contains("llamacpp:") || metrics_text.contains("llamacpp_") {
+        return "llama.cpp"
+    }
+    ""
+}
+
+priv fn classify_from_blob(blob: str) -> str {
+    if blob.contains("hix2") {
+        return "hix2"
+    }
+    if blob.contains("radiance") || blob.contains("rad-server") {
+        return "radiance"
+    }
+    if blob.contains("strata") {
+        return "strata"
+    }
+    if blob.contains("tensorfold") {
+        return "tensorfold"
+    }
+    if blob.contains("llama-server") || blob.contains("llama_server") || blob.contains("llama.cpp") {
+        return "llama.cpp"
+    }
+    if blob.contains("vllm") {
+        return "vllm"
+    }
+    ""
+}
+
+priv fn default_port_for_engine(engine: str) -> u64 {
+    match engine {
+        "strata" => 18220,
+        "hix2" | "tensorfold" | "llama.cpp" => 8080,
+        _ => 8000,
+    }
+}
+
+/// Parses `docker ps --no-trunc --format "{{.Names}}\t{{.Image}}\t{{.Command}}\t{{.Ports}}"` output
+/// into discovered `ServerInfo` entries.
+pub fn parse_docker_ps(output: str) -> Vec<ServerInfo> {
+    parse_container_ps(output, "docker")
+}
+
+priv fn parse_container_ps(output: str, source: str) -> Vec<ServerInfo> {
+    let out: Vec<ServerInfo> = Vec.new()
+    let lines = std.text.lines(output)
+    for raw_line in lines {
+        let line = strip_trailing_cr(raw_line)
+        if line.trim().is_empty() {
+            continue
+        }
+        let fields = std.text.split(line, "\t")
+        if fields.len() < 4 {
+            continue
+        }
+        let name = fields[0].trim().clone()
+        let image = fields[1].trim().clone()
+        let cmd = strip_outer_quotes(fields[2].trim())
+        let ports_col = fields[3].trim().clone()
+        let engine = classify_engine(image, cmd, "")
+        if engine == "openai" {
+            continue
+        }
+        let cmd_port = default_port_for_engine(engine)
+        let model = ""
+        let served = ""
+        let args = std.text.split_whitespace(cmd)
+        let i: u64 = 0
+        while i < args.len() {
+            let tok = args[i]
+            if tok == "serve" && i + 1 < args.len() {
+                let next_tok = args[i + 1]
+                if !next_tok.starts_with("-") && model.is_empty() {
+                    model = next_tok.clone()
+                }
+            }
+            let flag_name = tok
+            let flag_val = ""
+            let inline = false
+            if find_opt(tok, "=") is .Some(eq_at) {
+                flag_name = tok[0..eq_at]
+                flag_val = tok[eq_at + 1..tok.len()]
+                inline = true
+            } else if i + 1 < args.len() {
+                flag_val = args[i + 1]
+            }
+            match flag_name {
+                "--port" | "-p" => {
+                    if parse_valid_port(flag_val) is .Some(p) {
+                        cmd_port = p
+                    }
+                    if !inline && i + 1 < args.len() {
+                        i += 1
+                    }
+                }
+                "--model" | "-m" => {
+                    if !flag_val.is_empty() {
+                        model = flag_val.clone()
+                    }
+                    if !inline && i + 1 < args.len() {
+                        i += 1
+                    }
+                }
+                "--served-model-name" | "--alias" | "-a" => {
+                    if !flag_val.is_empty() {
+                        served = flag_val.clone()
+                    }
+                    if !inline && i + 1 < args.len() {
+                        i += 1
+                    }
+                }
+                "--name" => {
+                    if engine == "tensorfold" && !flag_val.is_empty() {
+                        served = flag_val.clone()
+                    }
+                    if !inline && i + 1 < args.len() {
+                        i += 1
+                    }
+                }
+                _ => {}
+            }
+            i += 1
+        }
+        if !served.is_empty() {
+            model = served
+        }
+        let port = match parse_published_port(ports_col, cmd_port) {
+            .Some(hp) => hp,
+            .None => cmd_port,
+        }
+        out.push(ServerInfo {
+            url: "http://127.0.0.1:$port",
+            port,
+            engine,
+            model,
+            source: source.clone(),
+            container: name,
+            pid: 0,
+            healthy: false,
+            has_metrics: false,
+        })
+    }
+    out
+}
+
+priv fn parse_published_port(ports_col: str, target_port: u64) -> Option<u64> {
+    if ports_col.is_empty() {
+        return .None
+    }
+    let fallback: Option<u64> = .None
+    let parts = std.text.split(ports_col, ",")
+    for raw_part in parts {
+        let part = raw_part.trim()
+        let .Some(arrow) = find_opt(part, "->") else { continue }
+        let left = part[0..arrow].trim()
+        let right = part[arrow + 2..part.len()].trim()
+        if !right.ends_with("/tcp") {
+            continue
+        }
+        let .Some(slash) = find_opt(right, "/") else { continue }
+        let .Some(colon) = rfind_opt(left, ":") else { continue }
+        let host_str = left[colon + 1..left.len()]
+        let container_str = right[0..slash]
+        let .Some(host_port) = parse_valid_port(host_str) else { continue }
+        let .Some(container_port) = parse_valid_port(container_str) else { continue }
+        if container_port == target_port {
+            return .Some(host_port)
+        }
+        if fallback.is_none() {
+            fallback = .Some(host_port)
+        }
+    }
+    fallback
+}
+
+priv fn strip_trailing_cr(s: str) -> str {
+    let b: [u8] = s
+    if b.len() > 0 && b[b.len() - 1] == '\r' {
+        return s[0..b.len() - 1].clone()
+    }
+    s.clone()
+}
+
+priv fn strip_outer_quotes(s: str) -> str {
+    let b: [u8] = s
+    if b.len() >= 2 && b[0] == '"' && b[b.len() - 1] == '"' {
+        return s[1..b.len() - 1].clone()
+    }
+    s.clone()
+}
+
+priv fn parse_valid_port(s: str) -> Option<u64> {
+    let .Some(p) = parse_u64_opt(s.trim()) else { return .None }
+    if p > 0 && p < 65536 {
+        return .Some(p)
+    }
+    .None
+}
+
+priv fn find_opt(s: str, needle: str) -> Option<u64> {
+    try {
+        .Some(std.text.find(s, needle)?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+}
+
+priv fn rfind_opt(s: str, needle: str) -> Option<u64> {
+    try {
+        .Some(std.text.rfind(s, needle)?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+priv fn parse_hex_u64_opt(s: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64_radix(s, 16)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+/// Discovers running inference servers using best-effort `docker`/`podman ps`,
+/// `/proc/net/tcp*` listening ports, and loopback `curl` probes.
+pub fn discover_servers() -> Vec<ServerInfo> needs { std.sys.Process, std.sys.Fs } {
+    let seen: Map<u64, bool> = Map.new()
+    let found: Vec<ServerInfo> = Vec.new()
+
+    let runtimes: Vec<str> = Vec.with_capacity(2)
+    runtimes.push("docker")
+    runtimes.push("podman")
+    for rt in runtimes {
+        if list_containers(rt) is .Some(ps_out) {
+            let entries = parse_container_ps(ps_out, rt)
+            for item in entries {
+                if seen.contains(item.port) {
+                    continue
+                }
+                seen.insert(item.port, true)
+                let probed = probe_candidate(item)
+                found.push(move probed)
+            }
+        }
+    }
+
+    let extra_ports = collect_probe_ports()
+    for port in extra_ports {
+        if seen.contains(port) {
+            continue
+        }
+        if probe_unknown_port(port) is .Some(info) {
+            seen.insert(port, true)
+            found.push(move info)
+        }
+    }
+
+    sort_servers_by_port(mut found)
+    found
+}
+
+priv fn list_containers(runtime: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(runtime)
+    std.sys.arg(mut cmd, "ps")
+    std.sys.arg(mut cmd, "--no-trunc")
+    std.sys.arg(mut cmd, "--format")
+    std.sys.arg(mut cmd, "{{.Names}}\t{{.Image}}\t{{.Command}}\t{{.Ports}}")
+    std.sys.timeout(mut cmd, 5_000_000_000)
+    let .Some(out) = run_cmd(cmd) else { return .None }
+    if !exit_ok(out.status) {
+        return .None
+    }
+    .Some(out.stdout)
+}
+
+priv fn curl_get(url: str, accept_plain: bool) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-fsS")
+    std.sys.arg(mut cmd, "--noproxy")
+    std.sys.arg(mut cmd, "*")
+    std.sys.arg(mut cmd, "--proto")
+    std.sys.arg(mut cmd, "=http")
+    std.sys.arg(mut cmd, "--max-filesize")
+    std.sys.arg(mut cmd, "4194304")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "2")
+    if accept_plain {
+        // Strata requires Accept: text/plain on /metrics.
+        std.sys.arg(mut cmd, "-H")
+        std.sys.arg(mut cmd, "Accept: text/plain")
+    }
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, url)
+    std.sys.timeout(mut cmd, 3_000_000_000)
+    let .Some(out) = run_cmd(cmd) else { return .None }
+    if !exit_ok(out.status) {
+        return .None
+    }
+    .Some(out.stdout)
+}
+
+priv fn probe_candidate(item: ServerInfo) -> ServerInfo needs { std.sys.Process } {
+    let base = "http://127.0.0.1:${item.port}"
+    let healthy = false
+    let has_metrics = false
+    let model = item.model.clone()
+    let engine = item.engine.clone()
+    let health_body = ""
+    if curl_get("$base/health", false) is .Some(hb) {
+        healthy = true
+        health_body = hb
+        if model.is_empty() {
+            if curl_get("$base/v1/models", false) is .Some(mb) {
+                if extract_first_model_id(mb) is .Some(id) {
+                    model = id
+                }
+            }
+        }
+        let metrics_body = ""
+        if curl_get("$base/metrics", true) is .Some(mt) {
+            has_metrics = true
+            metrics_body = mt
+        }
+        let detected = classify_engine("", "", metrics_body)
+        if detected != "openai" {
+            engine = detected
+        } else if engine.is_empty() || engine == "openai" {
+            let h_eng = classify_from_health(health_body)
+            if !h_eng.is_empty() {
+                engine = h_eng
+            }
+        }
+    }
+    ServerInfo {
+        url: base,
+        port: item.port,
+        engine,
+        model,
+        source: item.source.clone(),
+        container: item.container.clone(),
+        pid: item.pid,
+        healthy,
+        has_metrics,
+    }
+}
+
+priv fn probe_unknown_port(port: u64) -> Option<ServerInfo> needs { std.sys.Process } {
+    let base = "http://127.0.0.1:$port"
+    let .Some(health_body) = curl_get("$base/health", false) else { return .None }
+    let .Some(models_body) = curl_get("$base/v1/models", false) else { return .None }
+    let .Some(model) = extract_first_model_id(models_body) else { return .None }
+    if model.is_empty() {
+        return .None
+    }
+    let has_metrics = false
+    let metrics_body = ""
+    if curl_get("$base/metrics", true) is .Some(mt) {
+        has_metrics = true
+        metrics_body = mt
+    }
+    let engine = classify_engine("", "", metrics_body)
+    if engine == "openai" {
+        let h_eng = classify_from_health(health_body)
+        if !h_eng.is_empty() {
+            engine = h_eng
+        }
+    }
+    .Some(ServerInfo {
+        url: base,
+        port,
+        engine,
+        model,
+        source: "port",
+        container: "",
+        pid: 0,
+        healthy: true,
+        has_metrics,
+    })
+}
+
+priv fn classify_from_health(health_body: str) -> str {
+    if health_body.is_empty() {
+        return ""
+    }
+    if health_body.contains("\"zero_rocm\"") {
+        return "hix2"
+    }
+    if health_body.contains("\"in_flight\"") && health_body.contains("\"queue_cap\"") {
+        return "radiance"
+    }
+    if health_body.contains("\"live\"") && health_body.contains("\"backend\"") {
+        return "tensorfold"
+    }
+    ""
+}
+
+priv fn extract_first_model_id(models_body: str) -> Option<str> {
+    let raw = std.bytes.of_str(models_body)
+    let cur = std.json.Cursor.new(raw.view_of())
+    try {
+        let data = cur.field("data")?
+        let first = data.index(0)?
+        let id = first.field("id")?.as_str()?
+        .Some(id)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn collect_probe_ports() -> Vec<u64> needs { std.sys.Fs } {
+    let max_ports: u64 = 32
+    let seen: Map<u64, bool> = Map.new()
+    let out: Vec<u64> = Vec.new()
+    for p in default_ports() {
+        if !seen.contains(p) {
+            seen.insert(p, true)
+            out.push(p)
+        }
+    }
+    let tcp_paths: Vec<str> = Vec.with_capacity(2)
+    tcp_paths.push("/proc/net/tcp")
+    tcp_paths.push("/proc/net/tcp6")
+    for path in tcp_paths {
+        if out.len() >= max_ports {
+            break
+        }
+        if read_text_opt(path) is .Some(text) {
+            for p in parse_proc_net_listen(text) {
+                if out.len() >= max_ports {
+                    break
+                }
+                if !seen.contains(p) {
+                    seen.insert(p, true)
+                    out.push(p)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_proc_net_listen(text: str) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let lines = std.text.lines(text)
+    for raw_line in lines {
+        let fields = std.text.split_whitespace(raw_line)
+        if fields.len() < 4 || fields[0] == "sl" || fields[3] != "0A" {
+            continue
+        }
+        let .Some(colon) = rfind_opt(fields[1], ":") else { continue }
+        let hex_port = fields[1][colon + 1..fields[1].len()]
+        if parse_hex_u64_opt(hex_port) is .Some(p) {
+            if p > 0 && p < 65536 {
+                out.push(p)
+            }
+        }
+    }
+    out
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+}
+
+priv fn run_cmd(cmd: std.sys.Command) -> Option<std.sys.Output> needs { std.sys.Process } {
+    try {
+        .Some(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn exit_ok(status: std.sys.Exit) -> bool {
+    match status {
+        .Code { code } => code == 0,
+        .Signal { .. } => false,
+        .Unknown => false,
+    }
+}
+
+priv fn sort_servers_by_port(mut servers: Vec<ServerInfo>) {
+    let n = servers.len()
+    if n < 2 {
+        return
+    }
+    let i: u64 = 1
+    while i < n {
+        let j = i
+        while j > 0 {
+            let prev_port: u64 = 0
+            let cur_port: u64 = 0
+            if servers.get_view(j - 1) is .Some(prev) {
+                prev_port = prev.port
+            }
+            if servers.get_view(j) is .Some(cur) {
+                cur_port = cur.port
+            }
+            if prev_port <= cur_port {
+                break
+            }
+            servers.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+}

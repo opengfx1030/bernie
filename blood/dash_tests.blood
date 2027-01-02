@@ -1,0 +1,250 @@
+// Unit tests for bernie.dash (auth, MIME types, static path safety, HTTP routing, SSE).
+
+namespace bernie.dash.tests
+
+test "dash check_auth validates bearer query and cookie tokens" {
+    let tok: str = "s3cr3t-token-123"
+    assert bernie.dash.check_auth(tok, "Bearer s3cr3t-token-123", "", "")
+    assert bernie.dash.check_auth(tok, "bearer s3cr3t-token-123", "", "")
+    assert bernie.dash.check_auth(tok, "", "s3cr3t-token-123", "")
+    assert bernie.dash.check_auth(tok, "", "", "theme=dark; bernie_token=s3cr3t-token-123; foo=bar")
+    assert !bernie.dash.check_auth(tok, "", "", "")
+    assert !bernie.dash.check_auth(tok, "Bearer wrong", "", "")
+    assert !bernie.dash.check_auth(tok, "Bearer s3cr3t-token-124", "", "")
+    assert !bernie.dash.check_auth(tok, "Bearer s3cr3t-token-12", "", "")
+    assert !bernie.dash.check_auth(tok, "", "wrong", "")
+    assert !bernie.dash.check_auth(tok, "", "", "other=s3cr3t-token-123")
+    assert !bernie.dash.check_auth(tok, "Basic s3cr3t-token-123", "", "")
+}
+
+test "dash check_auth allows empty token on loopback caller guard" {
+    assert bernie.dash.check_auth("", "", "", "")
+}
+
+test "dash content_type_for maps known extensions" {
+    assert bernie.dash.content_type_for("/index.html") == "text/html; charset=utf-8"
+    assert bernie.dash.content_type_for("/js/app.JS") == "application/javascript; charset=utf-8"
+    assert bernie.dash.content_type_for("/css/main.css") == "text/css; charset=utf-8"
+    assert bernie.dash.content_type_for("/img/logo.svg") == "image/svg+xml"
+    assert bernie.dash.content_type_for("/fonts/inter.woff2") == "font/woff2"
+    assert bernie.dash.content_type_for("/data/state.json") == "application/json; charset=utf-8"
+    assert bernie.dash.content_type_for("/img/shot.png") == "image/png"
+    assert bernie.dash.content_type_for("/blob.bin") == "application/octet-stream"
+    assert bernie.dash.content_type_for("/noext") == "application/octet-stream"
+}
+
+test "dash safe_static_path maps root and rejects traversal" {
+    assert bernie.dash.safe_static_path("/web", "/") == .Some("/web/index.html")
+    assert bernie.dash.safe_static_path("/web/", "") == .Some("/web/index.html")
+    assert bernie.dash.safe_static_path("/web", "/css/app.css") == .Some("/web/css/app.css")
+    assert bernie.dash.safe_static_path("/web/", "/js/main.js") == .Some("/web/js/main.js")
+    assert bernie.dash.safe_static_path("/web", "/../etc/passwd") == .None
+    assert bernie.dash.safe_static_path("/web", "/css/../../secret") == .None
+    assert bernie.dash.safe_static_path("/web", "/..") == .None
+    assert bernie.dash.safe_static_path("/web", "/.") == .None
+    assert bernie.dash.safe_static_path("/web", "/css\\app.css") == .None
+    assert bernie.dash.safe_static_path("/web", "/%2e%2e/etc/passwd") == .None
+    assert bernie.dash.safe_static_path("/web", "/a%2fb") == .None
+    assert bernie.dash.safe_static_path("/web", "/a%5cb") == .None
+    assert bernie.dash.safe_static_path("/web", "/a%00b") == .None
+    let nul_path: str = std.text.from_utf8_slice([47, 97, 0, 98]) ?? ""
+    assert bernie.dash.safe_static_path("/web", nul_path) == .None
+    assert bernie.dash.safe_static_path("", "/index.html") == .None
+}
+
+test "dash format_http_response and sse sanitize headers" {
+    let resp: str = bernie.dash.format_http_response(200, "application/json; charset=utf-8", "{\"ok\":true}")
+    assert resp.starts_with("HTTP/1.1 200 OK\r\n")
+    assert resp.contains("Content-Type: application/json; charset=utf-8\r\n")
+    assert resp.contains("Content-Length: 11\r\n")
+    assert resp.contains("Cache-Control: no-store\r\n")
+    assert resp.contains("X-Content-Type-Options: nosniff\r\n")
+    assert resp.ends_with("\r\n\r\n{\"ok\":true}")
+
+    let sse: str = bernie.dash.format_sse_response("telemetry\r\nevil: 1", "line1\nline2")
+    assert sse.starts_with("HTTP/1.1 200 OK\r\n")
+    assert sse.contains("Content-Type: text/event-stream\r\n")
+    assert sse.contains("event: telemetry evil: 1\n")
+    assert sse.contains("data: line1\ndata: line2\n\n")
+}
+
+test "dash route_api_get serves static and MemFs endpoints" {
+    provide { std.sys.Env.Empty, std.sys.MemFs(), std.sys.Process.Test } {
+        let (runs_code, runs_body) = bernie.dash.route_api_get("/api/runs", "", "/fake")
+        assert runs_code == 200
+        assert runs_body == "{\"runs\":[]}"
+
+        let (qual_code, qual_body) = bernie.dash.route_api_get("/api/bench/qualify", "", "/fake")
+        assert qual_code == 200
+        assert qual_body == "[]"
+
+        let (hw_code, hw_body) = bernie.dash.route_api_get("/api/hw", "", "/fake")
+        assert hw_code == 200
+        assert hw_body.contains("\"host\"")
+        assert hw_body.contains("\"gpus\"")
+
+        let (doc_code, doc_body) = bernie.dash.route_api_get("/api/doctor", "", "/fake")
+        assert doc_code == 200
+        assert !doc_body.is_empty()
+
+        let (sync_code, sync_body) = bernie.dash.route_api_get("/api/recipes/sync", "", "/fake")
+        assert sync_code == 200
+        assert !sync_body.is_empty()
+
+        let (miss_code, miss_body) = bernie.dash.route_api_get("/api/does-not-exist", "", "/fake")
+        assert miss_code == 404
+        assert miss_body.contains("error")
+    }
+}
+
+test "dash handle_http_request enforces auth csrf loopback and serves static asset" {
+    provide { std.sys.Env.Empty, std.sys.MemFs(), std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/web")?
+        std.sys.Fs.write("/web/index.html", std.bytes.of_str("<h1>bernie</h1>"))?
+
+        let ok_static: str = bernie.dash.handle_http_request(
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:7860\r\n\r\n",
+            "/web",
+            "",
+            "/fake",
+            true,
+        )
+        assert ok_static.starts_with("HTTP/1.1 200 OK\r\n")
+        assert ok_static.contains("text/html; charset=utf-8")
+        assert ok_static.ends_with("<h1>bernie</h1>")
+
+        let bad_host: str = bernie.dash.handle_http_request(
+            "GET /api/runs HTTP/1.1\r\nHost: evil.example:7860\r\n\r\n",
+            "/web",
+            "",
+            "/fake",
+            true,
+        )
+        assert bad_host.starts_with("HTTP/1.1 403 Forbidden\r\n")
+
+        let empty_host: str = bernie.dash.handle_http_request(
+            "GET /api/runs HTTP/1.1\r\n\r\n",
+            "/web",
+            "",
+            "/fake",
+            true,
+        )
+        assert empty_host.starts_with("HTTP/1.1 403 Forbidden\r\n")
+
+        let userinfo_host: str = bernie.dash.handle_http_request(
+            "GET /api/runs HTTP/1.1\r\nHost: evil@127.0.0.1:7860\r\n\r\n",
+            "/web",
+            "",
+            "/fake",
+            true,
+        )
+        assert userinfo_host.starts_with("HTTP/1.1 403 Forbidden\r\n")
+
+        let cookie_exchange: str = bernie.dash.handle_http_request(
+            "GET /?token=tok123 HTTP/1.1\r\nHost: 127.0.0.1:7860\r\n\r\n",
+            "/web",
+            "tok123",
+            "/fake",
+            true,
+        )
+        assert cookie_exchange.starts_with("HTTP/1.1 303 See Other\r\n")
+        assert cookie_exchange.contains("Set-Cookie: bernie_token=tok123; Path=/; HttpOnly; SameSite=Lax")
+
+        let api_query_tok: str = bernie.dash.handle_http_request(
+            "GET /api/runs?token=tok123 HTTP/1.1\r\nHost: 127.0.0.1:7860\r\n\r\n",
+            "/web",
+            "tok123",
+            "/fake",
+            true,
+        )
+        assert api_query_tok.starts_with("HTTP/1.1 401 Unauthorized\r\n")
+
+        let no_token_non_loopback: str = bernie.dash.handle_http_request(
+            "GET /api/runs HTTP/1.1\r\nHost: 0.0.0.0:7860\r\n\r\n",
+            "/web",
+            "",
+            "/fake",
+            false,
+        )
+        assert no_token_non_loopback.starts_with("HTTP/1.1 403 Forbidden\r\n")
+
+        let unauth: str = bernie.dash.handle_http_request(
+            "GET /api/runs HTTP/1.1\r\nHost: 127.0.0.1:7860\r\n\r\n",
+            "/web",
+            "tok123",
+            "/fake",
+            true,
+        )
+        assert unauth.starts_with("HTTP/1.1 401 Unauthorized\r\n")
+
+        let authed: str = bernie.dash.handle_http_request(
+            "GET /api/runs HTTP/1.1\r\nHost: 127.0.0.1:7860\r\nAuthorization: Bearer tok123\r\n\r\n",
+            "/web",
+            "tok123",
+            "/fake",
+            true,
+        )
+        assert authed.starts_with("HTTP/1.1 200 OK\r\n")
+        assert authed.ends_with("{\"runs\":[]}")
+
+        let no_csrf: str = bernie.dash.handle_http_request(
+            "POST /api/recipes/sync HTTP/1.1\r\nHost: 127.0.0.1:7860\r\nAuthorization: Bearer tok123\r\n\r\n{}",
+            "/web",
+            "tok123",
+            "/fake",
+            true,
+        )
+        assert no_csrf.starts_with("HTTP/1.1 403 Forbidden\r\n")
+
+        let traversal: str = bernie.dash.handle_http_request(
+            "GET /../etc/passwd HTTP/1.1\r\nHost: 127.0.0.1:7860\r\n\r\n",
+            "/web",
+            "",
+            "/fake",
+            true,
+        )
+        assert traversal.starts_with("HTTP/1.1 400 Bad Request\r\n")
+    }
+}
+
+test "dash serves binary static asset and redacts plan secrets" {
+    provide { std.sys.Env.Empty, std.sys.MemFs(), std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/web")?
+        let png: Vec<u8> = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0xFF]
+        std.sys.Fs.write("/web/logo.png", png)?
+        let resp: std.bytes.Bytes = bernie.dash.handle_http_request_bytes(
+            "GET /logo.png HTTP/1.1\r\nHost: 127.0.0.1:7860\r\n\r\n",
+            "/web",
+            "",
+            "/fake",
+            true,
+        )
+        let raw = resp.view_of()
+        assert raw.len() > 9
+        assert raw[raw.len() - 1] == 0xFF
+        assert raw[raw.len() - 9] == 0x89
+        let head = std.text.from_utf8_lossy(raw[0..64])
+        assert head.starts_with("HTTP/1.1 200 OK\r\n")
+        assert head.contains("image/png")
+    }
+
+    let env: Map<str, str> = Map.new()
+    env.insert("HF_TOKEN", "hf_1234567890abcdefghij")
+    env.insert("PLACEHOLDER", "$${HF_TOKEN}")
+    let plan = bernie.recipe.Plan {
+        recipe: "demo",
+        name: "demo",
+        mode: "host",
+        engine: "vllm",
+        model: "org/m",
+        env,
+        args: ["--api-key", "supersecret", "--port", "8000"],
+        command: [],
+        warnings: [],
+    }
+    let clean = bernie.recipe.redact_plan(plan)
+    assert (clean.env.lookup_str("HF_TOKEN") ?? "") == "<redacted>"
+    assert (clean.env.lookup_str("PLACEHOLDER") ?? "") == "$${HF_TOKEN}"
+    assert clean.args[1] == "<redacted>"
+    assert clean.args[3] == "8000"
+}

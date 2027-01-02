@@ -1,0 +1,492 @@
+namespace bernie.machine
+
+/// One KFD GPU node. hip_index is its position among GPU nodes (simd_count > 0),
+/// matching HIP_VISIBLE_DEVICES.
+@derive(std.Json)
+pub struct Gpu {
+    pub hip_index: u64,
+    pub kfd_node: u64,
+    pub name: str,
+    pub gfx: str,
+    pub gfx_target_version: u64,
+    pub pci: str,
+    pub device_id: str,
+    pub vram_bytes: u64,
+    pub render_minor: u64,
+    pub numa_node: i64 = -1,
+    pub link: Link,
+    pub power_cap_w: f64 = 0.0,
+    pub sysfs_path: str = "",
+}
+
+/// One telemetry sample for a GPU.
+@derive(std.Json)
+pub struct GpuSample {
+    pub hip_index: u64,
+    pub busy_pct: f64 = 0.0,
+    pub temp_c: f64 = 0.0,
+    pub power_w: f64 = 0.0,
+    pub power_cap_w: f64 = 0.0,
+    pub vram_used: u64 = 0,
+    pub vram_total: u64 = 0,
+}
+
+priv const KFD_NODES_REL: str = "sys/class/kfd/kfd/topology/nodes"
+priv const KFD_PROC_REL: str = "sys/class/kfd/kfd/proc"
+
+/// Lists the GPUs of the KFD topology under root, in KFD node order.
+pub fn list_gpus(root: str) -> Vec<Gpu> needs { std.sys.Fs } {
+    let base = gpu_canon_root(root)
+    let nodes_dir = std.path.join(base, KFD_NODES_REL)
+    let entries = gpu_list_opt(nodes_dir)
+    let ids: Vec<u64> = []
+    for e in entries {
+        if gpu_parse_u64_opt(e.name) is .Some(n) {
+            ids.push(n)
+        }
+    }
+    ids.sort()
+
+    let gpus: Vec<Gpu> = []
+    for id in ids {
+        let props_path = std.path.join(std.path.join(nodes_dir, show_u64(id)), "properties")
+        let props = read_properties(props_path)
+        let simd = props.lookup("simd_count") ?? 0
+        if simd <= 0 {
+            continue
+        }
+        let target_i64 = props.lookup("gfx_target_version") ?? 0
+        let target: u64 = if target_i64 > 0 { target_i64.to_u64() } else { 0 }
+        let minor_i64 = props.lookup("drm_render_minor") ?? 0
+        let minor: u64 = if minor_i64 > 0 { minor_i64.to_u64() } else { 0 }
+        let domain = props.lookup("domain") ?? 0
+        let loc = props.lookup("location_id") ?? 0
+        let dev_id_i64 = props.lookup("device_id") ?? 0
+        let dev_id = if dev_id_i64 > 0 {
+            let s = "0x"
+            std.text.push_hex_u64(mut s, dev_id_i64.to_u64(), 4)
+            s
+        } else {
+            ""
+        }
+        let g = Gpu {
+            hip_index: gpus.len(),
+            kfd_node: id,
+            name: "",
+            gfx: gfx_name(target),
+            gfx_target_version: target,
+            pci: location_bdf(domain, loc),
+            device_id: dev_id,
+            vram_bytes: 0,
+            render_minor: minor,
+            numa_node: -1,
+            link: Link {},
+            power_cap_w: 0.0,
+            sysfs_path: "",
+        }
+        fill_gpu_device(base, mut g)
+        if g.name.is_empty() {
+            g.name = gpu_display_name(g)
+        }
+        gpus.push(g)
+    }
+    gpus
+}
+
+priv fn fill_gpu_device(root: str, mut g: Gpu) needs { std.sys.Fs } {
+    let dev_path = resolve_gpu_sysfs(root, g)
+    if dev_path.is_empty() {
+        return
+    }
+    g.sysfs_path = rel_to_root(root, dev_path)
+    let bdf = try { std.path.file_name(dev_path)? } catch { NotFound {} => "" }
+    if is_bdf(bdf) {
+        g.pci = bdf
+    }
+    let id = gpu_read_trimmed(std.path.join(dev_path, "device"))
+    if !id.is_empty() {
+        g.device_id = std.text.ascii_lower_str(id)
+    }
+    g.vram_bytes = gpu_read_u64(std.path.join(dev_path, "mem_info_vram_total"))
+    g.link = Link {
+        gen: link_gen(gpu_read_trimmed(std.path.join(dev_path, "current_link_speed"))),
+        width: gpu_read_u64(std.path.join(dev_path, "current_link_width")),
+    }
+    g.numa_node = gpu_read_i64(std.path.join(dev_path, "numa_node"), -1)
+    let hw = hwmon_dir(dev_path)
+    if !hw.is_empty() {
+        g.power_cap_w = micro_watts(gpu_read_u64(std.path.join(hw, "power1_cap")))
+    }
+    g.name = gpu_read_trimmed(std.path.join(dev_path, "product_name"))
+}
+
+priv fn resolve_gpu_sysfs(root: str, g: Gpu) -> str needs { std.sys.Fs } {
+    if g.render_minor > 0 {
+        let render_name = "renderD"
+        std.text.push_u64(mut render_name, g.render_minor)
+        let link = std.path.join(std.path.join(root, "sys/class/drm"), std.path.join(render_name, "device"))
+        if gpu_resolve_opt(link) is .Some(real) {
+            return real
+        }
+        if gpu_exists_opt(link) {
+            return link
+        }
+    }
+    // Fallback: inspect <root>/sys/class/drm/card*/device matching PCI BDF or renderD minor.
+    let drm_dir = std.path.join(root, "sys/class/drm")
+    let cards = gpu_list_opt(drm_dir)
+    for e in cards {
+        if !e.name.starts_with("card") || e.name.contains("-") {
+            continue
+        }
+        let dev = std.path.join(std.path.join(drm_dir, e.name), "device")
+        let uevent = gpu_read_trimmed(std.path.join(dev, "uevent"))
+        if !g.pci.is_empty() && uevent.contains(g.pci) {
+            return dev
+        }
+        if g.render_minor > 0 {
+            let render_name = "renderD"
+            std.text.push_u64(mut render_name, g.render_minor)
+            if gpu_exists_opt(std.path.join(dev, std.path.join("drm", render_name))) {
+                return dev
+            }
+        }
+    }
+    ""
+}
+
+/// Samples telemetry for each GPU in gpus.
+pub fn telemetry(root: str, gpus: [Gpu]) -> Vec<GpuSample> needs { std.sys.Fs } {
+    let base = gpu_canon_root(root)
+    let out: Vec<GpuSample> = []
+    for g in gpus {
+        let s = GpuSample {
+            hip_index: g.hip_index,
+            busy_pct: 0.0,
+            temp_c: 0.0,
+            power_w: 0.0,
+            power_cap_w: 0.0,
+            vram_used: 0,
+            vram_total: g.vram_bytes,
+        }
+        if !g.sysfs_path.is_empty() {
+            let rel = if g.sysfs_path.starts_with("/") {
+                g.sysfs_path[1..g.sysfs_path.len()].clone()
+            } else {
+                g.sysfs_path.clone()
+            }
+            let dev = std.path.join(base, rel)
+            s.busy_pct = gpu_read_i64(std.path.join(dev, "gpu_busy_percent"), 0).to_f64()
+            s.vram_used = gpu_read_u64(std.path.join(dev, "mem_info_vram_used"))
+            let total = gpu_read_u64(std.path.join(dev, "mem_info_vram_total"))
+            if total > 0 {
+                s.vram_total = total
+            }
+            let hw = hwmon_dir(dev)
+            if !hw.is_empty() {
+                let p = gpu_read_u64(std.path.join(hw, "power1_average"))
+                if p == 0 {
+                    p = gpu_read_u64(std.path.join(hw, "power1_input"))
+                }
+                s.power_w = micro_watts(p)
+                s.power_cap_w = micro_watts(gpu_read_u64(std.path.join(hw, "power1_cap")))
+                s.temp_c = edge_temp_c(hw)
+            }
+        }
+        out.push(s)
+    }
+    out
+}
+
+/// Sums evicted_ms across <root>/sys/class/kfd/kfd/proc/*/stats_*/evicted_ms.
+/// Returns .None when the proc directory is missing or when evicted_ms files exist
+/// but none could be read as non-negative integers.
+pub fn kfd_evicted_ms(root: str) -> Option<u64> needs { std.sys.Fs } {
+    let base = gpu_canon_root(root)
+    let proc_dir = std.path.join(base, KFD_PROC_REL)
+    if !is_dir_opt(proc_dir) {
+        return .None
+    }
+    let paths: Vec<str> = []
+    for pid_entry in gpu_list_opt(proc_dir) {
+        collect_stats_evicted(std.path.join(proc_dir, pid_entry.name), mut paths)
+    }
+    sum_evicted_ms(paths)
+}
+
+/// Sums evicted_ms across <root>/sys/class/kfd/kfd/proc/<pid>/stats_*/evicted_ms.
+/// Returns .None when pid == 0, the directory is missing, or when evicted_ms files
+/// exist but none could be read as non-negative integers.
+pub fn kfd_evicted_ms_for_pid(root: str, pid: u64) -> Option<u64> needs { std.sys.Fs } {
+    if pid == 0 {
+        return .None
+    }
+    let base = gpu_canon_root(root)
+    let proc_dir = std.path.join(std.path.join(base, KFD_PROC_REL), show_u64(pid))
+    if !is_dir_opt(proc_dir) {
+        return .None
+    }
+    let paths: Vec<str> = []
+    collect_stats_evicted(proc_dir, mut paths)
+    sum_evicted_ms(paths)
+}
+
+priv fn collect_stats_evicted(pid_dir: str, mut paths: Vec<str>) needs { std.sys.Fs } {
+    for entry in gpu_list_opt(pid_dir) {
+        if entry.name.starts_with("stats_") {
+            let f = std.path.join(std.path.join(pid_dir, entry.name), "evicted_ms")
+            if gpu_exists_opt(f) {
+                paths.push(f)
+            }
+        }
+    }
+}
+
+priv fn sum_evicted_ms(paths: Vec<str>) -> Option<u64> needs { std.sys.Fs } {
+    let total: u64 = 0
+    let readable: u64 = 0
+    for p in paths {
+        if gpu_read_opt(p) is .Some(raw) {
+            if gpu_parse_u64_opt(raw.trim()) is .Some(v) {
+                total += v
+                readable += 1
+            }
+        }
+    }
+    if paths.len() > 0 && readable == 0 {
+        return .None
+    }
+    .Some(total)
+}
+
+/// Checks whether <root>/proc/<pid>/maps has no loaded ROCm runtime libraries
+/// (libamdhip64, libhsa-runtime64, librocblas, librccl).
+/// Returns .None if pid == 0 or maps is unreadable.
+pub fn zero_rocm_maps(root: str, pid: u64) -> Option<bool> needs { std.sys.Fs } {
+    if pid == 0 {
+        return .None
+    }
+    let base = gpu_canon_root(root)
+    let maps_path = std.path.join(std.path.join(base, "proc"), std.path.join(show_u64(pid), "maps"))
+    let .Some(text) = gpu_read_opt(maps_path) else { return .None }
+    if text.contains("libamdhip64")
+        || text.contains("libhsa-runtime64")
+        || text.contains("librocblas")
+        || text.contains("librccl") {
+        return .Some(false)
+    }
+    .Some(true)
+}
+
+/// Parses a KFD "key value" properties file. Non-int64 values are skipped.
+pub fn read_properties(path: str) -> Map<str, i64> needs { std.sys.Fs } {
+    let props: Map<str, i64> = Map.new()
+    let .Some(text) = gpu_read_opt(path) else { return props }
+    for line in text.lines() {
+        let fields = std.text.split_whitespace(line)
+        if fields.len() != 2 {
+            continue
+        }
+        if gpu_parse_i64_opt(fields[1]) is .Some(v) {
+            props.insert(fields[0].clone(), v)
+        }
+    }
+    props
+}
+
+/// Reports whether s looks like a PCI address "dddd:bb:dd.f".
+pub fn is_bdf(s: str) -> bool {
+    if s.len() != 12 || s.byte(4) != ':' || s.byte(7) != ':' || s.byte(10) != '.' {
+        return false
+    }
+    for i in 0..12 {
+        if i == 4 || i == 7 || i == 10 {
+            continue
+        }
+        if !std.text.is_ascii_hexdigit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn location_bdf(domain: i64, loc: i64) -> str {
+    let d: u64 = if domain >= 0 { domain.to_u64() } else { 0 }
+    let l: u64 = if loc >= 0 { loc.to_u64() } else { 0 }
+    let out = ""
+    std.text.push_hex_u64(mut out, d, 4)
+    out.push(":")
+    std.text.push_hex_u64(mut out, (l >> 8) & 0xff, 2)
+    out.push(":")
+    std.text.push_hex_u64(mut out, (l >> 3) & 0x1f, 2)
+    out.push(".")
+    std.text.push_hex_u64(mut out, l & 7, 1)
+    out
+}
+
+priv fn link_gen(speed: str) -> u64 {
+    let fields = std.text.split_whitespace(speed)
+    if fields.len() == 0 {
+        return 0
+    }
+    let gts = try {
+        std.num.parse_f64(fields[0])?
+    } catch {
+        std.Malformed { .. } => { return 0 },
+    }
+    if gts >= 64.0 { return 6 }
+    if gts >= 32.0 { return 5 }
+    if gts >= 16.0 { return 4 }
+    if gts >= 8.0 { return 3 }
+    if gts >= 5.0 { return 2 }
+    if gts >= 2.5 { return 1 }
+    0
+}
+
+priv fn hwmon_dir(dev: str) -> str needs { std.sys.Fs } {
+    let parent = std.path.join(dev, "hwmon")
+    let names: Vec<str> = []
+    for e in gpu_list_opt(parent) {
+        if e.name.starts_with("hwmon") {
+            names.push(e.name.clone())
+        }
+    }
+    if names.is_empty() {
+        return ""
+    }
+    names.sort()
+    std.path.join(parent, names[0])
+}
+
+priv fn edge_temp_c(hw: str) -> f64 needs { std.sys.Fs } {
+    for e in gpu_list_opt(hw) {
+        if e.name.starts_with("temp") && e.name.ends_with("_label") {
+            let label = std.text.ascii_lower_str(gpu_read_trimmed(std.path.join(hw, e.name)))
+            if label == "edge" {
+                let prefix = e.name[0..e.name.len() - 6]
+                let input_name = "$prefix"
+                input_name.push("_input")
+                return gpu_read_u64(std.path.join(hw, input_name)).to_f64() / 1000.0
+            }
+        }
+    }
+    gpu_read_u64(std.path.join(hw, "temp1_input")).to_f64() / 1000.0
+}
+
+priv fn gpu_display_name(g: Gpu) -> str {
+    if lookup_device(g.device_id) is .Some(d) {
+        return d.name
+    }
+    if !g.gfx.is_empty() {
+        return "AMD GPU ${g.gfx}"
+    }
+    if !g.device_id.is_empty() {
+        return "AMD GPU ${g.device_id}"
+    }
+    "AMD GPU"
+}
+
+priv fn gpu_canon_root(root: str) -> str needs { std.sys.Fs } {
+    let r = if root.is_empty() { "/" } else { root }
+    gpu_resolve_opt(r) ?? r.clone()
+}
+
+priv fn rel_to_root(root: str, p: str) -> str {
+    let rel = std.path.relative(root, p)
+    if rel.starts_with("/") {
+        return rel
+    }
+    "/$rel"
+}
+
+priv fn micro_watts(v: u64) -> f64 {
+    v.to_f64() / 1000000.0
+}
+
+priv fn show_u64(n: u64) -> str {
+    let out = ""
+    std.text.push_u64(mut out, n)
+    out
+}
+
+priv fn gpu_read_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn gpu_read_trimmed(path: str) -> str needs { std.sys.Fs } {
+    let text = gpu_read_opt(path) ?? { return "" }
+    text.trim().clone()
+}
+
+priv fn gpu_read_u64(path: str) -> u64 needs { std.sys.Fs } {
+    gpu_parse_u64_opt(gpu_read_trimmed(path)) ?? 0
+}
+
+priv fn gpu_read_i64(path: str, def: i64) -> i64 needs { std.sys.Fs } {
+    gpu_parse_i64_opt(gpu_read_trimmed(path)) ?? def
+}
+
+priv fn gpu_parse_u64_opt(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow {} => .None,
+    }
+}
+
+priv fn gpu_parse_i64_opt(s: str) -> Option<i64> {
+    if s.is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_i64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow {} => .None,
+    }
+}
+
+priv fn gpu_list_opt(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => [],
+    }
+}
+
+priv fn gpu_exists_opt(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn gpu_resolve_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.resolve(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn is_dir_opt(path: str) -> bool needs { std.sys.Fs } {
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { .. } => { return false },
+    }
+    match st.kind {
+        std.sys.FileKind.Dir => true,
+        _ => false,
+    }
+}

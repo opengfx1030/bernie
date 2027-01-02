@@ -1,0 +1,124 @@
+namespace bernie.support.config
+
+@derive(std.Json)
+pub struct Config {
+    pub venv: str = "",
+    pub mode: str = "",
+    pub hf_home: str = "",
+    pub engine: str = "",
+    pub device_access: str = "",
+    pub recipes_source: str = "",
+}
+
+/// Path to <config>/config.yaml.
+pub fn config_path() -> str needs { std.sys.Env } {
+    std.path.join(bernie.support.paths.config_dir(), "config.yaml")
+}
+
+/// Loads <config>/config.yaml. Returns defaults when the file is missing.
+pub fn load() -> Config needs { std.sys.Env, std.sys.Fs } {
+    load_file(config_path())
+}
+
+/// Loads one config YAML file. Returns defaults when the file is missing.
+pub fn load_file(path: str) -> Config needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => { return Config {} },
+        std.Malformed { .. } => { return Config {} },
+    }
+    parse_yaml(text)
+}
+
+/// Saves config to <config>/config.yaml, creating the config directory.
+pub fn save(c: Config) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    save_file(config_path(), c)?
+}
+
+/// Saves config to one YAML file, creating its parent directory.
+pub fn save_file(path: str, c: Config) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = try { std.path.parent(path)? } catch { std.NotFound {} => "" }
+    if !parent.is_empty() && parent != "." {
+        bernie.support.paths.ensure_dir(parent)?
+    }
+    std.sys.write_text(path, render_yaml(c))?
+}
+
+/// Parses simple key: value YAML lines into a Config.
+pub fn parse_yaml(text: str) -> Config {
+    let cfg = Config {}
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let pair = try {
+            std.text.split_once(line, ":")?
+        } catch {
+            NotFound {} => { continue },
+        }
+        let key = pair.before.trim()
+        let val = unquote_yaml(pair.after.trim())
+        match key {
+            "venv" => { cfg.venv = val },
+            "mode" => { cfg.mode = val },
+            "hf_home" => { cfg.hf_home = val },
+            "engine" => { cfg.engine = val },
+            "device_access" => { cfg.device_access = val },
+            "recipes_source" => { cfg.recipes_source = val },
+            _ => {},
+        }
+    }
+    cfg
+}
+
+/// Renders non-empty Config fields as simple key: value YAML.
+pub fn render_yaml(c: Config) -> str {
+    let out = ""
+    push_field(mut out, "venv", c.venv)
+    push_field(mut out, "mode", c.mode)
+    push_field(mut out, "hf_home", c.hf_home)
+    push_field(mut out, "engine", c.engine)
+    push_field(mut out, "device_access", c.device_access)
+    push_field(mut out, "recipes_source", c.recipes_source)
+    out
+}
+
+priv fn push_field(mut out: str, key: str, value: str) {
+    if value.is_empty() {
+        return
+    }
+    out.push(key)
+    out.push(": ")
+    if needs_quotes(value) {
+        out.push("\"")
+        out.push(value.replace("\\", "\\\\").replace("\"", "\\\""))
+        out.push("\"")
+    } else {
+        out.push(value)
+    }
+    out.push("\n")
+}
+
+priv fn needs_quotes(s: str) -> bool {
+    s.contains(":") || s.contains("#") || s.contains("\"") || s.contains("'")
+        || s.starts_with(" ") || s.ends_with(" ")
+}
+
+priv fn unquote_yaml(raw: str) -> str {
+    if raw.len() >= 2 && raw.starts_with("\"") && raw.ends_with("\"") {
+        let inner = raw[1..raw.len() - 1].clone()
+        return inner.replace("\\\"", "\"").replace("\\\\", "\\")
+    }
+    if raw.len() >= 2 && raw.starts_with("'") && raw.ends_with("'") {
+        let inner = raw[1..raw.len() - 1].clone()
+        return inner.replace("''", "'")
+    }
+    // Strip trailing inline comment on unquoted value.
+    let hash_pos = try { raw.find(" #")? } catch { NotFound {} => raw.len() }
+    if hash_pos < raw.len() {
+        return raw[0..hash_pos].trim().clone()
+    }
+    raw.clone()
+}

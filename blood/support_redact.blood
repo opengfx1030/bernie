@@ -1,0 +1,288 @@
+namespace bernie.support.redact
+
+priv const REDACTED: str = "<redacted>"
+
+/// Reports whether an environment variable or flag name identifies a secret.
+/// Preserves non-secret names such as TOKENIZERS_PARALLELISM.
+pub fn is_sensitive_key(k: str) -> bool {
+    let start: u64 = 0
+    while start < k.len() && k.byte(start) == '-' {
+        start += 1
+    }
+    if start >= k.len() {
+        return false
+    }
+    let u = std.text.ascii_upper_str(k[start..k.len()].clone())
+    if u == "TOKENIZERS_PARALLELISM" {
+        return false
+    }
+    if u == "HF_TOKEN" || u == "API_KEY" || u == "AUTHORIZATION" || u == "BEARER"
+        || u == "CREDENTIAL" || u == "CREDENTIALS" || u == "PASSWD"
+        || u == "HFTOKEN" || u == "AUTHTOKEN" || u == "DATABASE_URL"
+        || u == "COOKIE" || u == "AUTH" || u == "PASS" || u == "DSN"
+        || u == "TOKEN" || u == "KEY" || u == "SECRET" || u == "PASSWORD" {
+        return true
+    }
+    u.ends_with("_AUTH") || u.ends_with("-AUTH") || u.ends_with(".AUTH")
+        || u.ends_with("_PASS") || u.ends_with("-PASS") || u.ends_with(".PASS")
+        || u.ends_with("APIKEY")
+        || u.ends_with("HFTOKEN")
+        || u.ends_with("AUTHTOKEN")
+        || u.ends_with("_DSN") || u.ends_with("-DSN") || u.ends_with(".DSN")
+        || u.ends_with("_TOKEN") || u.ends_with("-TOKEN") || u.ends_with(".TOKEN")
+        || u.ends_with("_KEY") || u.ends_with("-KEY") || u.ends_with(".KEY")
+        || u.ends_with("_SECRET") || u.ends_with("-SECRET") || u.ends_with(".SECRET")
+        || u.ends_with("_PASSWORD") || u.ends_with("-PASSWORD") || u.ends_with(".PASSWORD")
+        || u.ends_with("_PASSWD") || u.ends_with("-PASSWD") || u.ends_with(".PASSWD")
+        || u.ends_with("_COOKIE") || u.ends_with("-COOKIE") || u.ends_with(".COOKIE")
+        || u.ends_with("_CREDENTIAL") || u.ends_with("-CREDENTIAL")
+        || u.ends_with("_CREDENTIALS") || u.ends_with("-CREDENTIALS")
+        || u.ends_with("_AUTHORIZATION") || u.ends_with("-AUTHORIZATION")
+        || u.ends_with("_BEARER") || u.ends_with("-BEARER")
+}
+
+/// Reports whether a value looks like a credential by shape:
+/// Bearer token (case-insensitive), URL userinfo (://user:pass@), sk-, or hf_.
+pub fn is_sensitive_value(v: str) -> bool {
+    let lower = std.text.ascii_lower_str(v)
+    if lower.contains("bearer ") {
+        return true
+    }
+    if v.contains("sk-") || v.contains("hf_") {
+        return true
+    }
+    has_url_userinfo(v)
+}
+
+/// Redacts credential shapes and sensitive key=value / key: value pairs in text.
+pub fn scrub_text(s: str) -> str {
+    let shaped = scrub_shapes(s)
+    scrub_assignments(shaped)
+}
+
+priv fn has_url_userinfo(s: str) -> bool {
+    let from: u64 = 0
+    while from < s.len() {
+        let idx = try { std.text.find_from(s, "://", from)? } catch { NotFound {} => { return false } }
+        let auth_start = idx + 3
+        let pos = auth_start
+        let colon = false
+        while pos < s.len() {
+            let b = s.byte(pos)
+            if b == '/' || b == '?' || b == '#' || std.text.is_ascii_space(b) {
+                break
+            }
+            if b == ':' {
+                colon = true
+            }
+            if b == '@' {
+                if colon {
+                    return true
+                }
+                break
+            }
+            pos += 1
+        }
+        from = auth_start
+    }
+    false
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+priv fn is_sk_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == '-'
+}
+
+priv fn is_bearer_token_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '~'
+        || b == '+' || b == '/' || b == '=' || b == '-'
+}
+
+priv fn is_key_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == '-'
+}
+
+priv fn matches_ascii_ci(s: str, at: u64, lit: str) -> bool {
+    if at + lit.len() > s.len() {
+        return false
+    }
+    for i in 0..lit.len() {
+        if std.text.ascii_lower(s.byte(at + i)) != std.text.ascii_lower(lit.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn scrub_shapes(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        // URL credentials: ://user:pass@
+        if b == ':' && i + 3 <= n && s.byte(i + 1) == '/' && s.byte(i + 2) == '/' {
+            let auth_start = i + 3
+            let pos = auth_start
+            let saw_colon = false
+            let at_pos: Option<u64> = .None
+            while pos < n {
+                let c = s.byte(pos)
+                if c == '/' || c == '?' || c == '#' || std.text.is_ascii_space(c) {
+                    break
+                }
+                if c == ':' {
+                    saw_colon = true
+                }
+                if c == '@' {
+                    if saw_colon {
+                        at_pos = .Some(pos)
+                    }
+                    break
+                }
+                pos += 1
+            }
+            if at_pos is .Some(ap) {
+                out.push("://")
+                out.push(REDACTED)
+                out.push("@")
+                i = ap + 1
+                continue
+            }
+        }
+        let at_boundary = i == 0 || !is_word_byte(s.byte(i - 1))
+        if at_boundary {
+            // hf_<20+ alnum>
+            if b == 'h' && i + 3 <= n && s.byte(i + 1) == 'f' && s.byte(i + 2) == '_' {
+                let j = i + 3
+                while j < n && std.text.is_ascii_alnum(s.byte(j)) {
+                    j += 1
+                }
+                if j - (i + 3) >= 20 {
+                    out.push(REDACTED)
+                    i = j
+                    continue
+                }
+            }
+            // sk-<20+ alnum/_->
+            if b == 's' && i + 3 <= n && s.byte(i + 1) == 'k' && s.byte(i + 2) == '-' {
+                let j = i + 3
+                while j < n && is_sk_byte(s.byte(j)) {
+                    j += 1
+                }
+                if j - (i + 3) >= 20 {
+                    out.push(REDACTED)
+                    i = j
+                    continue
+                }
+            }
+            // bearer <16+ token chars> (case-insensitive)
+            if matches_ascii_ci(s, i, "bearer") {
+                let j = i + 6
+                if j < n && std.text.is_ascii_space(s.byte(j)) {
+                    while j < n && std.text.is_ascii_space(s.byte(j)) {
+                        j += 1
+                    }
+                    let tok_start = j
+                    while j < n && is_bearer_token_byte(s.byte(j)) {
+                        j += 1
+                    }
+                    if j - tok_start >= 16 {
+                        out.push(REDACTED)
+                        i = j
+                        continue
+                    }
+                }
+            }
+        }
+        let next = if i < n { i + 1 } else { n }
+        if s.is_char_boundary(i) {
+            let end = i + 1
+            while end < n && !s.is_char_boundary(end) {
+                end += 1
+            }
+            out.push(s[i..end])
+            next = end
+        }
+        i = next
+    }
+    out
+}
+
+priv fn is_val_stop(b: u8) -> bool {
+    std.text.is_ascii_space(b) || b == '"' || b == '\'' || b == ',' || b == ';' || b == '}'
+}
+
+priv fn scrub_assignments(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        let is_flag_start = b == '-' && i + 1 < n && (s.byte(i + 1) == '-' || std.text.is_ascii_alpha(s.byte(i + 1)))
+        if std.text.is_ascii_alpha(b) || is_flag_start {
+            let prev_is_key = i > 0 && is_key_byte(s.byte(i - 1))
+            if !prev_is_key {
+                let key_end = i + 1
+                while key_end < n && is_key_byte(s.byte(key_end)) {
+                    key_end += 1
+                }
+                let key = s[i..key_end]
+                if is_sensitive_key(key) {
+                    let p = key_end
+                    // Optional closing quote around JSON key.
+                    if p < n && s.byte(p) == '"' {
+                        p += 1
+                    }
+                    while p < n && (s.byte(p) == ' ' || s.byte(p) == '\t') {
+                        p += 1
+                    }
+                    if p < n && (s.byte(p) == '=' || s.byte(p) == ':') {
+                        p += 1
+                        while p < n && (s.byte(p) == ' ' || s.byte(p) == '\t') {
+                            p += 1
+                        }
+                        let quote: u8 = 0
+                        if p < n && (s.byte(p) == '"' || s.byte(p) == '\'') {
+                            quote = s.byte(p)
+                            p += 1
+                        }
+                        let val_start = p
+                        if quote != 0 {
+                            while p < n && s.byte(p) != quote {
+                                if s.byte(p) == '\\' && p + 1 < n {
+                                    p += 2
+                                } else {
+                                    p += 1
+                                }
+                            }
+                        } else {
+                            while p < n && !is_val_stop(s.byte(p)) {
+                                p += 1
+                            }
+                        }
+                        if p > val_start {
+                            let val = s[val_start..p]
+                            if val != REDACTED {
+                                out.push(s[i..val_start])
+                                out.push(REDACTED)
+                                i = p
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let end = i + 1
+        while end < n && !s.is_char_boundary(end) {
+            end += 1
+        }
+        out.push(s[i..end])
+        i = end
+    }
+    out
+}

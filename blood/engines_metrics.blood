@@ -1,0 +1,633 @@
+namespace bernie.engines
+
+/// Normalized inference engine metrics parsed from Prometheus text exposition format.
+@derive(std.Json)
+pub struct EngineStats {
+    pub engine: str,
+    pub running: f64 = 0.0,
+    pub waiting: f64 = 0.0,
+    pub kv_cache_usage_pct: f64 = 0.0,
+    pub prompt_tokens_total: f64 = 0.0,
+    pub generation_tokens_total: f64 = 0.0,
+    pub prefix_cache_hit_pct: f64 = 0.0,
+    pub spec_accept_rate: f64 = 0.0,
+    pub raw_metric_count: u64 = 0,
+}
+
+/// Time-series sample recorded per engine key for live dashboards.
+@derive(std.Json)
+pub struct HistoryPoint {
+    pub ts_ms: i64,
+    pub running: f64 = 0.0,
+    pub waiting: f64 = 0.0,
+    pub kv_pct: f64 = 0.0,
+    pub tok_s: f64 = 0.0,
+}
+
+priv struct MetricSample {
+    name: str,
+    value: f64,
+}
+
+/// Parses Prometheus text exposition format for all supported inference engines.
+/// Comment (`#`) and blank lines are ignored, `{labels}` blocks are stripped, and
+/// duplicate gauges/counters across label sets are summed.
+pub fn parse_prometheus(engine: str, body: str) -> EngineStats {
+    let raw_count: u64 = 0
+
+    // vLLM base metrics (also emitted as compatibility metrics by other engines).
+    let has_vllm_running = false
+    let has_vllm_waiting = false
+    let has_vllm_kv = false
+    let has_vllm_kv_old = false
+    let has_vllm_prompt = false
+    let has_vllm_gen = false
+    let has_vllm_pc_q = false
+    let has_vllm_pc_q_old = false
+    let has_vllm_pc_h = false
+    let has_vllm_pc_h_old = false
+    let has_vllm_spec_d = false
+    let has_vllm_spec_a = false
+    let has_vllm_spec_rate = false
+
+    let vllm_running: f64 = 0.0
+    let vllm_waiting: f64 = 0.0
+    let vllm_kv_max: f64 = 0.0
+    let vllm_kv_old_max: f64 = 0.0
+    let vllm_prompt: f64 = 0.0
+    let vllm_gen: f64 = 0.0
+    let vllm_pc_q: f64 = 0.0
+    let vllm_pc_q_old: f64 = 0.0
+    let vllm_pc_h: f64 = 0.0
+    let vllm_pc_h_old: f64 = 0.0
+    let vllm_spec_d: f64 = 0.0
+    let vllm_spec_a: f64 = 0.0
+    let vllm_spec_rate: f64 = 0.0
+
+    // hix2_* metrics.
+    let has_hix2_running = false
+    let has_hix2_waiting = false
+    let has_hix2_kv_free = false
+    let has_hix2_kv_total = false
+    let has_hix2_saved = false
+    let has_hix2_computed = false
+    let has_hix2_decode_steps = false
+    let has_hix2_spec_d = false
+    let has_hix2_spec_a = false
+    let has_hix2_spec_rate = false
+
+    let hix2_running: f64 = 0.0
+    let hix2_waiting: f64 = 0.0
+    let hix2_kv_free: f64 = 0.0
+    let hix2_kv_total: f64 = 0.0
+    let hix2_saved: f64 = 0.0
+    let hix2_computed: f64 = 0.0
+    let hix2_decode_steps: f64 = 0.0
+    let hix2_spec_d: f64 = 0.0
+    let hix2_spec_a: f64 = 0.0
+    let hix2_spec_rate: f64 = 0.0
+
+    // radiance:* / radiance_* metrics.
+    let has_rad_prompt = false
+    let has_rad_gen = false
+    let has_rad_waiting = false
+    let has_rad_spec_d = false
+    let has_rad_spec_a = false
+    let has_rad_spec_rate = false
+    let has_rad_pc_rate = false
+
+    let rad_prompt: f64 = 0.0
+    let rad_gen: f64 = 0.0
+    let rad_waiting: f64 = 0.0
+    let rad_spec_d: f64 = 0.0
+    let rad_spec_a: f64 = 0.0
+    let rad_spec_rate: f64 = 0.0
+    let rad_pc_rate: f64 = 0.0
+
+    // strata:* / strata_* metrics.
+    let has_strata_hit_rate = false
+    let strata_hit_rate: f64 = 0.0
+
+    // tensorfold:* metrics.
+    let has_tf_running = false
+    let has_tf_waiting = false
+    let has_tf_kv = false
+    let has_tf_kv_old = false
+    let has_tf_prompt = false
+    let has_tf_gen = false
+    let has_tf_spec_d = false
+    let has_tf_spec_a = false
+
+    let tf_running: f64 = 0.0
+    let tf_waiting: f64 = 0.0
+    let tf_kv_max: f64 = 0.0
+    let tf_kv_old_max: f64 = 0.0
+    let tf_prompt: f64 = 0.0
+    let tf_gen: f64 = 0.0
+    let tf_gen_running: f64 = 0.0
+    let tf_spec_d: f64 = 0.0
+    let tf_spec_a: f64 = 0.0
+
+    // llamacpp:* metrics.
+    let has_llama_running = false
+    let has_llama_waiting = false
+    let has_llama_prompt = false
+    let has_llama_cached = false
+    let has_llama_gen = false
+    let has_llama_spec_d = false
+    let has_llama_spec_a = false
+
+    let llama_running: f64 = 0.0
+    let llama_waiting: f64 = 0.0
+    let llama_prompt: f64 = 0.0
+    let llama_cached: f64 = 0.0
+    let llama_gen: f64 = 0.0
+    let llama_spec_d: f64 = 0.0
+    let llama_spec_a: f64 = 0.0
+
+    let lines = std.text.lines(body)
+    for raw_line in lines {
+        let .Some(sample) = parse_metric_line(raw_line) else { continue }
+        raw_count += 1
+        let name = sample.name
+        let v = sample.value
+        match name {
+            "vllm:num_requests_running" => {
+                has_vllm_running = true
+                vllm_running += v
+            }
+            "vllm:num_requests_waiting" => {
+                has_vllm_waiting = true
+                vllm_waiting += v
+            }
+            "vllm:kv_cache_usage_perc" => {
+                vllm_kv_max = max_seen(has_vllm_kv, vllm_kv_max, v)
+                has_vllm_kv = true
+            }
+            "vllm:gpu_cache_usage_perc" => {
+                vllm_kv_old_max = max_seen(has_vllm_kv_old, vllm_kv_old_max, v)
+                has_vllm_kv_old = true
+            }
+            "vllm:prompt_tokens_total" => {
+                has_vllm_prompt = true
+                vllm_prompt += v
+            }
+            "vllm:generation_tokens_total" => {
+                has_vllm_gen = true
+                vllm_gen += v
+            }
+            "vllm:prefix_cache_queries_total" => {
+                has_vllm_pc_q = true
+                vllm_pc_q += v
+            }
+            "vllm:gpu_prefix_cache_queries_total" => {
+                has_vllm_pc_q_old = true
+                vllm_pc_q_old += v
+            }
+            "vllm:prefix_cache_hits_total" => {
+                has_vllm_pc_h = true
+                vllm_pc_h += v
+            }
+            "vllm:gpu_prefix_cache_hits_total" => {
+                has_vllm_pc_h_old = true
+                vllm_pc_h_old += v
+            }
+            "vllm:spec_decode_num_draft_tokens_total" => {
+                has_vllm_spec_d = true
+                vllm_spec_d += v
+            }
+            "vllm:spec_decode_num_accepted_tokens_total" => {
+                has_vllm_spec_a = true
+                vllm_spec_a += v
+            }
+            "vllm:spec_decode_draft_acceptance_rate" => {
+                vllm_spec_rate = max_seen(has_vllm_spec_rate, vllm_spec_rate, v)
+                has_vllm_spec_rate = true
+            }
+
+            "hix2_requests_active" => {
+                has_hix2_running = true
+                hix2_running += v
+            }
+            "hix2_requests_waiting" => {
+                has_hix2_waiting = true
+                hix2_waiting += v
+            }
+            "hix2_kv_blocks_free" => {
+                hix2_kv_free = max_seen(has_hix2_kv_free, hix2_kv_free, v)
+                has_hix2_kv_free = true
+            }
+            "hix2_kv_blocks_total" => {
+                hix2_kv_total = max_seen(has_hix2_kv_total, hix2_kv_total, v)
+                has_hix2_kv_total = true
+            }
+            "hix2_prefill_tokens_saved_total" => {
+                has_hix2_saved = true
+                hix2_saved += v
+            }
+            "hix2_prefill_tokens_computed_total" => {
+                has_hix2_computed = true
+                hix2_computed += v
+            }
+            "hix2_decode_steps_total" => {
+                has_hix2_decode_steps = true
+                hix2_decode_steps += v
+            }
+            "hix2_spec_proposed_total" => {
+                has_hix2_spec_d = true
+                hix2_spec_d += v
+            }
+            "hix2_spec_accepted_total" => {
+                has_hix2_spec_a = true
+                hix2_spec_a += v
+            }
+            "hix2_spec_accept_rate" => {
+                hix2_spec_rate = max_seen(has_hix2_spec_rate, hix2_spec_rate, v)
+                has_hix2_spec_rate = true
+            }
+
+            "radiance:prefill_tokens_total" | "radiance_prefill_tokens_total" => {
+                has_rad_prompt = true
+                rad_prompt += v
+            }
+            "radiance:decode_tokens_total" | "radiance_decode_tokens_total" => {
+                has_rad_gen = true
+                rad_gen += v
+            }
+            "radiance:http_queue_depth" | "radiance_http_queue_depth" => {
+                has_rad_waiting = true
+                rad_waiting += v
+            }
+            "radiance:draft_tokens_total" | "radiance_draft_tokens_total" => {
+                has_rad_spec_d = true
+                rad_spec_d += v
+            }
+            "radiance:draft_accepted_total" | "radiance_draft_accepted_total" => {
+                has_rad_spec_a = true
+                rad_spec_a += v
+            }
+            "radiance:draft_acceptance_ratio" | "radiance_draft_acceptance_ratio" => {
+                has_rad_spec_rate = true
+                rad_spec_rate += v
+            }
+            "radiance:linear_prefix_cache_hit_rate" | "radiance_linear_prefix_cache_hit_rate" => {
+                has_rad_pc_rate = true
+                rad_pc_rate += v
+            }
+
+            "strata:last_hit_rate" | "strata_last_hit_rate" => {
+                has_strata_hit_rate = true
+                strata_hit_rate += v
+            }
+
+            "tensorfold:requests_running" | "tensorfold:num_requests_running" => {
+                has_tf_running = true
+                tf_running += v
+            }
+            "tensorfold:requests_waiting" | "tensorfold:num_requests_waiting" => {
+                has_tf_waiting = true
+                tf_waiting += v
+            }
+            "tensorfold:kv_cache_usage_ratio" => {
+                tf_kv_max = max_seen(has_tf_kv, tf_kv_max, v)
+                has_tf_kv = true
+            }
+            "tensorfold:kv_cache_usage_perc" => {
+                tf_kv_old_max = max_seen(has_tf_kv_old, tf_kv_old_max, v)
+                has_tf_kv_old = true
+            }
+            "tensorfold:prompt_tokens_total" => {
+                has_tf_prompt = true
+                tf_prompt += v
+            }
+            "tensorfold:generation_tokens_total" => {
+                has_tf_gen = true
+                tf_gen += v
+            }
+            "tensorfold:generation_tokens_running" => {
+                has_tf_gen = true
+                tf_gen_running += v
+            }
+            "tensorfold:mtp_drafted_total" | "tensorfold:spec_decode_num_draft_tokens_total" => {
+                has_tf_spec_d = true
+                tf_spec_d += v
+            }
+            "tensorfold:mtp_accepted_total" | "tensorfold:spec_decode_num_accepted_tokens_total" => {
+                has_tf_spec_a = true
+                tf_spec_a += v
+            }
+
+            "llamacpp:requests_processing" => {
+                has_llama_running = true
+                llama_running += v
+            }
+            "llamacpp:requests_deferred" => {
+                has_llama_waiting = true
+                llama_waiting += v
+            }
+            "llamacpp:prompt_tokens_total" => {
+                has_llama_prompt = true
+                llama_prompt += v
+            }
+            "llamacpp:prompt_tokens_cached_total" => {
+                has_llama_cached = true
+                llama_cached += v
+            }
+            "llamacpp:tokens_predicted_total" => {
+                has_llama_gen = true
+                llama_gen += v
+            }
+            "llamacpp:spec_decode_num_draft_tokens_total" => {
+                has_llama_spec_d = true
+                llama_spec_d += v
+            }
+            "llamacpp:spec_decode_num_accepted_tokens_total" => {
+                has_llama_spec_a = true
+                llama_spec_a += v
+            }
+            _ => {}
+        }
+    }
+
+    let resolved_engine = if engine.is_empty() || engine == "openai" {
+        classify_engine("", "", body)
+    } else {
+        engine.clone()
+    }
+
+    let running = vllm_running
+    let waiting = vllm_waiting
+    let kv_ratio: f64 = if has_vllm_kv {
+        vllm_kv_max
+    } else if has_vllm_kv_old {
+        vllm_kv_old_max
+    } else {
+        0.0
+    }
+    let prompt_tokens = vllm_prompt
+    let gen_tokens = vllm_gen
+
+    let pc_queries: f64 = if has_vllm_pc_q { vllm_pc_q } else if has_vllm_pc_q_old { vllm_pc_q_old } else { 0.0 }
+    let pc_hits: f64 = if has_vllm_pc_h { vllm_pc_h } else if has_vllm_pc_h_old { vllm_pc_h_old } else { 0.0 }
+    let has_pc = has_vllm_pc_q || has_vllm_pc_q_old || has_vllm_pc_h || has_vllm_pc_h_old
+    let pc_hit_pct: f64 = if pc_queries > 0.0 { (pc_hits / pc_queries) * 100.0 } else { 0.0 }
+
+    let spec_d = vllm_spec_d
+    let spec_a = vllm_spec_a
+    let spec_rate: f64 = if spec_d > 0.0 {
+        spec_a / spec_d
+    } else if has_vllm_spec_rate {
+        vllm_spec_rate
+    } else {
+        0.0
+    }
+
+    match resolved_engine {
+        "hix2" => {
+            if !has_vllm_running && has_hix2_running {
+                running = hix2_running
+            }
+            if !has_vllm_waiting && has_hix2_waiting {
+                waiting = hix2_waiting
+            }
+            if !has_vllm_kv && !has_vllm_kv_old && has_hix2_kv_total && has_hix2_kv_free && hix2_kv_total > 0.0 {
+                kv_ratio = (hix2_kv_total - hix2_kv_free) / hix2_kv_total
+            }
+            if !has_vllm_gen && has_hix2_decode_steps {
+                gen_tokens = hix2_decode_steps
+            }
+            if !has_vllm_prompt && (has_hix2_saved || has_hix2_computed) {
+                prompt_tokens = hix2_computed + hix2_saved
+            }
+            if !has_pc && (has_hix2_saved || has_hix2_computed) {
+                let total = hix2_computed + hix2_saved
+                if total > 0.0 {
+                    pc_hit_pct = (hix2_saved / total) * 100.0
+                }
+            }
+            if !has_vllm_spec_d && has_hix2_spec_d {
+                spec_d = hix2_spec_d
+            }
+            if !has_vllm_spec_a && has_hix2_spec_a {
+                spec_a = hix2_spec_a
+            }
+            if spec_d > 0.0 {
+                spec_rate = spec_a / spec_d
+            } else if has_hix2_spec_rate && hix2_spec_rate > 0.0 {
+                spec_rate = hix2_spec_rate
+            }
+        }
+        "radiance" => {
+            if has_rad_gen {
+                gen_tokens = rad_gen
+            }
+            if has_rad_prompt {
+                prompt_tokens = rad_prompt
+            }
+            if !has_vllm_waiting && has_rad_waiting {
+                waiting = rad_waiting
+            }
+            if !has_pc && has_rad_pc_rate {
+                pc_hit_pct = rad_pc_rate * 100.0
+            }
+            if !has_vllm_spec_d && !has_vllm_spec_a && (has_rad_spec_d || has_rad_spec_a || has_rad_spec_rate) {
+                if rad_spec_d > 0.0 {
+                    spec_rate = rad_spec_a / rad_spec_d
+                } else if rad_spec_rate > 0.0 {
+                    spec_rate = rad_spec_rate
+                }
+            }
+        }
+        "strata" => {
+            if !has_pc && has_strata_hit_rate {
+                pc_hit_pct = strata_hit_rate * 100.0
+            }
+        }
+        "tensorfold" => {
+            if !has_vllm_running && has_tf_running {
+                running = tf_running
+            }
+            if !has_vllm_waiting && has_tf_waiting {
+                waiting = tf_waiting
+            }
+            if !has_vllm_kv && !has_vllm_kv_old {
+                if has_tf_kv {
+                    kv_ratio = tf_kv_max
+                } else if has_tf_kv_old {
+                    kv_ratio = tf_kv_old_max
+                }
+            }
+            if !has_vllm_prompt && has_tf_prompt {
+                prompt_tokens = tf_prompt
+            }
+            if !has_vllm_gen && has_tf_gen {
+                gen_tokens = tf_gen + tf_gen_running
+            }
+            if !has_vllm_spec_d && has_tf_spec_d {
+                spec_d = tf_spec_d
+            }
+            if !has_vllm_spec_a && has_tf_spec_a {
+                spec_a = tf_spec_a
+            }
+            if spec_d > 0.0 {
+                spec_rate = spec_a / spec_d
+            }
+        }
+        "llama.cpp" => {
+            if !has_vllm_running && has_llama_running {
+                running = llama_running
+            }
+            if !has_vllm_waiting && has_llama_waiting {
+                waiting = llama_waiting
+            }
+            if !has_vllm_prompt && has_llama_prompt {
+                prompt_tokens = llama_prompt
+            }
+            if !has_vllm_gen && has_llama_gen {
+                gen_tokens = llama_gen
+            }
+            if !has_pc && has_llama_cached && prompt_tokens > 0.0 {
+                pc_hit_pct = (llama_cached / prompt_tokens) * 100.0
+            }
+            if !has_vllm_spec_d && has_llama_spec_d {
+                spec_d = llama_spec_d
+            }
+            if !has_vllm_spec_a && has_llama_spec_a {
+                spec_a = llama_spec_a
+            }
+            if spec_d > 0.0 {
+                spec_rate = spec_a / spec_d
+            }
+        }
+        _ => {}
+    }
+
+    EngineStats {
+        engine: resolved_engine,
+        running,
+        waiting,
+        kv_cache_usage_pct: kv_ratio * 100.0,
+        prompt_tokens_total: prompt_tokens,
+        generation_tokens_total: gen_tokens,
+        prefix_cache_hit_pct: pc_hit_pct,
+        spec_accept_rate: spec_rate,
+        raw_metric_count: raw_count,
+    }
+}
+
+/// Appends `pt` to the bounded ring-buffer stored under `key` in `hist`.
+/// Keeps at most the newest `max_points` samples.
+pub fn record_sample(mut hist: Map<str, Vec<HistoryPoint>>, key: str, pt: HistoryPoint, max_points: u64) {
+    if max_points == 0 {
+        return
+    }
+    let samples: Vec<HistoryPoint> = match hist.remove(key) {
+        .Some(existing) => existing,
+        .None => Vec.new(),
+    }
+    samples.push(HistoryPoint {
+        ts_ms: pt.ts_ms,
+        running: pt.running,
+        waiting: pt.waiting,
+        kv_pct: pt.kv_pct,
+        tok_s: pt.tok_s,
+    })
+    let n = samples.len()
+    if n <= max_points {
+        hist.insert(key.clone(), move samples)
+        return
+    }
+    let drop = n - max_points
+    let kept: Vec<HistoryPoint> = Vec.with_capacity(max_points)
+    let i = drop
+    while i < n {
+        if samples.get_view(i) is .Some(v) {
+            kept.push(HistoryPoint {
+                ts_ms: v.ts_ms,
+                running: v.running,
+                waiting: v.waiting,
+                kv_pct: v.kv_pct,
+                tok_s: v.tok_s,
+            })
+        }
+        i += 1
+    }
+    hist.insert(key.clone(), move kept)
+}
+
+priv fn max_seen(seen: bool, cur: f64, val: f64) -> f64 {
+    if !seen || val > cur {
+        return val
+    }
+    cur
+}
+
+priv fn parse_metric_line(raw_line: str) -> Option<MetricSample> {
+    let line = raw_line.trim()
+    if line.is_empty() || line.starts_with("#") {
+        return .None
+    }
+    let b: [u8] = line
+    let n = b.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = b[i]
+        if ch == '{' || ch == ' ' || ch == '\t' {
+            break
+        }
+        i += 1
+    }
+    if i == 0 || i >= n {
+        return .None
+    }
+    let name = line[0..i].clone()
+    let rest_start = i
+    if b[i] == '{' {
+        let j = i + 1
+        let in_quote = false
+        let escaped = false
+        let closed = false
+        while j < n {
+            let ch = b[j]
+            if escaped {
+                escaped = false
+            } else if in_quote && ch == '\\' {
+                escaped = true
+            } else if ch == '"' {
+                in_quote = !in_quote
+            } else if !in_quote && ch == '}' {
+                rest_start = j + 1
+                closed = true
+                break
+            }
+            j += 1
+        }
+        if !closed {
+            return .None
+        }
+    }
+    while rest_start < n && (b[rest_start] == ' ' || b[rest_start] == '\t') {
+        rest_start += 1
+    }
+    if rest_start >= n {
+        return .None
+    }
+    let val_end = rest_start
+    while val_end < n && b[val_end] != ' ' && b[val_end] != '\t' {
+        val_end += 1
+    }
+    let val_str = line[rest_start..val_end]
+    let .Some(value) = parse_f64_opt(val_str) else { return .None }
+    if value != value {
+        return .None
+    }
+    .Some(MetricSample { name, value })
+}
+
+priv fn parse_f64_opt(s: str) -> Option<f64> {
+    try {
+        .Some(std.num.parse_f64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}

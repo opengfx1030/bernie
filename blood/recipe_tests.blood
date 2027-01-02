@@ -1,0 +1,343 @@
+/// Unit tests for `bernie.recipe` parsing, validation, fitting, planning, sync tar safety, and export.
+namespace bernie.recipe.tests
+
+priv const VALID_DIGEST: str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+priv fn sample_v2_yaml() -> str {
+    """
+schema: 2
+name: IQ3R-L MTP TP1
+description: Long-context tuned recipe
+status: experimental
+engine:
+  name: vllm-rdna
+  repo: https://github.com/opengfx1030/vllm-rdna
+  ref: main
+  commit: deadbeef
+model:
+  source: org/iq3r-l
+  format: iq3r
+  max_seq_len: 204800
+  download_gb: 28.5
+hardware:
+  arch: [gfx1030]
+  gpus: 2
+  min_vram_gib_per_gpu: 24
+  min_ram_gib: 64
+  rocm_min: "6.4"
+  topology: same_switch
+  tested_gpus: [W7800]
+runtime:
+  default_mode: docker
+  docker:
+    image: localhost:5000/opengfx1030/vllm:dev
+    digest: sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    shm_size: 32g
+    device_access: cdi
+env:
+  HSA_ENABLE_SDMA: "0"
+  DROP_ME: null
+args:
+  tensor-parallel-size: 2
+  max-model-len: 204800
+  kv-cache-dtype: int8
+variants:
+  short:
+    description: 64K variant
+    args:
+      max-model-len: 65536
+      kv-cache-dtype: null
+    env:
+      HSA_ENABLE_SDMA: null
+receipts:
+  - stage: partial
+    mode: docker
+    envelope:
+      power_cap_w: 180
+      gpu: W7800
+    decode_c1:
+      code512:
+        dec_tok_s: 21.5
+  - stage: B
+    mode: docker
+    engine_commit: deadbeef
+    image_digest: sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    envelope:
+      power_cap_w: 180
+      max_seqs: 4
+      gpu: W7800
+    gates:
+      kfd_evicted_ms_delta: 0
+      cached_tokens_cold: 0
+      zero_nans: true
+      needle_all_pass: true
+    cold_prefill:
+      - tier: 200K
+        prompt_tok: 200000
+        eff_pf_tok_s: 1450.0
+        needle: pass
+    decode_c1:
+      math512:
+        dec_tok_s: 34.2
+      code512:
+        dec_tok_s: 31.0
+    concurrent:
+      - c: 4
+        agg_tok_s: 92.4
+    mixed:
+      stalls_250ms: 0
+"""
+}
+
+priv fn make_valid_stage_b_recipe() -> bernie.recipe.Recipe {
+    let r = bernie.recipe.empty_recipe("iq3r-stage-b")
+    r.schema = 2
+    r.name = "IQ3R Stage B"
+    r.status = "validated"
+    r.engine = "vllm"
+    r.engine_pin = bernie.recipe.EnginePin { name: "vllm-rdna", commit: "abc123" }
+    r.model = bernie.recipe.Model {
+        source: "org/model",
+        max_seq_len: 204800,
+        download_gb: 28.5,
+    }
+    r.hardware = bernie.recipe.Hardware {
+        arch: ["gfx1030"],
+        gpus: 1,
+        tested_gpus: ["W7800"],
+    }
+    r.runtime = bernie.recipe.Runtime {
+        default_mode: "docker",
+        docker: .Some(bernie.recipe.DockerRuntime {
+            image: "ghcr.io/opengfx1030/vllm:latest",
+            digest: VALID_DIGEST,
+        }),
+    }
+    r.receipts = [
+        bernie.recipe.Receipt {
+            stage: "B",
+            mode: "docker",
+            engine_commit: "abc123",
+            image_digest: VALID_DIGEST,
+            power_cap_w: 180.0,
+            max_seqs: 4,
+            gates: bernie.recipe.ReceiptGates {
+                kfd_evicted_ms_delta: .Some(0),
+                cached_tokens_cold: .Some(0),
+                zero_nans: .Some(true),
+                needle_all_pass: .Some(true),
+            },
+            cold_prefill: [
+                bernie.recipe.ColdPrefillPoint {
+                    tier: "200K",
+                    prompt_tok: 200000,
+                    eff_pf_tok_s: 1500.0,
+                    needle: "pass",
+                },
+            ],
+            math512_dec_tok_s: 30.0,
+            code512_dec_tok_s: 28.0,
+            concurrent_c4_agg_tok_s: 88.0,
+            has_concurrent_c4: true,
+            has_mixed: true,
+            mixed_stalls_250ms: .Some(0),
+        },
+    ]
+    r
+}
+
+priv fn make_tgz(entries: [(str, bernie.recipe.tests.TarKind, str)]) -> Vec<u8> {
+    let w = tar.Writer.with_options(tar.Options.raw())
+    let raw: Vec<u8> = []
+    for i in 0..entries.len() {
+        let (path, kind, payload) = entries[i]
+        let bytes = std.bytes.of_str(payload)
+        let hdr = match kind {
+            .File => tar.Header.file(path, bytes.len()),
+            .Dir => tar.Header.dir(path),
+            .Symlink => tar.Header.symlink(path, "/etc/passwd"),
+            .Hardlink => tar.Header.hardlink(path, "recipes/a.recipe.yaml"),
+        }
+        if kind == .File {
+            w.write_entry(hdr, bytes.view_of(), mut raw) catch { _ => { assert false } }
+        } else {
+            w.write_entry(hdr, [], mut raw) catch { _ => { assert false } }
+        }
+    }
+    w.finish(mut raw) catch { _ => { assert false } }
+    std.compress.gzip.compress(raw.view_of())
+}
+
+@derive(Copy, Eq)
+priv enum TarKind { File, Dir, Symlink, Hardlink }
+
+test "parse v2 yaml including download_gb and normalization" {
+    let parsed = bernie.recipe.parse_v2_yaml("iq3r-l-mtp_tp1_48gb.recipe.yaml", sample_v2_yaml())
+    let .Ok(r) = parsed else { assert false; return }
+    assert r.id == "iq3r-l-mtp_tp1_48gb"
+    assert r.engine == "vllm"
+    assert r.engine_pin.commit == "deadbeef"
+    assert r.model.download_gb == 28.5
+    assert r.model.max_seq_len == 204800
+    assert r.hardware.gpus == 2
+    assert r.hardware.topology == "same_switch"
+    assert (r.env.lookup_str("HSA_ENABLE_SDMA") ?? "") == "0"
+    assert (r.env.lookup_str("DROP_ME") ?? "") == bernie.recipe.NULL_SENTINEL
+    assert r.variants.contains_str("short")
+    assert r.receipts.len() == 2
+
+    let llama_parsed = bernie.recipe.parse_v2_yaml("demo.recipe.yaml", "schema: 2\nname: Demo\nstatus: reference\nengine: llama-cpp\nmodel:\n  source: org/gguf\n  download_gb: 12\nhardware:\n  arch: [gfx1030]\n  gpus: 1\n")
+    let .Ok(lr) = llama_parsed else { assert false; return }
+    assert lr.engine == "llama.cpp"
+    assert lr.model.download_gb == 12.0
+}
+
+test "parse legacy env recipes for vllm-rdna and hix2" {
+    let env_text = "# Demo vLLM\nHOST=127.0.0.1\nPORT=18000\nTP=2\nTUNED_CONFIG=1\nREQUIRED_VARS=TOK_DIR\n"
+    let side_yaml = "host: \"$${HOST}\"\nport: $${PORT}\ntensor-parallel-size: $${TP}\nmax-model-len: $${MAX_LEN:-65536}\n"
+    let res = bernie.recipe.parse_env_recipe("recipes/vllm-rdna/demo/qwen.env", "vllm-rdna", env_text, ".yaml", side_yaml, "ghcr.io/opengfx1030/vllm:dev")
+    let .Ok(r) = res else { assert false; return }
+    assert r.engine == "vllm"
+    assert r.hardware.gpus == 2
+    assert (r.env.lookup_str("VLLM_TUNED_CONFIG_FOLDER") ?? "") == bernie.recipe.IMAGE_TUNED_MOE
+    assert r.inputs.contains_str("TOK_DIR")
+    assert r.inputs.contains_str("MODEL")
+    assert r.runtime.docker is .Some(_)
+
+    let h_env = "HOST=127.0.0.1\nPORT=8080\nGPUS=0,1\n"
+    let h_args = "serve\n--model\n$${MODEL}\n--arch\ngfx1030\n--flash-attn\n"
+    let h_res = bernie.recipe.parse_env_recipe("recipes/hix2/demo/m.env", "hix2", h_env, ".args", h_args, "")
+    let .Ok(hr) = h_res else { assert false; return }
+    assert hr.engine == "hix2"
+    assert hr.hardware.gpus == 2
+    assert (hr.args.lookup_str("flash-attn") ?? "") == "true"
+}
+
+test "context_tier and extract_perf_headline prefer stage B" {
+    assert bernie.recipe.context_tier(262144) == "262K+"
+    assert bernie.recipe.context_tier(204800) == "200K"
+    assert bernie.recipe.context_tier(131072) == "128K"
+    assert bernie.recipe.context_tier(65536) == "64K"
+    assert bernie.recipe.context_tier(32768) == ""
+
+    let .Ok(r) = bernie.recipe.parse_v2_yaml("x.recipe.yaml", sample_v2_yaml()) else { assert false; return }
+    let .Some(h) = bernie.recipe.extract_perf_headline(r.receipts.view_of()) else { assert false; return }
+    assert h.stage == "B"
+    assert h.decode_c1_tok_s == 34.2
+    assert h.prefill_tok_s == 1450.0
+    assert h.peak_agg_tok_s == 92.4
+    assert h.receipt_count == 2
+}
+
+test "validate_recipe stage B pass and fail cases" {
+    let ok_r = make_valid_stage_b_recipe()
+    assert bernie.recipe.validate_recipe(ok_r).len() == 0
+
+    let bad_seq = bernie.recipe.clone_recipe(ok_r)
+    bad_seq.model.max_seq_len = 131072
+    assert bernie.recipe.validate_recipe(bad_seq).len() > 0
+
+    let bad_digest = bernie.recipe.clone_recipe(ok_r)
+    bad_digest.receipts[0].image_digest = "sha256:short"
+    assert bernie.recipe.validate_recipe(bad_digest).len() > 0
+
+    let bad_kfd = bernie.recipe.clone_recipe(ok_r)
+    bad_kfd.receipts[0].gates.kfd_evicted_ms_delta = .Some(5)
+    assert bernie.recipe.validate_recipe(bad_kfd).len() > 0
+
+    let bad_nans = bernie.recipe.clone_recipe(ok_r)
+    bad_nans.receipts[0].gates.zero_nans = .Some(false)
+    assert bernie.recipe.validate_recipe(bad_nans).len() > 0
+
+    let bad_conc = bernie.recipe.clone_recipe(ok_r)
+    bad_conc.receipts[0].has_concurrent_c4 = false
+    assert bernie.recipe.validate_recipe(bad_conc).len() > 0
+
+    let bad_mixed = bernie.recipe.clone_recipe(ok_r)
+    bad_mixed.receipts[0].mixed_stalls_250ms = .None
+    assert bernie.recipe.validate_recipe(bad_mixed).len() > 0
+
+    let no_receipts = bernie.recipe.clone_recipe(ok_r)
+    no_receipts.receipts = []
+    assert bernie.recipe.validate_recipe(no_receipts).len() > 0
+}
+
+test "pinned_image preserves registry port and appends digest" {
+    let d = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert bernie.recipe.pinned_image("localhost:5000/opengfx1030/vllm:dev", d) == "localhost:5000/opengfx1030/vllm@sha256:$d"
+    assert bernie.recipe.pinned_image("ghcr.io/org/img:v1@sha256:old", "sha256:$d") == "ghcr.io/org/img@sha256:$d"
+    assert bernie.recipe.pinned_image("localhost:5000/opengfx1030/vllm", "sha256:$d") == "localhost:5000/opengfx1030/vllm@sha256:$d"
+}
+
+test "build_plan applies variant, pins digest, and warns on latest" {
+    let .Ok(r) = bernie.recipe.parse_v2_yaml("qwen.recipe.yaml", sample_v2_yaml()) else { assert false; return }
+    let .Ok(p) = bernie.recipe.build_plan(r, bernie.recipe.PlanOptions {
+        mode: "container",
+        variant: "short",
+        sets: [],
+        gpus: [],
+        has_gpu_data: false,
+    }) else { assert false; return }
+    assert p.variant == "short"
+    assert p.image == "localhost:5000/opengfx1030/vllm@$VALID_DIGEST"
+    assert p.image_digest == VALID_DIGEST
+    assert !p.env.contains_str("HSA_ENABLE_SDMA")
+    assert p.args.contains("65536")
+    assert !p.args.contains("--kv-cache-dtype")
+
+    let .Ok(pl) = bernie.recipe.build_plan(r, bernie.recipe.PlanOptions {
+        mode: "container",
+        use_latest_tag: true,
+        sets: [],
+        gpus: [],
+        has_gpu_data: false,
+    }) else { assert false; return }
+    assert pl.image == "localhost:5000/opengfx1030/vllm:dev"
+    assert pl.image_digest.is_empty()
+    assert pl.warnings.len() == 1
+    assert pl.warnings[0].contains("--latest")
+}
+
+test "extract_tar_gz_safe extracts allowlisted files and rejects unsafe entries" {
+    provide { std.sys.MemFs() } {
+        let valid = make_tgz([
+            ("recipes-main/", .Dir, ""),
+            ("recipes-main/engines.lock", .File, "vllm-rdna\tmain\tabc\timg\n"),
+            ("recipes-main/recipes/demo.recipe.yaml", .File, "schema: 2\n"),
+            ("recipes-main/README.md", .File, "ignored"),
+        ])
+        let res = bernie.recipe.extract_tar_gz_safe(valid.view_of(), "/cat")
+        let .Ok(count) = res else { assert false; return }
+        assert count == 2
+        assert (std.sys.Fs.exists("/cat/engines.lock") catch { _ => false })
+        assert (std.sys.Fs.exists("/cat/recipes/demo.recipe.yaml") catch { _ => false })
+        assert !(std.sys.Fs.exists("/cat/README.md") catch { _ => false })
+
+        let traversal = make_tgz([("recipes/../evil", .File, "x")])
+        assert bernie.recipe.extract_tar_gz_safe(traversal.view_of(), "/bad1").is_err()
+
+        let abs = make_tgz([("/etc/passwd", .File, "x")])
+        assert bernie.recipe.extract_tar_gz_safe(abs.view_of(), "/bad2").is_err()
+
+        let sym = make_tgz([("recipes/link", .Symlink, "")])
+        assert bernie.recipe.extract_tar_gz_safe(sym.view_of(), "/bad3").is_err()
+
+        let hard = make_tgz([("recipes/hard", .Hardlink, "")])
+        assert bernie.recipe.extract_tar_gz_safe(hard.view_of(), "/bad4").is_err()
+    }
+}
+
+test "export_v2_yaml round-trips download_gb and export_env_bundle works" {
+    let r = make_valid_stage_b_recipe()
+    let yaml_out = bernie.recipe.export_v2_yaml(r)
+    assert yaml_out.contains("download_gb: 28.5")
+    let .Ok(rt) = bernie.recipe.parse_v2_yaml("roundtrip.recipe.yaml", yaml_out) else { assert false; return }
+    assert rt.model.download_gb == 28.5
+    assert rt.status == "validated"
+    assert bernie.recipe.validate_recipe(rt).len() == 0
+
+    let (env_text, ext, side_text) = bernie.recipe.export_env_bundle(r)
+    assert ext == ".yaml"
+    assert env_text.contains("TP=")
+    assert side_text.contains("tensor-parallel-size")
+}
