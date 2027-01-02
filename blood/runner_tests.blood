@@ -243,7 +243,7 @@ test "tail_logs reads last lines from serve.log on MemFs" {
 }
 
 test "chat_once and smoke_test validate prompts urls and schemes" {
-    provide { std.sys.Process.Test, std.sys.Clock.Fixed } {
+    provide { std.sys.Env.Test, std.sys.MemFs(), std.sys.Net.Live, std.sys.Process.Test, std.sys.Clock.Fixed } {
         assert bernie.runner.chat_once("http://127.0.0.1:8000", "m", "", 64).is_err()
         assert bernie.runner.chat_once("http://127.0.0.1:8000", "m", "   \n\t ", 64).is_err()
 

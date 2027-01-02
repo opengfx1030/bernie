@@ -573,7 +573,7 @@ fn run_compose_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
     }
 }
 
-fn run_smoke_cmd(opts: CliOpts) -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+fn run_smoke_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let target = if (opts.pos.len() > 1) {
         opts.pos[1].clone()
     } else if (!opts.url.is_empty()) {
@@ -583,7 +583,7 @@ fn run_smoke_cmd(opts: CliOpts) -> u8 needs { std.sys.Process, std.sys.Clock, st
     }
     match bernie.runner.smoke_test(target, opts.model) {
         .Ok(res) => {
-            if (opts.json) { writeln(std.json.encode(res)) } else { writeln("ok=${res.ok} latency_ms=${res.latency_ms} reply=${res.reply}") }
+            if (opts.json) { writeln(std.json.encode(res)) } else { writeln("ok=${res.ok} ttft_ms=${res.ttft_ms} tok_s=${res.tok_s} check=${res.check} reply=${res.reply}") }
             if (res.ok) { 0 } else { 1 }
         }
         .Err(msg) => {
@@ -593,7 +593,7 @@ fn run_smoke_cmd(opts: CliOpts) -> u8 needs { std.sys.Process, std.sys.Clock, st
     }
 }
 
-fn run_chat_cmd(opts: CliOpts) -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+fn run_chat_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     if (opts.pos.len() < 2) {
         std.sys.Stdio.eprintln("chat requires a prompt")
         return 2
@@ -724,7 +724,7 @@ fn run_tune_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
     2
 }
 
-fn run_bench_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+fn run_bench_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let sub = if (opts.pos.len() > 1) { opts.pos[1].clone() } else { "list" }
     if (sub == "list") {
         let rs = bernie.bench.list_results()
@@ -863,7 +863,13 @@ pub fn main() -> u8 {
         if (cmd == "smoke") { return run_smoke_cmd(opts) }
         if (cmd == "chat") { return run_chat_cmd(opts) }
         if (cmd == "tune") { return run_tune_cmd(opts) }
-        if (cmd == "bench") { return run_bench_cmd(opts) }
+        if (cmd == "bench") {
+            let code: u8 = 0
+            provide { std.tasks.PoolTasks } {
+                code = run_bench_cmd(opts)
+            }
+            return code
+        }
         if (cmd == "mcp") { return run_mcp(opts) }
         if (cmd == "dash") {
             let err_msg = ""

@@ -11,6 +11,7 @@ pub const SHA_PREFIX_LEN: u64 = 12
 
 priv const MANIFEST_NAME: str = "profile.json"
 priv const POWER_FILE_NAME: str = "power.json"
+priv const MAX_WALK_DEPTH: u64 = 8
 
 /// Observed power cap state for one GPU (watts). path is the power1_cap file.
 @derive(std.Json)
@@ -102,6 +103,9 @@ pub fn power_status(root: str, gpus: [bernie.machine.Gpu]) -> Vec<PowerState> ne
             continue
         }
         let dev = join_under_root(root, gpus[i].sysfs_path)
+        if dev.is_empty() {
+            continue
+        }
         let hw = hwmon_dir(dev)
         if hw.is_empty() {
             continue
@@ -226,6 +230,41 @@ pub fn save_power_desired(file: str, d: PowerDesired) -> Result<(), str> needs {
 pub fn power_root_command(binary: str, file: str) -> str {
     let bin = if binary.is_empty() { "bernie" } else { binary }
     "sudo ${shell_quote(bin)} tune power apply --file ${shell_quote(file)}"
+}
+
+/// Returns the root commands an operator runs to install and enable
+/// bernie-power.service and bernie-power.path. bernie only prints them and never runs sudo.
+pub fn power_install_commands(binary: str, file: str) -> Vec<str> {
+    let bin = if binary.is_empty() { "bernie" } else { binary }
+    let q_bin = shell_quote(bin)
+    let q_file = shell_quote(file)
+    let q_svc = shell_quote(POWER_SERVICE_UNIT)
+    let q_path = shell_quote(POWER_PATH_UNIT)
+    let cmds: Vec<str> = [
+        "sudo install -m644 $q_svc /etc/systemd/system/$POWER_SERVICE_UNIT",
+        "sudo install -m644 $q_path /etc/systemd/system/$POWER_PATH_UNIT",
+        "sudo systemctl daemon-reload",
+        "sudo systemctl enable --now $POWER_SERVICE_UNIT $POWER_PATH_UNIT",
+        "sudo $q_bin tune power apply --file $q_file",
+    ]
+    cmds
+}
+
+/// Returns the root commands an operator runs to disable and remove
+/// bernie-power.service and bernie-power.path. bernie only prints them and never runs sudo.
+pub fn power_remove_commands() -> Vec<str> {
+    let cmds: Vec<str> = [
+        "sudo systemctl disable --now $POWER_PATH_UNIT $POWER_SERVICE_UNIT",
+        "sudo rm -f /etc/systemd/system/$POWER_PATH_UNIT /etc/systemd/system/$POWER_SERVICE_UNIT",
+        "sudo systemctl daemon-reload",
+    ]
+    cmds
+}
+
+/// Resolves the desired power cap (watts) for one GPU.
+/// Resolution order: by_pci (exact or ASCII-lowercase) -> by_index -> default_w -> .None.
+pub fn resolve_gpu_desired(d: PowerDesired, hip_index: u64, pci: str) -> Option<f64> {
+    resolve_desired_w(d, hip_index, pci)
 }
 
 /// Applies desired power caps to sysfs hwmon power1_cap files.
@@ -367,7 +406,7 @@ pub fn discover_tunableop_profiles(dir: str) -> Vec<TunableProfile> needs { std.
         return []
     }
     let out: Vec<TunableProfile> = []
-    walk_tunableop_dir(dir, mut out)
+    walk_tunableop_dir(dir, 0, mut out)
     out.sort_by { a, b => std.text.cmp(a.name, b.name) }
     out
 }
@@ -443,7 +482,10 @@ pub fn match_tunableop(
     }
 }
 
-priv fn walk_tunableop_dir(dir: str, mut out: Vec<TunableProfile>) needs { std.sys.Fs } {
+priv fn walk_tunableop_dir(dir: str, depth: u64, mut out: Vec<TunableProfile>) needs { std.sys.Fs } {
+    if depth > MAX_WALK_DEPTH {
+        return
+    }
     let entries = fs_list_opt(dir)
     for i in 0..entries.len() {
         let name = entries[i].name
@@ -454,8 +496,8 @@ priv fn walk_tunableop_dir(dir: str, mut out: Vec<TunableProfile>) needs { std.s
                     out.push(pr)
                 }
             }
-        } else if is_real_dir_opt(full) {
-            walk_tunableop_dir(full, mut out)
+        } else if depth < MAX_WALK_DEPTH && is_real_dir_opt(full) {
+            walk_tunableop_dir(full, depth + 1, mut out)
         }
     }
 }
@@ -492,8 +534,14 @@ priv fn parse_profile_manifest(text: str, dir: str) -> Option<TunableProfile> ne
 priv fn discover_rank_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
     let ranks: Vec<str> = []
     for e in fs_list_opt(dir) {
+        if e.kind != .File {
+            continue
+        }
         if e.name.starts_with("tunableop_results") && e.name.ends_with(".csv") {
-            ranks.push(e.name.clone())
+            let full = std.path.join(dir, e.name)
+            if is_regular_file_opt(full) {
+                ranks.push(e.name.clone())
+            }
         }
     }
     ranks.sort()
@@ -603,6 +651,12 @@ priv fn find_gpu_pci(gpus: [bernie.machine.Gpu], hip_index: u64) -> str {
 }
 
 priv fn join_under_root(root: str, rel: str) -> str {
+    let parts = rel.split("/")
+    for i in 0..parts.len() {
+        if parts[i] == ".." {
+            return ""
+        }
+    }
     let base = if root.is_empty() { "/" } else { root }
     let trimmed = if rel.starts_with("/") {
         rel[1..rel.len()].clone()

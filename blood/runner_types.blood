@@ -65,11 +65,15 @@ pub struct SmokeResult {
     pub url: str = "",
     pub model: str = "",
     pub latency_ms: u64 = 0,
+    pub ttft_ms: f64 = 0.0,
+    pub output_tokens: u64 = 0,
+    pub tok_s: f64 = 0.0,
+    pub check: str = "",
     pub reply: str = "",
     pub error: str = "",
 }
 
-/// Outcome of a single non-streaming chat completion request.
+/// Outcome of a single chat completion request (streamed when direct HTTP).
 @derive(std.Json)
 pub struct ChatResult {
     pub ok: bool = false,
@@ -80,6 +84,8 @@ pub struct ChatResult {
     pub prompt_tokens: u64 = 0,
     pub completion_tokens: u64 = 0,
     pub latency_ms: u64 = 0,
+    pub ttft_ms: f64 = 0.0,
+    pub tok_s: f64 = 0.0,
     pub error: str = "",
 }
 

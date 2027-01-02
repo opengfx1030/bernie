@@ -886,156 +886,59 @@ pub fn tail_logs(name: str, lines: u64) -> Result<str, str> needs { std.sys.Env,
     }
 }
 
-priv fn elapsed_ms(t0: u64, t1: u64) -> u64 {
-    if t1 <= t0 {
-        0
-    } else {
-        (t1 - t0) / 1_000_000
-    }
-}
-
-priv fn curl_json_post(endpoint: str, payload: str) -> Result<str, str> needs { std.sys.Process } {
-    if has_ctl_or_nul(endpoint) {
-        return .Err("endpoint URL contains control characters or NUL bytes")
-    }
-    let cmd = std.sys.command("curl")
-    std.sys.arg(mut cmd, "-sS")
-    std.sys.arg(mut cmd, "--noproxy")
-    std.sys.arg(mut cmd, "*")
-    std.sys.arg(mut cmd, "--proto")
-    std.sys.arg(mut cmd, "=http,https")
-    std.sys.arg(mut cmd, "--proto-redir")
-    std.sys.arg(mut cmd, "=http,https")
-    std.sys.arg(mut cmd, "--max-redirs")
-    std.sys.arg(mut cmd, "0")
-    std.sys.arg(mut cmd, "--max-filesize")
-    std.sys.arg(mut cmd, "$MAX_CURL_FILESIZE")
-    std.sys.arg(mut cmd, "--max-time")
-    std.sys.arg(mut cmd, "30")
-    std.sys.arg(mut cmd, "-H")
-    std.sys.arg(mut cmd, "Content-Type: application/json")
-    std.sys.arg(mut cmd, "-d")
-    std.sys.arg(mut cmd, payload)
-    std.sys.arg(mut cmd, "--")
-    std.sys.arg(mut cmd, endpoint)
-    std.sys.timeout(mut cmd, CURL_TIMEOUT_NS)
-    let out = std.sys.Process.run_status(cmd) catch {
-        e => return .Err("curl failed: ${std.text.show(e)}"),
-    }
-    if out.timed_out {
-        return .Err("request timed out")
-    }
-    if !exit_ok(out.status) {
-        let msg = bernie.support.redact.scrub_text(out.stderr.trim())
-        return .Err("curl failed: $msg")
-    }
-    .Ok(out.stdout)
-}
-
 priv fn build_chat_payload(model: str, prompt: str, max_tokens: u64) -> str {
     let prompt_json = std.json.encode(prompt)
     if model.is_empty() {
-        "{\"messages\":[{\"role\":\"user\",\"content\":$prompt_json}],\"max_tokens\":$max_tokens,\"stream\":false}"
+        "{\"messages\":[{\"role\":\"user\",\"content\":$prompt_json}],\"max_tokens\":$max_tokens,\"stream\":true,\"stream_options\":{\"include_usage\":true}}"
     } else {
         let model_json = std.json.encode(model)
-        "{\"model\":$model_json,\"messages\":[{\"role\":\"user\",\"content\":$prompt_json}],\"max_tokens\":$max_tokens,\"stream\":false}"
+        "{\"model\":$model_json,\"messages\":[{\"role\":\"user\",\"content\":$prompt_json}],\"max_tokens\":$max_tokens,\"stream\":true,\"stream_options\":{\"include_usage\":true}}"
     }
 }
 
-priv fn extract_api_error(cur: std.json.Cursor) -> Option<str> {
-    let err_cur = try {
-        cur.opt_field("error")?
-    } catch {
-        std.json.Bad { .. } => return .None,
-    }
-    let .Some(ec) = err_cur else { return .None }
-    let as_msg = try {
-        ec.opt_str("message")?
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
-    if as_msg is .Some(m) {
-        return .Some(m)
-    }
-    let as_s: Option<str> = try {
-        .Some(ec.as_str()?)
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
-    if as_s is .Some(s) {
-        return .Some(s)
-    }
-    .Some("server returned error")
-}
-
-/// Sends a minimal one-turn completion via hardened `curl` to verify a server answers.
-pub fn smoke_test(url: str, model: str) -> Result<SmokeResult, str> needs { std.sys.Process, std.sys.Clock } {
+/// Sends a minimal streaming completion (`2+2`) via `bernie.httpstream` to verify a server answers.
+pub fn smoke_test(
+    url: str,
+    model: str,
+) -> Result<SmokeResult, str> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
     let (_scheme, _host, _port, base) = match validate_http_url(url) {
         .Ok(parts) => parts,
         .Err(e) => return .Err(e),
     }
     let clean_model = strip_ctl_bytes(model.trim())
-    let payload = build_chat_payload(clean_model, "Reply with OK.", 16)
-    let t0 = std.sys.Clock.now()
-    let body = match curl_json_post("$base/v1/chat/completions", payload) {
-        .Ok(b) => b,
-        .Err(e) => {
-            let ms = elapsed_ms(t0, std.sys.Clock.now())
-            return .Ok(SmokeResult {
-                ok: false,
-                url: base,
-                model: clean_model,
-                latency_ms: ms,
-                error: e,
-            })
-        }
-    }
-    let latency_ms = elapsed_ms(t0, std.sys.Clock.now())
-    let raw = std.bytes.of_str(body)
-    let cur = std.json.Cursor.new(raw.view_of())
-    if extract_api_error(cur) is .Some(err_msg) {
-        return .Ok(SmokeResult {
-            ok: false,
-            url: base,
-            model: clean_model,
-            latency_ms,
-            error: err_msg,
-        })
-    }
-    let resp_model = (try { cur.opt_str("model")? } catch { std.json.Bad { .. } => .None }) ?? clean_model
-    let reply = try {
-        let choices = cur.field("choices")?
-        let first = choices.index(0)?
-        let msg = first.field("message")?
-        msg.opt_str("content")? ?? ""
-    } catch {
-        std.json.Bad { .. } => {
-            return .Ok(SmokeResult {
-                ok: false,
-                url: base,
-                model: resp_model,
-                latency_ms,
-                error: "invalid chat completion JSON response",
-            })
-        }
+    let payload = build_chat_payload(clean_model, "What is 2+2? Reply with just the number.", 32)
+    let sr = bernie.httpstream.post_chat_stream(base, "/v1/chat/completions", payload, 30, 262_144)
+    let reply = if sr.text.is_empty() { sr.reasoning.clone() } else { sr.text.clone() }
+    let has_four = reply.contains("4")
+    let check_msg = if !sr.ok {
+        "request failed"
+    } else if has_four {
+        "2+2=4 confirmed"
+    } else {
+        "expected '4' in reply"
     }
     .Ok(SmokeResult {
-        ok: true,
+        ok: sr.ok && has_four,
         url: base,
-        model: resp_model,
-        latency_ms,
+        model: clean_model,
+        latency_ms: sr.latency_ms.to_u64(),
+        ttft_ms: sr.ttft_ms,
+        output_tokens: sr.completion_tokens,
+        tok_s: sr.decode_tok_s,
+        check: check_msg.clone(),
         reply,
+        error: sr.error,
     })
 }
 
-/// Sends one non-streaming chat completion request via hardened `curl`.
+/// Sends one streaming chat completion request via `bernie.httpstream` (never puts prompt on argv).
 /// Rejects empty or >8192-byte prompts, invalid URLs, non-http(s) schemes, and control bytes.
 pub fn chat_once(
     url: str,
     model: str,
     prompt: str,
     max_tokens: u64,
-) -> Result<ChatResult, str> needs { std.sys.Process, std.sys.Clock } {
+) -> Result<ChatResult, str> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
     let (_scheme, _host, _port, base) = match validate_http_url(url) {
         .Ok(parts) => parts,
         .Err(e) => return .Err(e),
@@ -1055,67 +958,18 @@ pub fn chat_once(
         max_tokens
     }
     let payload = build_chat_payload(clean_model, prompt, mt)
-    let t0 = std.sys.Clock.now()
-    let body = match curl_json_post("$base/v1/chat/completions", payload) {
-        .Ok(b) => b,
-        .Err(e) => {
-            let ms = elapsed_ms(t0, std.sys.Clock.now())
-            return .Ok(ChatResult {
-                ok: false,
-                url: base,
-                model: clean_model,
-                latency_ms: ms,
-                error: e,
-            })
-        }
-    }
-    let latency_ms = elapsed_ms(t0, std.sys.Clock.now())
-    let raw = std.bytes.of_str(body)
-    let cur = std.json.Cursor.new(raw.view_of())
-    if extract_api_error(cur) is .Some(err_msg) {
-        return .Ok(ChatResult {
-            ok: false,
-            url: base,
-            model: clean_model,
-            latency_ms,
-            error: err_msg,
-        })
-    }
-    let resp_model = (try { cur.opt_str("model")? } catch { std.json.Bad { .. } => .None }) ?? clean_model
-    let (text, reasoning) = try {
-        let choices = cur.field("choices")?
-        let first = choices.index(0)?
-        let msg = first.field("message")?
-        let content = msg.opt_str("content")? ?? ""
-        let r = msg.opt_str("reasoning_content")? ?? (msg.opt_str("reasoning")? ?? "")
-        (content, r)
-    } catch {
-        std.json.Bad { .. } => {
-            return .Ok(ChatResult {
-                ok: false,
-                url: base,
-                model: resp_model,
-                latency_ms,
-                error: "invalid chat completion JSON response",
-            })
-        }
-    }
-    let (prompt_tokens, completion_tokens): (u64, u64) = try {
-        match cur.opt_field("usage")? {
-            .Some(u) => (u.opt_u64("prompt_tokens")? ?? 0, u.opt_u64("completion_tokens")? ?? 0),
-            .None => (0, 0),
-        }
-    } catch {
-        std.json.Bad { .. } => (0, 0),
-    }
+    let sr = bernie.httpstream.post_chat_stream(base, "/v1/chat/completions", payload, 60, 262_144)
     .Ok(ChatResult {
-        ok: true,
+        ok: sr.ok,
         url: base,
-        model: resp_model,
-        text,
-        reasoning,
-        prompt_tokens,
-        completion_tokens,
-        latency_ms,
+        model: clean_model,
+        text: sr.text,
+        reasoning: sr.reasoning,
+        prompt_tokens: sr.prompt_tokens,
+        completion_tokens: sr.completion_tokens,
+        latency_ms: sr.latency_ms.to_u64(),
+        ttft_ms: sr.ttft_ms,
+        tok_s: sr.decode_tok_s,
+        error: sr.error,
     })
 }

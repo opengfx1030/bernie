@@ -18,6 +18,7 @@ pub struct HttpRequest {
     pub authorization: str,
     pub cookie: str,
     pub x_bernie: str,
+    pub origin: str,
     pub body: str,
 }
 
@@ -428,16 +429,45 @@ pub fn route_api_get(path: str, query: str, root: str) -> (u64, str) needs { std
             .Err(_) => bernie.tuning.empty_power_desired(),
         }
         let root_cmd = bernie.tuning.power_root_command("bernie", desired_path)
+        let install_cmds = bernie.tuning.power_install_commands("bernie", desired_path)
+        let remove_cmds = bernie.tuning.power_remove_commands()
+        let drift_count: u64 = 0
         let gpu_items: Vec<str> = []
         for i in 0..states.len() {
             let s = states[i]
-            let pci = if i < gpus.len() { gpus[i].pci.clone() } else { "" }
-            gpu_items.push("{\"hip_index\":${s.hip_index},\"name\":${std.json.encode(s.name)},\"pci\":${std.json.encode(pci)},\"cap_w\":${s.cap_w},\"min_w\":${s.min_w},\"max_w\":${s.max_w},\"drift\":false}")
+            let pci = ""
+            for gi in 0..gpus.len() {
+                if gpus[gi].hip_index == s.hip_index {
+                    pci = gpus[gi].pci.clone()
+                    break
+                }
+            }
+            let des_opt = bernie.tuning.resolve_gpu_desired(desired, s.hip_index, pci)
+            let desired_j = "null"
+            let effective_j = "null"
+            let drift = false
+            if des_opt is .Some(dw) {
+                desired_j = "$dw"
+                match bernie.tuning.clamp_power(dw, s.min_w, s.max_w) {
+                    .Ok((ew, _cl)) => {
+                        effective_j = "$ew"
+                        let diff = if s.cap_w >= ew { s.cap_w - ew } else { ew - s.cap_w }
+                        if diff > 0.5 {
+                            drift = true
+                            drift_count += 1
+                        }
+                    },
+                    .Err(_) => (),
+                }
+            }
+            gpu_items.push("{\"hip_index\":${s.hip_index},\"name\":${std.json.encode(s.name)},\"pci\":${std.json.encode(pci)},\"cap_w\":${s.cap_w},\"min_w\":${s.min_w},\"max_w\":${s.max_w},\"desired_w\":$desired_j,\"effective_w\":$effective_j,\"drift\":$drift}")
         }
         let gpus_j = "[${std.text.join(gpu_items, ",")}]"
         let des_j = std.json.encode(desired)
         let cmd_j = std.json.encode(root_cmd)
-        return (200, "{\"installed\":false,\"enabled\":false,\"active\":false,\"state\":\"not_installed\",\"desired_file\":${std.json.encode(desired_path)},\"desired_exists\":${desired_exists},\"drift_count\":0,\"gpus\":${gpus_j},\"desired\":${des_j},\"root_command\":${cmd_j}}")
+        let inst_j = std.json.encode(install_cmds)
+        let rem_j = std.json.encode(remove_cmds)
+        return (200, "{\"installed\":false,\"enabled\":false,\"active\":false,\"state\":\"not_installed\",\"desired_file\":${std.json.encode(desired_path)},\"desired_exists\":$desired_exists,\"drift_count\":$drift_count,\"gpus\":$gpus_j,\"desired\":$des_j,\"root_command\":$cmd_j,\"install_commands\":$inst_j,\"remove_commands\":$rem_j}")
     }
     if path == "/api/tuning" {
         let gpus = bernie.machine.list_gpus(root)
@@ -542,7 +572,7 @@ priv fn resolve_chat_or_smoke_target(run_name: str, req_url: str) -> Result<str,
 }
 
 /// Dispatches dashboard `POST /api/...` routes. Returns `(status_code, json_body)`.
-pub fn route_api_post(path: str, body: str) -> (u64, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn route_api_post(path: str, body: str) -> (u64, str) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
     if path == "/api/recipes/sync" {
         let source: str = ""
         if !body.trim().is_empty() {
@@ -671,7 +701,7 @@ pub fn route_api_put(path: str, body: str) -> (u64, str) needs { std.sys.Env, st
         let root_cmd = bernie.tuning.power_root_command("bernie", desired_path)
         let saved_j = std.json.encode(desired)
         let cmd_j = std.json.encode(root_cmd)
-        return (200, "{\"saved\":true,\"needs_root\":true,\"root_command\":${cmd_j},\"desired\":${saved_j}}")
+        return (200, "{\"saved\":true,\"watts\":$watts,\"clamped\":[],\"needs_root\":true,\"root_command\":$cmd_j,\"desired\":$saved_j}")
     }
     (404, json_error("no such endpoint: PUT ${path}"))
 }
@@ -695,12 +725,36 @@ pub fn route_api_delete(path: str) -> (u64, str) needs { std.sys.Env, std.sys.Fs
     (404, json_error("no such endpoint: DELETE ${path}"))
 }
 
-priv fn handle_chat_sse(body: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn handle_run_logs_sse(name: str, query: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let tail_raw = query_get(query, "tail")
+    let tail_n: u64 = if tail_raw.is_empty() { 200 } else { parse_u64_opt(tail_raw) ?? 200 }
+    match bernie.runner.tail_logs(name, tail_n) {
+        .Ok(txt) => {
+            let sse_body = ""
+            if !txt.is_empty() {
+                let lines = txt.lines()
+                for i in 0..lines.len() {
+                    let safe_line = lines[i].replace("\r", "")
+                    sse_body.push("data: $safe_line\n\n")
+                }
+            }
+            sse_body.push("event: end\ndata: \n\n")
+            let len = sse_body.len()
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: $len\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n$sse_body"
+        },
+        .Err(msg) => format_http_response(404, "application/json; charset=utf-8", json_error(msg)),
+    }
+}
+
+priv fn handle_chat_sse(body: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
     let .Ok(req) = try std.json.decode<ChatRequest>(body) else {
         return format_http_response(400, "application/json; charset=utf-8", json_error("invalid JSON body"))
     }
     if req.prompt.trim().is_empty() {
         return format_http_response(400, "application/json; charset=utf-8", json_error("prompt is empty"))
+    }
+    if req.prompt.len() > 8192 {
+        return format_http_response(400, "application/json; charset=utf-8", json_error("prompt exceeds 8192 bytes"))
     }
     let target = match resolve_chat_or_smoke_target(req.run, req.url) {
         .Ok(u) => u,
@@ -712,10 +766,17 @@ priv fn handle_chat_sse(body: str) -> str needs { std.sys.Env, std.sys.Fs, std.s
             if !res.ok {
                 return format_sse_response("error", json_error(res.error))
             }
-            let payload = std.json.encode(res)
-            let sse_body = "event: delta\ndata: {\"text\":${std.json.encode(res.text)}}\n\nevent: done\ndata: ${payload}\n\n"
+            let sse_body = ""
+            if !res.reasoning.is_empty() {
+                sse_body.push("event: reasoning\ndata: {\"text\":${std.json.encode(res.reasoning)}}\n\n")
+            }
+            if !res.text.is_empty() {
+                sse_body.push("event: delta\ndata: {\"text\":${std.json.encode(res.text)}}\n\n")
+            }
+            let done_j = "{\"ttft_ms\":${res.ttft_ms},\"output_tokens\":${res.completion_tokens},\"tok_s\":${res.tok_s}}"
+            sse_body.push("event: done\ndata: $done_j\n\n")
             let len = sse_body.len()
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${len}\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n${sse_body}"
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: $len\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n$sse_body"
         },
         .Err(msg) => format_sse_response("error", json_error(msg)),
     }
@@ -756,6 +817,7 @@ pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
     let authorization: str = ""
     let cookie: str = ""
     let x_bernie: str = ""
+    let origin: str = ""
     for i in 1..lines.len() {
         let line: str = lines[i]
         let .Ok(colon) = try line.find(":") else { continue }
@@ -766,6 +828,7 @@ pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
             "authorization" => authorization = val,
             "cookie" => cookie = val,
             "x-bernie" => x_bernie = val,
+            "origin" => origin = val,
             _ => (),
         }
     }
@@ -777,6 +840,7 @@ pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
         authorization,
         cookie,
         x_bernie,
+        origin,
         body,
     })
 }
@@ -790,7 +854,7 @@ pub fn handle_http_request_bytes(
     token: str,
     root: str,
     is_loopback_bind: bool,
-) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
     let .Some(req) = parse_http_request(raw) else {
         return str_to_bytes(format_http_response(400, "application/json; charset=utf-8", json_error("malformed HTTP request")))
     }
@@ -813,11 +877,19 @@ pub fn handle_http_request_bytes(
         if !is_loopback_bind {
             return str_to_bytes(format_http_response(404, "application/json; charset=utf-8", json_error("/mcp is served on loopback addresses only")))
         }
-        if !check_auth(token, req.authorization, "", req.cookie) {
+        if !query_token.is_empty() {
+            return str_to_bytes(format_http_response(400, "application/json; charset=utf-8", json_error("/mcp does not accept token in URL query")))
+        }
+        if !check_auth(token, req.authorization, "", "") {
             return str_to_bytes(format_http_response(401, "application/json; charset=utf-8", json_error("unauthorized")))
         }
         if req.method != "POST" {
             return str_to_bytes(format_http_response(405, "application/json; charset=utf-8", json_error("method not allowed")))
+        }
+        if !req.origin.is_empty() {
+            if req.origin == "null" || !bernie.support.netx.is_loopback(req.origin) {
+                return str_to_bytes(format_http_response(403, "application/json; charset=utf-8", json_error("cross-origin /mcp request rejected")))
+            }
         }
         let reply: str = bernie.mcp.handle_jsonrpc(req.body, root)
         if reply.is_empty() {
@@ -835,6 +907,14 @@ pub fn handle_http_request_bytes(
     if req.method == "GET" && req.path == "/api/events" {
         let snap: str = encode_telemetry_json(root)
         return str_to_bytes(format_sse_response("telemetry", snap))
+    }
+    if req.method == "GET" && req.path == "/api/telemetry" {
+        let snap: str = encode_telemetry_json(root)
+        return str_to_bytes(format_sse_response("", snap))
+    }
+    if req.method == "GET" && req.path.starts_with("/api/runs/") && req.path.ends_with("/logs") {
+        let name = req.path[10..req.path.len() - 5].clone()
+        return str_to_bytes(handle_run_logs_sse(name, req.query))
     }
     if req.method == "GET" && req.path.starts_with("/api/") {
         let (code, body) = route_api_get(req.path, req.query, root)
@@ -895,7 +975,7 @@ pub fn handle_http_request(
     token: str,
     root: str,
     is_loopback_bind: bool,
-) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
     let resp = handle_http_request_bytes(raw, web_dir, token, root, is_loopback_bind)
     std.text.from_utf8_lossy(resp.view_of())
 }

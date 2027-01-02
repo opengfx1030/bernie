@@ -51,6 +51,7 @@ test "tuning power_status reads hwmon power caps and skips missing" {
             make_gpu(0, "Radeon PRO V620", "gfx1030", "0000:03:00.0", rel0),
             make_gpu(1, "NoCap GPU", "gfx1030", "0000:04:00.0", rel1),
             make_gpu(2, "NoSysfs GPU", "gfx1100", "0000:05:00.0", ""),
+            make_gpu(3, "Traversal GPU", "gfx1030", "0000:06:00.0", "/sys/devices/pci0000:00/../0000:03:00.0"),
         ]
         let states = bernie.tuning.power_status(root, gpus.view_of())
         assert states.len() == 1
@@ -307,5 +308,99 @@ test "tuning discover_tunableop_profiles and match_tunableop" {
         assert !sha_miss.matched
         assert sha_miss.sha_prefix == "111122223333"
         assert sha_miss.profiles_checked == 2
+    }
+}
+
+test "tuning resolve_gpu_desired follows by_pci then by_index then default_w then none" {
+    let d = bernie.tuning.empty_power_desired()
+    d.by_pci.insert("0000:03:00.0", 210.0)
+    d.by_pci.insert("0000:0a:00.0", 205.0)
+    d.by_index.insert("0", 190.0)
+    d.by_index.insert("1", 175.0)
+
+    let .Some(by_pci_exact) = bernie.tuning.resolve_gpu_desired(d, 0, "0000:03:00.0") else {
+        assert false
+        return
+    }
+    assert approx_eq(by_pci_exact, 210.0, 1.0e-6)
+
+    let .Some(by_pci_case) = bernie.tuning.resolve_gpu_desired(d, 1, "0000:0A:00.0") else {
+        assert false
+        return
+    }
+    assert approx_eq(by_pci_case, 205.0, 1.0e-6)
+
+    let .Some(by_idx) = bernie.tuning.resolve_gpu_desired(d, 1, "0000:99:00.0") else {
+        assert false
+        return
+    }
+    assert approx_eq(by_idx, 175.0, 1.0e-6)
+
+    assert bernie.tuning.resolve_gpu_desired(d, 2, "0000:99:00.0").is_none()
+
+    d.default_w = 180.0
+    let .Some(by_def) = bernie.tuning.resolve_gpu_desired(d, 2, "0000:99:00.0") else {
+        assert false
+        return
+    }
+    assert approx_eq(by_def, 180.0, 1.0e-6)
+
+    let .Some(pci_over_def) = bernie.tuning.resolve_gpu_desired(d, 0, "0000:03:00.0") else {
+        assert false
+        return
+    }
+    assert approx_eq(pci_over_def, 210.0, 1.0e-6)
+
+    let .Some(idx_over_def) = bernie.tuning.resolve_gpu_desired(d, 1, "") else {
+        assert false
+        return
+    }
+    assert approx_eq(idx_over_def, 175.0, 1.0e-6)
+}
+
+test "tuning power_install_commands and power_remove_commands quote paths safely" {
+    let install_cmds = bernie.tuning.power_install_commands("/opt/my bin/bernie", "/home/o'brien/power cap.json")
+    assert install_cmds.len() == 5
+    assert install_cmds[0] == "sudo install -m644 'bernie-power.service' /etc/systemd/system/bernie-power.service"
+    assert install_cmds[1] == "sudo install -m644 'bernie-power.path' /etc/systemd/system/bernie-power.path"
+    assert install_cmds[2] == "sudo systemctl daemon-reload"
+    assert install_cmds[3] == "sudo systemctl enable --now bernie-power.service bernie-power.path"
+    assert install_cmds[4] == "sudo '/opt/my bin/bernie' tune power apply --file '/home/o'\\''brien/power cap.json'"
+
+    let default_bin_cmds = bernie.tuning.power_install_commands("", "/cfg/power.json")
+    assert default_bin_cmds.len() == 5
+    assert default_bin_cmds[4] == "sudo 'bernie' tune power apply --file '/cfg/power.json'"
+
+    let remove_cmds = bernie.tuning.power_remove_commands()
+    assert remove_cmds.len() == 3
+    assert remove_cmds[0] == "sudo systemctl disable --now bernie-power.path bernie-power.service"
+    assert remove_cmds[1] == "sudo rm -f /etc/systemd/system/bernie-power.path /etc/systemd/system/bernie-power.service"
+    assert remove_cmds[2] == "sudo systemctl daemon-reload"
+}
+
+test "tuning discover_tunableop_profiles enforces MAX_WALK_DEPTH and skips non-regular rank files" {
+    provide { std.sys.MemFs } {
+        let base = "/depth-profiles"
+        let d8 = "$base/d1/d2/d3/d4/d5/d6/d7/d8"
+        let d9 = "$d8/d9"
+        std.sys.Fs.make_dir_all(d9)?
+        std.sys.write_text("$base/real.csv", "header\n")?
+        std.sys.write_text(
+            "$d8/profile.json",
+            "{\"name\":\"depth-eight\",\"arch\":[\"gfx1030\"],\"lib_sha256\":\"f30bb442e9b5a3c479f6\"}\n",
+        )?
+        std.sys.write_text("$d8/tunableop_results0.csv", "header\n")?
+        std.sys.Fs.symlink("$base/real.csv", "$d8/tunableop_results1.csv")?
+        std.sys.Fs.make_dir_all("$d8/tunableop_results2.csv")?
+        std.sys.write_text(
+            "$d9/profile.json",
+            "{\"name\":\"depth-nine\",\"arch\":[\"gfx1030\"],\"lib_sha256\":\"abcdef0123456789abcd\"}\n",
+        )?
+
+        let profiles = bernie.tuning.discover_tunableop_profiles(base)
+        assert profiles.len() == 1
+        assert profiles[0].name == "depth-eight"
+        assert profiles[0].ranks.len() == 1
+        assert profiles[0].ranks[0] == "tunableop_results0.csv"
     }
 }

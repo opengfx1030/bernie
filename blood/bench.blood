@@ -197,11 +197,9 @@ priv fn has_bounded_token_ci(s: str, tok_lower: str) -> bool {
     false
 }
 
+/// Checks for UTF-8 replacement bytes (avoiding false positives on prose like "infinity").
 priv fn has_nan_marker(s: str) -> bool {
     has_utf8_replacement(s)
-        || has_bounded_token_ci(s, "nan")
-        || has_bounded_token_ci(s, "inf")
-        || has_bounded_token_ci(s, "infinity")
 }
 
 /// Scans a raw JSON snippet for unquoted NaN/Infinity tokens outside string literals.
@@ -795,136 +793,82 @@ priv fn strip_url_userinfo(url: str) -> str {
     "${url[0..auth_start]}${url[ap + 1..url.len()]}"
 }
 
-/// Posts a streaming chat completion request via hardened `curl` using a scratch
-/// file under `scratch_dir` (never `/tmp`). Returns `(sample, reply_text)`.
+/// Extended result returned by `send_chat_request_full` including streaming metrics.
+pub struct ChatSampleResult {
+    pub sample: RequestSample
+    pub reply: str = ""
+    pub cached_tokens: Option<i64> = .None
+    pub stalls_250ms: u64 = 0
+    pub streaming: bool = false
+}
+
+/// Shareable variant taking a pre-resolved `scratch_dir` for use inside `std.tasks.all_n`.
+pub fn send_chat_request_in(
+    base_url: str,
+    model: str,
+    prompt: str,
+    max_tokens: u64,
+    ignore_eos: bool,
+    timeout_secs: u64,
+    scratch_dir: str,
+) -> ChatSampleResult needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let ignore_str = if ignore_eos { "true" } else { "false" }
+    let model_q = std.json.encode(model)
+    let prompt_q = std.json.encode(prompt)
+    let body_json = "{\"model\":$model_q,\"messages\":[{\"role\":\"user\",\"content\":$prompt_q}],\"max_tokens\":$max_tokens,\"temperature\":0,\"ignore_eos\":$ignore_str,\"stream\":true,\"stream_options\":{\"include_usage\":true}}"
+    let sr = bernie.httpstream.post_chat_stream_in(base_url, "/v1/chat/completions", body_json, timeout_secs, 67_108_864, scratch_dir)
+    let reply = if sr.text.is_empty() { sr.reasoning } else { sr.text }
+    ChatSampleResult {
+        sample: RequestSample {
+            prompt_tokens: sr.prompt_tokens,
+            completion_tokens: sr.completion_tokens,
+            ttft_ms: sr.ttft_ms,
+            latency_ms: sr.latency_ms,
+            decode_tok_s: sr.decode_tok_s,
+            ok: sr.ok,
+            has_nan: sr.has_nan,
+            error: sr.error,
+        },
+        reply,
+        cached_tokens: sr.cached_tokens,
+        stalls_250ms: sr.stalls_250ms,
+        streaming: sr.streaming,
+    }
+}
+
+/// Posts a streaming chat completion request via `bernie.httpstream` (direct TCP SSE on loopback/IP
+/// HTTP with true TTFT and stall tracking; hardened cache-file `curl` fallback for HTTPS/hostnames).
+pub fn send_chat_request_full(
+    base_url: str,
+    model: str,
+    prompt: str,
+    max_tokens: u64,
+    ignore_eos: bool,
+    timeout_secs: u64,
+) -> ChatSampleResult needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let scratch_dir = std.path.join(bernie.support.paths.cache_dir(), "http")
+    send_chat_request_in(base_url, model, prompt, max_tokens, ignore_eos, timeout_secs, scratch_dir)
+}
+
+/// Compatibility wrapper returning `(sample, reply_text)`.
 pub fn send_chat_request(
     base_url: str,
     model: str,
     prompt: str,
     max_tokens: u64,
     ignore_eos: bool,
-    scratch_dir: str,
-    seq: u64,
+    _scratch_dir: str,
+    _seq: u64,
     timeout_secs: u64,
-) -> (RequestSample, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    if has_ctl_or_nul(base_url) || !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
-        return (RequestSample {
-            ok: false,
-            error: "invalid endpoint URL: must use http:// or https:// without control bytes",
-        }, "")
-    }
-    let safe_timeout = if timeout_secs > 86_400 { 86_400 } else { timeout_secs }
-    let endpoint = "$base_url/v1/chat/completions"
-    let ignore_str = if ignore_eos { "true" } else { "false" }
-    let model_q = std.json.encode(model)
-    let prompt_q = std.json.encode(prompt)
-    let body_json = "{\"model\":$model_q,\"messages\":[{\"role\":\"user\",\"content\":$prompt_q}],\"max_tokens\":$max_tokens,\"temperature\":0,\"ignore_eos\":$ignore_str,\"stream\":true,\"stream_options\":{\"include_usage\":true}}"
-
-    std.sys.Fs.make_dir_all(scratch_dir) catch {
-        e => {
-            return (RequestSample {
-                ok: false,
-                error: "ensure scratch dir: ${std.text.show(e)}",
-            }, "")
-        }
-    }
-    let now_ns = std.sys.Clock.now()
-    let req_path = std.path.join(scratch_dir, ".req-$now_ns-$seq.json")
-    std.sys.Fs.write_atomic(req_path, std.bytes.of_str(body_json).view_of()) catch {
-        e => {
-            return (RequestSample {
-                ok: false,
-                error: "write request payload: ${std.text.show(e)}",
-            }, "")
-        }
-    }
-    defer {
-        let _ = std.sys.Fs.remove(req_path) catch { _ => () }
-    }
-
-    let cmd = std.sys.command("curl")
-    std.sys.arg(mut cmd, "-sS")
-    std.sys.arg(mut cmd, "--noproxy")
-    std.sys.arg(mut cmd, "*")
-    std.sys.arg(mut cmd, "--proto")
-    std.sys.arg(mut cmd, "=http,https")
-    std.sys.arg(mut cmd, "--proto-redir")
-    std.sys.arg(mut cmd, "=http,https")
-    std.sys.arg(mut cmd, "--max-redirs")
-    std.sys.arg(mut cmd, "0")
-    std.sys.arg(mut cmd, "--max-filesize")
-    std.sys.arg(mut cmd, BENCH_MAX_RESPONSE_BYTES)
-    std.sys.arg(mut cmd, "--max-time")
-    std.sys.arg(mut cmd, "$safe_timeout")
-    std.sys.arg(mut cmd, "-H")
-    std.sys.arg(mut cmd, "Content-Type: application/json")
-    std.sys.arg(mut cmd, "-H")
-    std.sys.arg(mut cmd, "Accept: text/event-stream")
-    std.sys.arg(mut cmd, "--data-binary")
-    std.sys.arg(mut cmd, "@$req_path")
-    std.sys.arg(mut cmd, "-w")
-    std.sys.arg(mut cmd, "\n%{http_code}")
-    std.sys.arg(mut cmd, "--")
-    std.sys.arg(mut cmd, endpoint)
-    let timeout_ns = if safe_timeout > 0 { safe_timeout * 1_000_000_000 } else { BENCH_REQUEST_TIMEOUT_NS }
-    std.sys.timeout(mut cmd, timeout_ns)
-
-    let t0 = std.sys.Clock.now()
-    let out = std.sys.Process.run_status(cmd) catch {
-        e => {
-            return (RequestSample {
-                ok: false,
-                error: "curl failed: ${std.text.show(e)}",
-            }, "")
-        }
-    }
-    let t1 = std.sys.Clock.now()
-    let elapsed_ms = if t1 >= t0 { (t1 - t0).to_f64() / 1_000_000.0 } else { 0.0 }
-    let exit_ok = match out.status {
-        .Code { code } => code == 0,
-        _ => false,
-    }
-    if out.timed_out || !exit_ok {
-        let msg = if out.timed_out { "request timed out".clone() } else { bernie.support.redact.scrub_text(out.stderr.trim()) }
-        return (RequestSample {
-            latency_ms: elapsed_ms,
-            ok: false,
-            error: msg,
-        }, "")
-    }
-    let (status_code, body) = parse_status_and_body(out.stdout)
-    if status_code != 200 {
-        return (RequestSample {
-            latency_ms: elapsed_ms,
-            ok: false,
-            error: "HTTP $status_code",
-        }, "")
-    }
-    let (text, reasoning, pt, ct, has_nan) = parse_chat_sse(body)
-    let reply = if text.is_empty() { reasoning } else { text }
-    let decode_tok_s = if elapsed_ms > 0.0 && ct > 0 {
-        ct.to_f64() / (elapsed_ms / 1000.0)
-    } else {
-        0.0
-    }
-    // `std.sys.Process.run_status` buffers stdout until exit, so `ttft_ms`
-    // records end-to-end request time conservatively.
-    (RequestSample {
-        prompt_tokens: pt,
-        completion_tokens: ct,
-        ttft_ms: elapsed_ms,
-        latency_ms: elapsed_ms,
-        decode_tok_s,
-        ok: ct > 0 || !reply.is_empty(),
-        has_nan,
-        error: if ct == 0 && reply.is_empty() { "empty SSE stream" } else { "" },
-    }, reply)
+) -> (RequestSample, str) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let r = send_chat_request_full(base_url, model, prompt, max_tokens, ignore_eos, timeout_secs)
+    (r.sample, r.reply)
 }
 
-/// Runs warmup and measured benchmark cells against an OpenAI-compatible endpoint,
-/// derives the summary, and persists the result under `<state_dir>/bench`.
+/// Runs warmup and concurrent benchmark cells via `std.tasks.all_n`, derives the summary,
+/// and persists the result under `<state_dir>/bench`.
 /// Refuses non-loopback URLs unless `opts.allow_remote` is true.
-pub fn run_bench(opts: BenchOptions) -> Result<BenchResult, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn run_bench(opts: BenchOptions) -> Result<BenchResult, str> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let base_url = normalize_base_url(opts.url)
     if base_url.is_empty() {
         return .Err("bench url is required")
@@ -938,7 +882,6 @@ pub fn run_bench(opts: BenchOptions) -> Result<BenchResult, str> needs { std.sys
     if opts.model.trim().is_empty() {
         return .Err("bench model is required")
     }
-    let dir = bench_dir()
     let levels: Vec<u64> = []
     if opts.concurrency.len() == 0 {
         levels.push(1)
@@ -957,45 +900,54 @@ pub fn run_bench(opts: BenchOptions) -> Result<BenchResult, str> needs { std.sys
     let input_len = if opts.input_len == 0 { 512 } else { opts.input_len }
     let output_len = if opts.output_len == 0 { 128 } else { opts.output_len }
 
+    let scratch_dir = std.path.join(bernie.support.paths.cache_dir(), "http")
     let seq: u64 = 0
     for w in 0..opts.warmup {
         seq += 1
         let wp = build_prompt(input_len, opts.seed + w + 1000)
-        let _ = send_chat_request(base_url, opts.model, wp, output_len, true, dir, seq, 300)
+        let _ = send_chat_request_in(base_url, opts.model, wp, output_len, true, 300, scratch_dir)
     }
 
     let cells: Vec<Cell> = []
     for li in 0..levels.len() {
         let conc = levels[li]
+        let base_seed = opts.seed + seq
+        seq += num_prompts
+        let t0 = std.sys.Clock.now()
+        let batch_res: Result<Vec<ChatSampleResult>, str> = std.tasks.all_n(num_prompts, conc) { pi =>
+            let prompt = build_prompt(input_len, base_seed + pi + 1)
+            .Ok(send_chat_request_in(base_url, opts.model, prompt, output_len, true, 600, scratch_dir))
+        }
+        let t1 = std.sys.Clock.now()
+        let wall_s = if t1 > t0 { (t1 - t0).to_f64() / 1_000_000_000.0 } else { 0.0 }
+
         let completed: u64 = 0
         let failed: u64 = 0
         let total_comp: u64 = 0
         let total_prompt: u64 = 0
-        let total_lat_ms: f64 = 0.0
         let dec_rates: Vec<f64> = []
         let ttfts: Vec<f64> = []
-
-        for pi in 0..num_prompts {
-            seq += 1
-            let prompt = build_prompt(input_len, opts.seed + seq)
-            let (sample, _reply) = send_chat_request(base_url, opts.model, prompt, output_len, true, dir, seq, 600)
-            if sample.ok && !sample.has_nan {
-                completed += 1
-                total_comp += sample.completion_tokens
-                total_prompt += sample.prompt_tokens
-                total_lat_ms += sample.latency_ms
-                if sample.decode_tok_s > 0.0 {
-                    dec_rates.push(sample.decode_tok_s)
+        if batch_res is .Ok(samples) {
+            for si in 0..samples.len() {
+                let s = samples[si].sample
+                if s.ok && !s.has_nan {
+                    completed += 1
+                    total_comp += s.completion_tokens
+                    total_prompt += s.prompt_tokens
+                    if s.decode_tok_s > 0.0 {
+                        dec_rates.push(s.decode_tok_s)
+                    }
+                    if s.ttft_ms > 0.0 {
+                        ttfts.push(s.ttft_ms)
+                    }
+                } else {
+                    failed += 1
                 }
-                if sample.ttft_ms > 0.0 {
-                    ttfts.push(sample.ttft_ms)
-                }
-            } else {
-                failed += 1
             }
+        } else {
+            failed = num_prompts
         }
         let sorted_ttft = sort_f64_copy(ttfts.view_of())
-        let wall_s = total_lat_ms / 1000.0
         let out_rate = if wall_s > 0.0 && total_comp > 0 { total_comp.to_f64() / wall_s } else { 0.0 }
         let pf_rate = if wall_s > 0.0 && total_prompt > 0 { total_prompt.to_f64() / wall_s } else { 0.0 }
         cells.push(Cell {

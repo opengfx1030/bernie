@@ -71,9 +71,9 @@ test "parse_chat_sse extracts text, reasoning, usage, and detects nan markers" {
     assert ct == 4
     assert !has_nan
 
-    let nan_content = "data: {\"choices\":[{\"delta\":{\"content\":\"result is NaN\"}}]}\ndata: [DONE]\n"
-    let (_t2, _r2, _p2, _c2, bad2) = bernie.bench.parse_chat_sse(nan_content)
-    assert bad2
+    let nan_prose = "data: {\"choices\":[{\"delta\":{\"content\":\"result is NaN and infinity is unbounded\"}}]}\ndata: [DONE]\n"
+    let (_t2, _r2, _p2, _c2, bad2) = bernie.bench.parse_chat_sse(nan_prose)
+    assert !bad2
 
     let nan_json = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"logprobs\":NaN}]}\ndata: [DONE]\n"
     let (_t3, _r3, _p3, _c3, bad3) = bernie.bench.parse_chat_sse(nan_json)
@@ -81,7 +81,7 @@ test "parse_chat_sse extracts text, reasoning, usage, and detects nan markers" {
 
     let inf_finish = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"-inf\"}]}\ndata: [DONE]\n"
     let (_t4, _r4, _p4, _c4, bad4) = bernie.bench.parse_chat_sse(inf_finish)
-    assert bad4
+    assert !bad4
 }
 
 test "percentile and median interpolate sorted values accurately" {

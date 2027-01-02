@@ -369,7 +369,7 @@ pub fn run_qualify(
     opts: QualifyOptions,
     root: str,
     target_recipe: Option<bernie.recipe.Recipe>,
-) -> Result<QualifyResult, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> Result<QualifyResult, str> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let base_url = bernie.bench.normalize_base_url(opts.url)
     if base_url.is_empty() {
         return .Err("qualify url is required")
@@ -410,11 +410,13 @@ pub fn run_qualify(
     }
     let avg_power_cap = if power_cap_n > 0 { power_cap_sum / power_cap_n.to_f64() } else { 0.0 }
 
-    let scratch = qualify_dir()
     let tiers = resolve_tiers(opts)
     let seq: u64 = 0
     let zero_nans = true
     let needle_all_pass = true
+    let all_streamed = true
+    let cached_cold: Option<i64> = .None
+    let saw_missing_cached = false
     let cold_points: Vec<bernie.recipe.ColdPrefillPoint> = []
 
     for i in 0..tiers.len() {
@@ -422,11 +424,23 @@ pub fn run_qualify(
         let t = tiers[i]
         let key = pass_key_for(opts.seed, seq)
         let prompt = needle_prompt(t.prompt_tokens, key, opts.seed + seq)
-        let (sample, reply) = bernie.bench.send_chat_request(base_url, opts.model, prompt, 32, false, scratch, seq, 1800)
+        let full = bernie.bench.send_chat_request_full(base_url, opts.model, prompt, 32, false, 1800)
+        let sample = full.sample
+        if !full.streaming {
+            all_streamed = false
+        }
+        if full.cached_tokens is .Some(ct) {
+            cached_cold = match cached_cold {
+                .Some(prev) => .Some(if ct > prev { ct } else { prev }),
+                .None => .Some(ct),
+            }
+        } else {
+            saw_missing_cached = true
+        }
         if sample.has_nan || !sample.ok {
             zero_nans = false
         }
-        let passed = sample.ok && verify_needle(reply, key)
+        let passed = sample.ok && verify_needle(full.reply, key)
         if !passed {
             needle_all_pass = false
         }
@@ -453,54 +467,80 @@ pub fn run_qualify(
 
     seq += 1
     let math_prompt = "Solve step by step: ${bernie.bench.build_prompt(dec_in, opts.seed + seq)}"
-    let (math_s, _mr) = bernie.bench.send_chat_request(base_url, opts.model, math_prompt, dec_out, true, scratch, seq, 600)
+    let math_full = bernie.bench.send_chat_request_full(base_url, opts.model, math_prompt, dec_out, true, 600)
+    let math_s = math_full.sample
+    if !math_full.streaming { all_streamed = false }
     if math_s.has_nan || !math_s.ok {
         zero_nans = false
     }
 
     seq += 1
     let code_prompt = "Write clean code: ${bernie.bench.build_prompt(dec_in, opts.seed + seq)}"
-    let (code_s, _cr) = bernie.bench.send_chat_request(base_url, opts.model, code_prompt, dec_out, true, scratch, seq, 600)
+    let code_full = bernie.bench.send_chat_request_full(base_url, opts.model, code_prompt, dec_out, true, 600)
+    let code_s = code_full.sample
+    if !code_full.streaming { all_streamed = false }
     if code_s.has_nan || !code_s.ok {
         zero_nans = false
     }
 
-    // Sequential c=4 execution (no concurrent task pool in run_qualify effect set).
-    let conc_comp: u64 = 0
-    let conc_lat_ms: f64 = 0.0
-    let conc_ok = true
-    for _ci in 0..4 {
-        seq += 1
-        let cp = bernie.bench.build_prompt(conc_in, opts.seed + seq)
-        let (cs, _creply) = bernie.bench.send_chat_request(base_url, opts.model, cp, conc_out, true, scratch, seq, 600)
-        if cs.has_nan || !cs.ok {
-            conc_ok = false
-            zero_nans = false
-        } else {
-            conc_comp += cs.completion_tokens
-            conc_lat_ms += cs.latency_ms
-        }
+    // True concurrent c=4 execution via `std.tasks.all_n`.
+    let scratch_dir = std.path.join(bernie.support.paths.cache_dir(), "http")
+    let conc_base_seed = opts.seed + seq
+    seq += 4
+    let ct0 = std.sys.Clock.now()
+    let conc_res: Result<Vec<bernie.bench.ChatSampleResult>, str> = std.tasks.all_n(4, 4) { ci =>
+        let cp = bernie.bench.build_prompt(conc_in, conc_base_seed + ci + 1)
+        .Ok(bernie.bench.send_chat_request_in(base_url, opts.model, cp, conc_out, true, 600, scratch_dir))
     }
-    let c4_agg = if conc_lat_ms > 0.0 && conc_comp > 0 {
-        conc_comp.to_f64() / (conc_lat_ms / 1000.0)
+    let ct1 = std.sys.Clock.now()
+    let conc_wall_s = if ct1 > ct0 { (ct1 - ct0).to_f64() / 1_000_000_000.0 } else { 0.0 }
+    let conc_comp: u64 = 0
+    let conc_ok = true
+    if conc_res is .Ok(samples) {
+        for ci in 0..samples.len() {
+            let cf = samples[ci]
+            if !cf.streaming { all_streamed = false }
+            if cf.sample.has_nan || !cf.sample.ok {
+                conc_ok = false
+                zero_nans = false
+            } else {
+                conc_comp += cf.sample.completion_tokens
+            }
+        }
+    } else {
+        conc_ok = false
+    }
+    let c4_agg = if conc_wall_s > 0.0 && conc_comp > 0 {
+        conc_comp.to_f64() / conc_wall_s
     } else {
         0.0
     }
 
-    // Mixed foreground decode + background cold prefill check.
-    seq += 1
-    let fg_prompt = "Foreground: ${bernie.bench.build_prompt(mix_fg_in, opts.seed + seq)}"
-    let (fg_s, _fgr) = bernie.bench.send_chat_request(base_url, opts.model, fg_prompt, mix_fg_out, true, scratch, seq, 600)
-    seq += 1
-    let bg_prompt = "Background: ${bernie.bench.build_prompt(mix_bg_in, opts.seed + seq)}"
-    let (bg_s, _bgr) = bernie.bench.send_chat_request(base_url, opts.model, bg_prompt, 16, false, scratch, seq, 600)
-    if fg_s.has_nan || bg_s.has_nan || !fg_s.ok || !bg_s.ok {
-        zero_nans = false
+    // True concurrent mixed foreground decode + background cold prefill check.
+    let fg_prompt = "Foreground: ${bernie.bench.build_prompt(mix_fg_in, opts.seed + seq + 1)}"
+    let bg_prompt = "Background: ${bernie.bench.build_prompt(mix_bg_in, opts.seed + seq + 2)}"
+    let mix_res: Result<Vec<bernie.bench.ChatSampleResult>, str> = std.tasks.all_n(2, 2) { mi =>
+        if mi == 0 {
+            .Ok(bernie.bench.send_chat_request_in(base_url, opts.model, fg_prompt, mix_fg_out, true, 600, scratch_dir))
+        } else {
+            .Ok(bernie.bench.send_chat_request_in(base_url, opts.model, bg_prompt, 16, false, 600, scratch_dir))
+        }
     }
+    let has_mixed = false
     let stalls_250ms: Option<i64> = .None
-    let _ = conc_ok
-    let _ = fg_s
-    let _ = bg_s
+    if mix_res is .Ok(ms) && ms.len() == 2 {
+        let fg_f = ms[0]
+        let bg_f = ms[1]
+        if fg_f.sample.has_nan || bg_f.sample.has_nan || !fg_f.sample.ok || !bg_f.sample.ok {
+            zero_nans = false
+        }
+        if fg_f.streaming {
+            has_mixed = true
+            stalls_250ms = .Some(fg_f.stalls_250ms.to_i64())
+        } else {
+            all_streamed = false
+        }
+    }
 
     let kfd_after = sample_kfd(root, opts.server_pid)
     let kfd_delta: Option<i64> = match (kfd_before, kfd_after) {
@@ -516,8 +556,10 @@ pub fn run_qualify(
     let now_ts = std.sys.Clock.wall()
     let now_rfc = std.time.format_rfc3339(now_ts)
     let date_str = if now_rfc.len() >= 10 { now_rfc[0..10].clone() } else { "" }
-    // Until streaming TTFT and concurrent c=4 execution are wired, fail closed as "partial".
-    let stage = "partial"
+    if saw_missing_cached {
+        cached_cold = .None
+    }
+    let stage = if !opts.quick && all_streamed { "B" } else { "partial" }
 
     let rc = bernie.recipe.Receipt {
         date: date_str,
@@ -538,7 +580,7 @@ pub fn run_qualify(
             loopback_only: .Some(loopback),
             clean_flags: .None,
             kfd_evicted_ms_delta: kfd_delta,
-            cached_tokens_cold: .None,
+            cached_tokens_cold: cached_cold,
             zero_rocm_maps: zero_maps,
             zero_nans: .Some(zero_nans),
             needle_all_pass: .Some(needle_all_pass),
@@ -547,8 +589,8 @@ pub fn run_qualify(
         math512_dec_tok_s: math_s.decode_tok_s,
         code512_dec_tok_s: code_s.decode_tok_s,
         concurrent_c4_agg_tok_s: c4_agg,
-        has_concurrent_c4: false,
-        has_mixed: false,
+        has_concurrent_c4: conc_ok && c4_agg > 0.0 && all_streamed,
+        has_mixed,
         mixed_stalls_250ms: stalls_250ms,
         notes: opts.tag.clone(),
     }
