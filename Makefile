@@ -14,7 +14,7 @@ SHA256   := $(shell command -v sha256sum >/dev/null 2>&1 && echo sha256sum || ec
 ENGINE   ?= $(shell command -v docker >/dev/null 2>&1 && echo docker || { command -v podman >/dev/null 2>&1 && echo podman; })
 IMAGE    ?= ghcr.io/opengfx1030/bernie
 
-.PHONY: build linux test lint check fmt clean dist packages image sums layers webcheck installtest dashtest
+.PHONY: build linux test lint check fmt clean dist packages image sums layers webcheck installtest dashtest blood-check blood-lint blood-test blood-build
 
 build:
 	go build $(GOFLAGS) -ldflags '$(LDFLAGS)' -o $(BIN)/bernie ./cmd/bernie
@@ -44,6 +44,19 @@ installtest:
 # dashtest: the dashboard service end to end (start, status, stop).
 dashtest:
 	@scripts/test-dash.sh
+
+# Blood rewrite checks (requires Blood 0.0.30 on PATH or BLOOD_BIN).
+blood-check:
+	@scripts/check-blood.sh
+
+blood-lint:
+	cd blood && "$${BLOOD_BIN:-blood}" lint
+
+blood-test:
+	cd blood && "$${BLOOD_BIN:-blood}" test --all-reaching
+
+blood-build:
+	@scripts/check-blood.sh --build
 
 check: lint test layers webcheck installtest dashtest
 
