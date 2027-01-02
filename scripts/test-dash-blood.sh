@@ -68,7 +68,11 @@ case "$out" in
 esac
 
 printf 'test 4: the token file is mode 0600\n'
-mode=$(stat -f '%Sp' "$TOKEN_FILE" 2>/dev/null || stat -c '%A' "$TOKEN_FILE" 2>/dev/null || true)
+if [ "$(uname -s)" = "Darwin" ]; then
+    mode=$(stat -f '%Sp' "$TOKEN_FILE")
+else
+    mode=$(stat -c '%A' "$TOKEN_FILE")
+fi
 case "$mode" in
     -rw-------*) pass "token file mode $mode" ;;
     *) fail "token file mode is $mode, want -rw-------" ;;
