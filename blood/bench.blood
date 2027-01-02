@@ -171,32 +171,6 @@ priv fn has_utf8_replacement(s: str) -> bool {
     false
 }
 
-priv fn has_bounded_token_ci(s: str, tok_lower: str) -> bool {
-    let tlen = tok_lower.len()
-    if tlen == 0 || s.len() < tlen {
-        return false
-    }
-    let i: u64 = 0
-    while (i + tlen <= s.len()) {
-        let matched = true
-        for j in 0..tlen {
-            if std.text.ascii_lower(s.byte(i + j)) != tok_lower.byte(j) {
-                matched = false
-                break
-            }
-        }
-        if matched {
-            let left_ok = i == 0 || !is_word_byte(s.byte(i - 1))
-            let right_ok = (i + tlen == s.len()) || !is_word_byte(s.byte(i + tlen))
-            if left_ok && right_ok {
-                return true
-            }
-        }
-        i += 1
-    }
-    false
-}
-
 /// Checks for UTF-8 replacement bytes (avoiding false positives on prose like "infinity").
 priv fn has_nan_marker(s: str) -> bool {
     has_utf8_replacement(s)

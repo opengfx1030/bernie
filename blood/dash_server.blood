@@ -407,18 +407,6 @@ pub fn route_api_get(path: str, query: str, root: str) -> (u64, str) needs { std
         let runs_j = std.json.encode(runs)
         return (200, "{\"runs\":${runs_j}}")
     }
-    if path.starts_with("/api/runs/") && path.ends_with("/logs") {
-        let name = path[10..path.len() - 5].clone()
-        let tail_raw = query_get(query, "tail")
-        let tail_n: u64 = if tail_raw.is_empty() { 200 } else { parse_u64_opt(tail_raw) ?? 200 }
-        match bernie.runner.tail_logs(name, tail_n) {
-            .Ok(txt) => {
-                let q = std.json.encode(txt)
-                return (200, "{\"name\":${std.json.encode(name)},\"logs\":${q}}")
-            },
-            .Err(msg) => return (404, json_error(msg)),
-        }
-    }
     if path == "/api/power" {
         let gpus = bernie.machine.list_gpus(root)
         let states = bernie.tuning.power_status(root, gpus.view_of())
@@ -1150,8 +1138,68 @@ priv fn is_safe_token(tok: str) -> bool {
     true
 }
 
+priv fn try_serve_chat_stream_live(
+    conn: std.os.Fd,
+    raw: str,
+    token: str,
+    is_loopback_bind: bool,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let .Some(req) = parse_http_request(raw) else { return false }
+    if req.method != "POST" || req.path != "/api/chat" {
+        return false
+    }
+    if token.is_empty() {
+        if !is_loopback_bind || req.host.is_empty() || !bernie.support.netx.is_loopback_hostport(req.host) {
+            return false
+        }
+    }
+    if !check_auth(token, req.authorization, "", req.cookie) {
+        return false
+    }
+    if req.x_bernie != "1" {
+        return false
+    }
+    let .Ok(parsed) = try std.json.decode<ChatRequest>(req.body) else {
+        write_conn_response_bytes(conn, str_to_bytes(format_http_response(400, "application/json; charset=utf-8", json_error("invalid JSON body"))))
+        return true
+    }
+    if parsed.prompt.trim().is_empty() {
+        write_conn_response_bytes(conn, str_to_bytes(format_http_response(400, "application/json; charset=utf-8", json_error("prompt is empty"))))
+        return true
+    }
+    if parsed.prompt.len() > 8192 {
+        write_conn_response_bytes(conn, str_to_bytes(format_http_response(400, "application/json; charset=utf-8", json_error("prompt exceeds 8192 bytes"))))
+        return true
+    }
+    let target = match resolve_chat_or_smoke_target(parsed.run, parsed.url) {
+        .Ok(u) => u,
+        .Err((code, msg)) => {
+            write_conn_response_bytes(conn, str_to_bytes(format_http_response(code, "application/json; charset=utf-8", json_error(msg))))
+            return true
+        },
+    }
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+    write_conn_response_bytes(conn, str_to_bytes(hdr))
+    let max_tok: u64 = if parsed.max_tokens == 0 { 512 } else { parsed.max_tokens }
+    match bernie.runner.chat_stream_to_fd(target, parsed.model.trim(), parsed.prompt, max_tok, conn) {
+        .Ok(res) => {
+            if !res.ok {
+                bernie.httpstream.write_chunked_sse(conn, "event: error\ndata: ${json_error(res.error)}\n\n")
+            } else {
+                let done_j = "{\"ttft_ms\":${res.ttft_ms},\"output_tokens\":${res.completion_tokens},\"tok_s\":${res.tok_s}}"
+                bernie.httpstream.write_chunked_sse(conn, "event: done\ndata: $done_j\n\n")
+            }
+        },
+        .Err(msg) => {
+            bernie.httpstream.write_chunked_sse(conn, "event: error\ndata: ${json_error(msg)}\n\n")
+        },
+    }
+    write_conn_response_bytes(conn, str_to_bytes("0\r\n\r\n"))
+    true
+}
+
 /// Binds a TCP listener and serves dashboard HTTP/1.1 requests, `/api/events` SSE snapshots,
-/// loopback `/mcp`, and static assets from `web_dir`.
+/// live chunked `POST /api/chat`, loopback `/mcp`, and static assets from `web_dir`.
 /// Refuses to serve on a non-loopback address when `token` is empty.
 pub fn serve_dashboard(
     listen: str,
@@ -1183,8 +1231,10 @@ pub fn serve_dashboard(
             .Ok(conn) => {
                 match read_conn_request(conn) {
                     .Ok(raw) => {
-                        let resp = handle_http_request_bytes(raw, web_dir, token, root, loopback)
-                        write_conn_response_bytes(conn, resp)
+                        if !try_serve_chat_stream_live(conn, raw, token, loopback) {
+                            let resp = handle_http_request_bytes(raw, web_dir, token, root, loopback)
+                            write_conn_response_bytes(conn, resp)
+                        }
                     },
                     .Err(code, msg) => {
                         let resp = str_to_bytes(format_http_response(code, "application/json; charset=utf-8", json_error(msg)))

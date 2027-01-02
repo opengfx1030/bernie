@@ -534,8 +534,11 @@ pub fn run_qualify(
         if fg_f.sample.has_nan || bg_f.sample.has_nan || !fg_f.sample.ok || !bg_f.sample.ok {
             zero_nans = false
         }
+        if !bg_f.streaming {
+            all_streamed = false
+        }
         if fg_f.streaming {
-            has_mixed = true
+            has_mixed = fg_f.sample.ok && bg_f.sample.ok
             stalls_250ms = .Some(fg_f.stalls_250ms.to_i64())
         } else {
             all_streamed = false
