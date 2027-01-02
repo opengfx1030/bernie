@@ -46,6 +46,12 @@ bernie-blood attach <url> [--name N] [--model M] [--json]
 bernie-blood compose <id> [--variant V] [--set K=V]
 bernie-blood smoke [url] [--model M] [--json]
 bernie-blood chat <prompt> [--url U] [--model M] [--max-tokens N] [--json]
+bernie-blood config [show | set <key> <value> | unset <key>] [--json]
+bernie-blood connect [openai|opencode|openwebui] [--name N] [--url U] [--model M] [--json]
+bernie-blood models [--json]
+bernie-blood setup [--root R] [--json]
+bernie-blood fleet [list | add <name> <url> [--token T] | remove <name>] [--json]
+bernie-blood up [recipe] [--root R] [--mode M] [--variant V] [--set K=V] [--json]
 bernie-blood tune [status | power [status | set W | apply [--file F] | units]] [--json]
 bernie-blood bench [run | list | show ID | compare A B | delete ID | qualify [run | list | show ID]] [--json]
 bernie-blood dash [--listen 127.0.0.1:7860] [--web-dir ../dashboard/web] [--token T] [--root R]
@@ -65,11 +71,16 @@ bernie-blood mcp [--root R]
 | Runner | `runner_types.blood`, `runner.blood` |
 | Bench & Qualify | `bench.blood`, `bench_qualify.blood` |
 | Tuning & Power | `tuning.blood` |
-| Dashboard & MCP | `dash_server.blood`, `mcp_server.blood`, `main.blood` |
+| Fleet & Models | `fleet.blood`, `models.blood` |
+| Setup, Flow & Glossary | `setup_flow.blood`, `report_glossary.blood` |
+| Dashboard & MCP | `dash_server.blood`, `mcp_server.blood`, `main.blood` (18 read-only MCP tools) |
 
 ## Security Notes
 
 - Never uses `/tmp` (`bernie.support.paths` only).
 - Never executes `sudo` (prints single-quoted root commands only).
-- Redacts secrets in plans, `show --json`, `compose`, stderr, and persisted URLs.
-- Dashboard enforces loopback `Host` validation when `--token` is empty, `HttpOnly; SameSite=Lax` cookie exchange on `GET /?token=`, `X-Bernie: 1` CSRF guard on `POST`/`PUT`/`DELETE`, live chunked SSE on `POST /api/chat`, and loopback-only `Origin` validation on `/mcp`.
+- Fleet tokens are persisted with `0600` permissions, sent via `0600` `curl -K` scratch files (never `argv`), scrubbed from errors, and never echoed in API/CLI/MCP responses.
+- HF cache scanning uses `lstat` no-follow checks, rejects symlinks and non-hex `refs/main` SHAs.
+- Bench CSV export sanitizes `Content-Disposition` filenames, neutralizes spreadsheet formula prefixes, and scrubs secrets.
+- Redacts secrets in plans, `show --json`, `compose`, share reports, stderr, and persisted URLs.
+- Dashboard enforces loopback `Host` validation when `--token` is empty, `HttpOnly; SameSite=Lax` cookie exchange on `GET /?token=`, `X-Bernie: 1` CSRF guard on `POST`/`PUT`/`DELETE`, live chunked SSE on `POST /api/chat`, SSRF guards on `POST /api/smoke`/`POST /api/chat`/`POST /api/bench`, and loopback-only `Origin` validation on `/mcp`.

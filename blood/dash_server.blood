@@ -68,6 +68,19 @@ priv struct PowerSetRequest {
     pub watts: f64 = 0.0,
 }
 
+@derive(std.Json)
+priv struct PrefWriteRequest {
+    pub name: str = "",
+    pub value: str = "",
+}
+
+@derive(std.Json)
+priv struct FleetAddRequest {
+    pub name: str = "",
+    pub url: str = "",
+    pub token: str = "",
+}
+
 /// Constant-time token equality using SHA-256 digests and `std.crypto.ct_eq_fixed`.
 priv fn ct_eq_str(a: str, b: str) -> bool {
     let ha = std.crypto.sha256(std.bytes.of_str(a).view_of())
@@ -212,6 +225,7 @@ priv fn reason_phrase(status: u64) -> str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
         413 => "Payload Too Large",
         500 => "Internal Server Error",
         501 => "Not Implemented",
@@ -394,6 +408,68 @@ pub fn route_api_get(path: str, query: str, root: str) -> (u64, str) needs { std
         let topo = bernie.machine.discover_topo(root, gpus.view_of())
         return (200, std.json.encode(topo))
     }
+    if path == "/api/topo/check" {
+        let recipe_id = query_get(query, "recipe")
+        let chk = bernie.flow.p2p_checklist(root, recipe_id)
+        return (200, std.json.encode(chk))
+    }
+    if path == "/api/models" {
+        let rep = bernie.models.list_models()
+        return (200, std.json.encode(rep))
+    }
+    if path == "/api/prefs" {
+        let pr = bernie.flow.prefs_report()
+        return (200, std.json.encode(pr))
+    }
+    if path == "/api/fleet" {
+        let fl = bernie.fleet.fleet_summary(root)
+        return (200, std.json.encode(fl))
+    }
+    if path == "/api/report" {
+        let rep = bernie.flow.build_share_report(root)
+        return (200, std.json.encode(rep))
+    }
+    if path == "/api/glossary" {
+        let doc = bernie.flow.glossary_doc()
+        return (200, std.json.encode(doc))
+    }
+    if path == "/api/gpus/history" {
+        let win = query_get(query, "window")
+        if win.is_empty() {
+            win = "15m".clone()
+        }
+        if win != "5m" && win != "15m" && win != "1h" {
+            return (400, json_error("window must be one of 5m, 15m or 1h"))
+        }
+        let gpus = bernie.machine.list_gpus(root)
+        let samples = bernie.machine.telemetry(root, gpus.view_of())
+        let series_items: Vec<str> = []
+        for s in samples {
+            let busy_j = if (s.busy_pct - s.busy_pct) == 0.0 { "${s.busy_pct}" } else { "null" }
+            let pow_j = if (s.power_w - s.power_w) == 0.0 { "${s.power_w}" } else { "null" }
+            let tmp_j = if (s.temp_c - s.temp_c) == 0.0 { "${s.temp_c}" } else { "null" }
+            series_items.push("{\"hip_index\":${s.hip_index},\"busy_pct\":[${busy_j}],\"power_w\":[${pow_j}],\"vram_used\":[${s.vram_used}],\"tokens_per_s\":[0.0],\"prompt_tok_s\":[0.0],\"temp_c\":[${tmp_j}],\"sclk_mhz\":[null],\"mclk_mhz\":[null]}")
+        }
+        let series_j = "[${std.text.join(series_items, ",")}]"
+        let pts: u64 = if samples.is_empty() { 0 } else { 1 }
+        return (200, "{\"window\":${std.json.encode(win)},\"interval_s\":2,\"points\":${pts},\"series\":${series_j}}")
+    }
+    if path == "/api/onboarding" {
+        let mode = query_get(query, "mode")
+        if !mode.is_empty() && mode != "host" && mode != "container" {
+            return (400, json_error("mode must be host or container"))
+        }
+        let recipe_id = query_get(query, "recipe")
+        let doc = bernie.flow.build_onboarding(root, mode, recipe_id)
+        return (200, std.json.encode(doc))
+    }
+    if path == "/api/bench/suites" {
+        let suites = bernie.flow.bench_suites()
+        return (200, std.json.encode(suites))
+    }
+    if path == "/api/eval" || path == "/api/jobs" || path == "/api/setup/runs" || path == "/api/harness/tools" || path == "/api/harness/runs" {
+        return (200, "[]")
+    }
     if path == "/api/doctor" {
         let report: bernie.doctor.Report = bernie.doctor.run_doctor(root, "")
         return (200, std.json.encode(report))
@@ -560,7 +636,7 @@ priv fn resolve_chat_or_smoke_target(run_name: str, req_url: str) -> Result<str,
 }
 
 /// Dispatches dashboard `POST /api/...` routes. Returns `(status_code, json_body)`.
-pub fn route_api_post(path: str, body: str) -> (u64, str) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+pub fn route_api_post(path: str, body: str) -> (u64, str) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     if path == "/api/recipes/sync" {
         let source: str = ""
         if !body.trim().is_empty() {
@@ -637,7 +713,101 @@ pub fn route_api_post(path: str, body: str) -> (u64, str) needs { std.sys.Env, s
             .Err(msg) => return (502, json_error(msg)),
         }
     }
+    if path == "/api/fleet" {
+        let .Ok(req) = try std.json.decode<FleetAddRequest>(body) else {
+            return (400, json_error("invalid JSON body"))
+        }
+        match bernie.fleet.add_peer(req.name.trim(), req.url.trim(), req.token) {
+            .Ok(entry) => return (200, std.json.encode(entry)),
+            .Err(msg) => {
+                if msg.contains("already exists") {
+                    return (409, json_error(msg))
+                }
+                return (400, json_error(msg))
+            },
+        }
+    }
+    if path == "/api/refresh" {
+        return (200, "{\"refreshed\":true}")
+    }
+    if path == "/api/bench" {
+        return handle_bench_post(body)
+    }
     (404, json_error("no such endpoint: POST ${path}"))
+}
+
+priv fn parse_conc_field(cur: std.json.Cursor) -> Result<Vec<u64>, str> {
+    let field_opt = try { cur.opt_field("concurrency")? } catch { std.json.Bad { .. } => .None }
+    let .Some(fc) = field_opt else { return .Ok([1]) }
+    let as_arr: Option<Vec<u64>> = try { .Some(fc.decode<Vec<u64>>()?) } catch { std.json.Bad { .. } => .None }
+    if as_arr is .Some(xs) {
+        if xs.is_empty() { return .Ok([1]) }
+        for n in xs {
+            if n == 0 { return .Err("concurrency values must be positive integers") }
+        }
+        return .Ok(xs)
+    }
+    let as_one: Option<u64> = try { .Some(fc.as_u64()?) } catch { std.json.Bad { .. } => .None }
+    if as_one is .Some(n) {
+        if n == 0 { return .Err("concurrency must be a positive integer") }
+        return .Ok([n])
+    }
+    let as_str: Option<str> = try { .Some(fc.as_str()?) } catch { std.json.Bad { .. } => .None }
+    if as_str is .Some(s) {
+        let out: Vec<u64> = []
+        for part in s.split(",") {
+            let trimmed = part.trim()
+            if trimmed.is_empty() { continue }
+            let .Some(n) = parse_u64_opt(trimmed) else {
+                return .Err("concurrency must be positive integers")
+            }
+            if n == 0 { return .Err("concurrency values must be positive integers") }
+            out.push(n)
+        }
+        if out.is_empty() { return .Ok([1]) }
+        return .Ok(out)
+    }
+    .Err("concurrency must be a positive integer, array, or comma string")
+}
+
+priv fn handle_bench_post(body: str) -> (u64, str) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let raw_b = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(raw_b.view_of())
+    let req_url = try { cur.opt_str("url")? ?? "" } catch { std.json.Bad { .. } => { return (400, json_error("invalid JSON body")) } }
+    let model = try { cur.opt_str("model")? ?? "" } catch { std.json.Bad { .. } => { return (400, json_error("model must be a string")) } }
+    let tag = try { cur.opt_str("tag")? ?? "" } catch { std.json.Bad { .. } => { return (400, json_error("tag must be a string")) } }
+    let input_len = try { cur.opt_u64("input_len")? ?? 512 } catch { std.json.Bad { .. } => { return (400, json_error("input_len must be a positive integer")) } }
+    let output_len = try { cur.opt_u64("output_len")? ?? 128 } catch { std.json.Bad { .. } => { return (400, json_error("output_len must be a positive integer")) } }
+    let num_prompts = try { cur.opt_u64("num_prompts")? ?? 4 } catch { std.json.Bad { .. } => { return (400, json_error("num_prompts must be a non-negative integer")) } }
+    let warmup = try { cur.opt_u64("warmup")? ?? 1 } catch { std.json.Bad { .. } => { return (400, json_error("warmup must be a non-negative integer")) } }
+    let seed = try { cur.opt_u64("seed")? ?? 42 } catch { std.json.Bad { .. } => { return (400, json_error("seed must be a non-negative integer")) } }
+    if input_len == 0 || output_len == 0 {
+        return (400, json_error("input_len and output_len must be positive"))
+    }
+    let conc = match parse_conc_field(cur) {
+        .Ok(c) => c,
+        .Err(msg) => return (400, json_error(msg)),
+    }
+    let target = match resolve_chat_or_smoke_target("", req_url) {
+        .Ok(u) => u,
+        .Err((code, msg)) => return (code, json_error(msg)),
+    }
+    let bo = bernie.bench.BenchOptions {
+        url: target,
+        model: model.trim().clone(),
+        input_len: input_len,
+        output_len: output_len,
+        concurrency: conc,
+        num_prompts: num_prompts,
+        warmup: warmup,
+        seed: seed,
+        tag: tag,
+        allow_remote: false,
+    }
+    match bernie.bench.run_bench(bo) {
+        .Ok(r) => (200, std.json.encode(r)),
+        .Err(msg) => (502, json_error(bernie.support.redact.scrub_text(msg))),
+    }
 }
 
 /// Dispatches dashboard `PUT /api/...` routes.
@@ -691,6 +861,22 @@ pub fn route_api_put(path: str, body: str) -> (u64, str) needs { std.sys.Env, st
         let cmd_j = std.json.encode(root_cmd)
         return (200, "{\"saved\":true,\"watts\":$watts,\"clamped\":[],\"needs_root\":true,\"root_command\":$cmd_j,\"desired\":$saved_j}")
     }
+    if path == "/api/prefs" {
+        let .Ok(req) = try std.json.decode<PrefWriteRequest>(body) else {
+            return (400, json_error("invalid JSON body"))
+        }
+        let key = req.name.trim().clone()
+        if key.is_empty() {
+            return (400, json_error("missing setting name"))
+        }
+        if !bernie.flow.is_valid_pref_key(key) {
+            return (400, json_error("unknown setting ${key}"))
+        }
+        match bernie.flow.set_pref(key, req.value) {
+            .Ok(rep) => return (200, std.json.encode(rep)),
+            .Err(msg) => return (400, json_error(msg)),
+        }
+    }
     (404, json_error("no such endpoint: PUT ${path}"))
 }
 
@@ -708,6 +894,29 @@ pub fn route_api_delete(path: str) -> (u64, str) needs { std.sys.Env, std.sys.Fs
         match bernie.bench.delete_result(id) {
             .Ok(()) => return (200, "{\"deleted\":${std.json.encode(id)}}"),
             .Err(msg) => return (404, json_error(msg)),
+        }
+    }
+    if path.starts_with("/api/fleet/") && path.len() > 11 {
+        let raw_name = path[11..path.len()]
+        if raw_name.contains("/") {
+            return (400, json_error("invalid fleet name"))
+        }
+        let decoded = ""
+        std.url.decode_segment(raw_name, mut decoded) catch {
+            std.Malformed { .. } => return (400, json_error("invalid percent-encoding in fleet name")),
+        }
+        let name = decoded.trim().clone()
+        if name.is_empty() || name.contains("/") || name.contains("\\") || contains_nul(name) {
+            return (400, json_error("invalid fleet name"))
+        }
+        match bernie.fleet.remove_peer(name) {
+            .Ok(()) => return (200, "{\"removed\":${std.json.encode(name)}}"),
+            .Err(msg) => {
+                if msg.contains("no fleet entry") {
+                    return (404, json_error(msg))
+                }
+                return (500, json_error(msg))
+            },
         }
     }
     (404, json_error("no such endpoint: DELETE ${path}"))
@@ -734,7 +943,7 @@ priv fn handle_run_logs_sse(name: str, query: str) -> str needs { std.sys.Env, s
     }
 }
 
-priv fn handle_chat_sse(body: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+priv fn handle_chat_sse(body: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let .Ok(req) = try std.json.decode<ChatRequest>(body) else {
         return format_http_response(400, "application/json; charset=utf-8", json_error("invalid JSON body"))
     }
@@ -842,7 +1051,7 @@ pub fn handle_http_request_bytes(
     token: str,
     root: str,
     is_loopback_bind: bool,
-) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let .Some(req) = parse_http_request(raw) else {
         return str_to_bytes(format_http_response(400, "application/json; charset=utf-8", json_error("malformed HTTP request")))
     }
@@ -904,6 +1113,20 @@ pub fn handle_http_request_bytes(
         let name = req.path[10..req.path.len() - 5].clone()
         return str_to_bytes(handle_run_logs_sse(name, req.query))
     }
+    if req.method == "GET" && req.path == "/api/bench/csv" {
+        let id = query_get(req.query, "id")
+        if id.is_empty() {
+            return str_to_bytes(format_http_response(400, "application/json; charset=utf-8", json_error("id query parameter is required")))
+        }
+        let .Ok(res) = bernie.bench.load_result(id) else {
+            return str_to_bytes(format_http_response(404, "application/json; charset=utf-8", json_error("unknown bench result: ${id}")))
+        }
+        let csv_body = bernie.flow.bench_result_csv(res)
+        let safe_name = sanitize_filename(res.id)
+        let len = csv_body.len()
+        let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/csv; charset=utf-8\r\nContent-Disposition: attachment; filename=\"${safe_name}.csv\"\r\nContent-Length: ${len}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n${csv_body}"
+        return str_to_bytes(resp)
+    }
     if req.method == "GET" && req.path.starts_with("/api/") {
         let (code, body) = route_api_get(req.path, req.query, root)
         return str_to_bytes(format_http_response(code, "application/json; charset=utf-8", body))
@@ -963,7 +1186,7 @@ pub fn handle_http_request(
     token: str,
     root: str,
     is_loopback_bind: bool,
-) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let resp = handle_http_request_bytes(raw, web_dir, token, root, is_loopback_bind)
     std.text.from_utf8_lossy(resp.view_of())
 }
@@ -1126,6 +1349,19 @@ priv fn write_conn_response_bytes(fd: std.os.Fd, tx: std.bytes.Bytes) needs { st
         sent += n
         continue
     }
+}
+
+priv fn sanitize_filename(raw: str) -> str {
+    let out = ""
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' {
+            out.push(std.text.from_scalar(b.to_u32()))
+        } else {
+            out.push("_")
+        }
+    }
+    if out.is_empty() { "bench".clone() } else { out }
 }
 
 priv fn is_safe_token(tok: str) -> bool {

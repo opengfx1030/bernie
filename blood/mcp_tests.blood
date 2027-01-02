@@ -46,6 +46,13 @@ test "mcp tools_list exposes read-only catalog" {
         assert resp.contains("\"name\":\"tuning\"")
         assert resp.contains("\"name\":\"bench_list\"")
         assert resp.contains("\"name\":\"qualify_list\"")
+        assert resp.contains("\"name\":\"models\"")
+        assert resp.contains("\"name\":\"setup\"")
+        assert resp.contains("\"name\":\"fleet\"")
+        assert resp.contains("\"name\":\"report\"")
+        assert resp.contains("\"name\":\"prefs\"")
+        assert resp.contains("\"name\":\"topo_check\"")
+        assert resp.contains("\"name\":\"onboarding\"")
     }
 }
 
@@ -115,6 +122,55 @@ test "mcp tools_call dispatches read-only tools" {
         )
         assert qual_resp.contains("\"id\":18")
         assert qual_resp.contains("\"type\":\"text\"")
+
+        let models_resp: str = bernie.mcp.handle_jsonrpc(
+            "{\"jsonrpc\":\"2.0\",\"id\":19,\"method\":\"tools/call\",\"params\":{\"name\":\"models\"}}",
+            "/fake",
+        )
+        assert models_resp.contains("\"id\":19")
+        assert models_resp.contains("\"type\":\"text\"")
+
+        let setup_resp: str = bernie.mcp.handle_jsonrpc(
+            "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"setup\"}}",
+            "/fake",
+        )
+        assert setup_resp.contains("\"id\":20")
+        assert setup_resp.contains("\"type\":\"text\"")
+
+        let fleet_resp: str = bernie.mcp.handle_jsonrpc(
+            "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"fleet\"}}",
+            "/fake",
+        )
+        assert fleet_resp.contains("\"id\":21")
+        assert fleet_resp.contains("\"type\":\"text\"")
+
+        let rep_resp: str = bernie.mcp.handle_jsonrpc(
+            "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"tools/call\",\"params\":{\"name\":\"report\"}}",
+            "/fake",
+        )
+        assert rep_resp.contains("\"id\":22")
+        assert rep_resp.contains("\"type\":\"text\"")
+
+        let prefs_resp: str = bernie.mcp.handle_jsonrpc(
+            "{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"tools/call\",\"params\":{\"name\":\"prefs\"}}",
+            "/fake",
+        )
+        assert prefs_resp.contains("\"id\":23")
+        assert prefs_resp.contains("\"type\":\"text\"")
+
+        let tc_resp: str = bernie.mcp.handle_jsonrpc(
+            "{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"tools/call\",\"params\":{\"name\":\"topo_check\"}}",
+            "/fake",
+        )
+        assert tc_resp.contains("\"id\":24")
+        assert tc_resp.contains("\"type\":\"text\"")
+
+        let ob_resp: str = bernie.mcp.handle_jsonrpc(
+            "{\"jsonrpc\":\"2.0\",\"id\":25,\"method\":\"tools/call\",\"params\":{\"name\":\"onboarding\"}}",
+            "/fake",
+        )
+        assert ob_resp.contains("\"id\":25")
+        assert ob_resp.contains("\"type\":\"text\"")
     }
 }
 

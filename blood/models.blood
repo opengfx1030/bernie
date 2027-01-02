@@ -1,0 +1,291 @@
+/// Model discovery across live inference servers and the local Hugging Face cache.
+/// Wire format matches Go `internal/app/models.go`.
+namespace bernie.models
+
+@derive(std.Json)
+pub struct CachedModel {
+    pub repo: str,
+    pub snapshot_sha: str,
+    pub hub_cache: str,
+}
+
+@derive(std.Json)
+pub struct ModelsReport {
+    pub running: Vec<str>,
+    pub running_url: str = "",
+    pub cached: Vec<CachedModel>,
+    pub hub_cache: str,
+    pub hub_source: str,
+    pub live_run: str = "",
+    pub live_error: str = "",
+}
+
+@derive(std.Json)
+priv struct OpenAIModelItem {
+    pub id: str = "",
+}
+
+@derive(std.Json)
+priv struct OpenAIModelsResp {
+    pub data: Vec<OpenAIModelItem> = [],
+}
+
+priv const MAX_REF_BYTES: u64 = 256
+
+/// Resolves the Hugging Face cache root and its provenance:
+/// `"config"`, `"$$HF_HOME"`, or `"default"`.
+pub fn resolve_hf_home() -> (str, str) needs { std.sys.Env, std.sys.Fs } {
+    let cfg = bernie.support.config.load()
+    if !cfg.hf_home.is_empty() {
+        return (cfg.hf_home, "config")
+    }
+    if std.sys.Env.var("HF_HOME") is .Some(v) && !v.is_empty() {
+        return (v, "$$HF_HOME")
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        return (std.path.join(home, ".cache/huggingface"), "default")
+    }
+    ("", "default")
+}
+
+/// Reports whether `s` is a non-empty hexadecimal SHA string up to 64 bytes.
+pub fn is_hex_sha(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 {
+        return false
+    }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_hexdigit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Scans `<hub_root>/hub/models--*` safely using `lstat` and bounded no-follow reads,
+/// returning valid cached repos sorted lexicographically by `repo`.
+pub fn read_cached_models(hub_root: str) -> Vec<CachedModel> needs { std.sys.Fs } {
+    let out: Vec<CachedModel> = []
+    if hub_root.is_empty() {
+        return out
+    }
+    let root = std.path.join(hub_root, "hub")
+    let entries = std.sys.Fs.list(root) catch { _ => return out }
+    for e in entries {
+        if !e.name.starts_with("models--") {
+            continue
+        }
+        let dir = std.path.join(root, e.name)
+        let dir_st = std.sys.Fs.lstat(dir) catch { _ => continue }
+        if dir_st.kind != .Dir {
+            continue
+        }
+        let refs_dir = std.path.join(dir, "refs")
+        let refs_st = std.sys.Fs.lstat(refs_dir) catch { _ => continue }
+        if refs_st.kind != .Dir {
+            continue
+        }
+        let ref_path = std.path.join(refs_dir, "main")
+        let ref_st = std.sys.Fs.lstat(ref_path) catch { _ => continue }
+        if ref_st.kind != .File || ref_st.len > MAX_REF_BYTES {
+            continue
+        }
+        let bounded = std.sys.Fs.read_regular_bounded_nofollow(ref_path, MAX_REF_BYTES) catch {
+            _ => continue,
+        }
+        let sha = std.text.from_utf8_lossy(bounded.view_of()).trim()
+        if !is_hex_sha(sha) {
+            continue
+        }
+        let snaps_dir = std.path.join(dir, "snapshots")
+        let snaps_st = std.sys.Fs.lstat(snaps_dir) catch { _ => continue }
+        if snaps_st.kind != .Dir {
+            continue
+        }
+        let snap_path = std.path.join(snaps_dir, sha)
+        let snap_st = std.sys.Fs.lstat(snap_path) catch { _ => continue }
+        if snap_st.kind != .Dir {
+            continue
+        }
+        let raw = std.text.strip_prefix(e.name, "models--") catch { NotFound {} => continue }
+        let repo = raw.replace("--", "/")
+        out.push(CachedModel {
+            repo,
+            snapshot_sha: sha,
+            hub_cache: hub_root.clone(),
+        })
+    }
+    sort_cached_by_repo(mut out)
+    out
+}
+
+/// Parses an OpenAI `/v1/models` JSON payload (`{"data":[{"id":"..."}]}`).
+pub fn parse_models_json(body: str) -> Result<Vec<str>, str> {
+    let trimmed = body.trim()
+    if !trimmed.starts_with("{") {
+        return .Err("parse /v1/models JSON: top-level value is not an object")
+    }
+    let raw = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let _ = cur.field("data") catch {
+        e => return .Err("parse /v1/models JSON: ${std.text.show(e)}"),
+    }
+    let resp = std.json.decode<OpenAIModelsResp>(trimmed) catch {
+        e => return .Err("parse /v1/models JSON: ${std.text.show(e)}"),
+    }
+    let ids: Vec<str> = Vec.with_capacity(resp.data.len())
+    for item in resp.data {
+        if !item.id.is_empty() {
+            ids.push(item.id.clone())
+        }
+    }
+    .Ok(ids)
+}
+
+/// Reports live model IDs from the first active run (or discovered server)
+/// together with locally cached Hugging Face models.
+pub fn list_models() -> ModelsReport needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let (hub_cache, hub_source) = resolve_hf_home()
+    let cached = read_cached_models(hub_cache)
+    let running: Vec<str> = []
+    let running_url = ""
+    let live_run = ""
+    let live_error = ""
+
+    let runs = bernie.runner.list_runs()
+    for r in runs {
+        if r.state == "running" || r.state == "serving" || r.state == "starting" {
+            live_run = r.name.clone()
+            let rec = bernie.runner.Record {
+                name: r.name.clone(),
+                host: r.host.clone(),
+                port: r.port,
+                scheme: r.scheme.clone(),
+            }
+            running_url = bernie.runner.record_url(rec)
+            break
+        }
+    }
+    if running_url.is_empty() {
+        let discovered = bernie.engines.discover_servers()
+        if discovered.get_view(0) is .Some(srv) {
+            running_url = srv.url.clone()
+            live_run = if !srv.container.is_empty() {
+                srv.container.clone()
+            } else {
+                srv.engine.clone()
+            }
+        }
+    }
+    if !running_url.is_empty() {
+        if !is_safe_http_url(running_url) {
+            live_error = "refusing unsafe server url"
+        } else {
+            let base = strip_trailing_slashes(running_url)
+            match curl_get_models("$base/v1/models") {
+                .Ok(body) => {
+                    match parse_models_json(body) {
+                        .Ok(ids) => { running = ids },
+                        .Err(e) => { live_error = bernie.support.redact.scrub_text(e) },
+                    }
+                }
+                .Err(e) => { live_error = bernie.support.redact.scrub_text(e) },
+            }
+        }
+    }
+    ModelsReport {
+        running,
+        running_url,
+        cached,
+        hub_cache,
+        hub_source,
+        live_run,
+        live_error,
+    }
+}
+
+priv fn curl_get_models(url: str) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "--silent")
+    std.sys.arg(mut cmd, "--show-error")
+    std.sys.arg(mut cmd, "--fail")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "3")
+    std.sys.arg(mut cmd, "--connect-timeout")
+    std.sys.arg(mut cmd, "2")
+    std.sys.arg(mut cmd, "--max-redirs")
+    std.sys.arg(mut cmd, "0")
+    std.sys.arg(mut cmd, "--max-filesize")
+    std.sys.arg(mut cmd, "262144")
+    std.sys.arg(mut cmd, "--proto")
+    std.sys.arg(mut cmd, "=http,https")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, url)
+    std.sys.timeout(mut cmd, 5_000_000_000)
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => return .Err("query /v1/models failed: ${std.text.show(e)}"),
+    }
+    if !exit_ok(out.status) {
+        let msg = out.stderr.trim()
+        if msg.is_empty() {
+            return .Err("query /v1/models failed")
+        }
+        return .Err("query /v1/models failed: $msg")
+    }
+    .Ok(out.stdout)
+}
+
+priv fn is_safe_http_url(url: str) -> bool {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return false
+    }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b == 0 || b < 32 || b == 127 || std.text.is_ascii_space(b) || b == '\\' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn strip_trailing_slashes(url: str) -> str {
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == '/' {
+        end -= 1
+    }
+    url[0..end].clone()
+}
+
+priv fn exit_ok(status: std.sys.Exit) -> bool {
+    match status {
+        .Code { code } => code == 0,
+        .Signal { .. } => false,
+        .Unknown => false,
+    }
+}
+
+priv fn sort_cached_by_repo(mut items: Vec<CachedModel>) {
+    let n = items.len()
+    if n < 2 {
+        return
+    }
+    let i: u64 = 1
+    while i < n {
+        let j = i
+        while j > 0 {
+            let prev_repo = ""
+            let cur_repo = ""
+            if items.get_view(j - 1) is .Some(prev) {
+                prev_repo = prev.repo.clone()
+            }
+            if items.get_view(j) is .Some(cur) {
+                cur_repo = cur.repo.clone()
+            }
+            if prev_repo <= cur_repo {
+                break
+            }
+            items.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+}

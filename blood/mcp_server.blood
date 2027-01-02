@@ -185,7 +185,14 @@ priv fn tools_list_json() -> str {
     let tuning_t: str = "{\"name\":\"tuning\",\"description\":\"TunableOp profile match status (bernie tune status).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
     let bench_t: str = "{\"name\":\"bench_list\",\"description\":\"List saved benchmark results (bernie bench list).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
     let qualify_t: str = "{\"name\":\"qualify_list\",\"description\":\"List saved Stage B qualification results (bernie bench qualify list).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
-    "{\"tools\":[${hw},${topo},${doctor},${discover},${recipe_list},${recipe_plan},${ps_t},${power_t},${tuning_t},${bench_t},${qualify_t}]}"
+    let models_t: str = "{\"name\":\"models\",\"description\":\"List live served models and cached Hugging Face repos (bernie models).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
+    let setup_t: str = "{\"name\":\"setup\",\"description\":\"Build read-only host remediation plan (bernie setup).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
+    let fleet_t: str = "{\"name\":\"fleet\",\"description\":\"Show local host and configured fleet peer summaries without tokens (bernie fleet).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
+    let report_t: str = "{\"name\":\"report\",\"description\":\"Build redacted diagnostic share report.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
+    let prefs_t: str = "{\"name\":\"prefs\",\"description\":\"Show user preferences and effective sources (bernie config show).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
+    let topo_check_t: str = "{\"name\":\"topo_check\",\"description\":\"Run P2P readiness checklist.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"recipe\":{\"type\":\"string\",\"description\":\"Optional recipe id\"}}}}"
+    let onboarding_t: str = "{\"name\":\"onboarding\",\"description\":\"Return ordered onboarding checklist and facts.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"mode\":{\"type\":\"string\",\"description\":\"host or container\"},\"recipe\":{\"type\":\"string\",\"description\":\"Optional recipe id\"}}}}"
+    "{\"tools\":[${hw},${topo},${doctor},${discover},${recipe_list},${recipe_plan},${ps_t},${power_t},${tuning_t},${bench_t},${qualify_t},${models_t},${setup_t},${fleet_t},${report_t},${prefs_t},${topo_check_t},${onboarding_t}]}"
 }
 
 // --- Tool dispatch ---
@@ -287,6 +294,37 @@ priv fn dispatch_tool_call(
         "qualify_list" => {
             let qs = bernie.qualify.list_qualify_results()
             tool_text_result(id_raw, std.json.encode(qs))
+        },
+        "models" => {
+            let rep = bernie.models.list_models()
+            tool_text_result(id_raw, std.json.encode(rep))
+        },
+        "setup" => {
+            let plan = bernie.flow.build_setup_plan(root)
+            tool_text_result(id_raw, std.json.encode(plan))
+        },
+        "fleet" => {
+            let fl = bernie.fleet.fleet_summary(root)
+            tool_text_result(id_raw, std.json.encode(fl))
+        },
+        "report" => {
+            let rep = bernie.flow.build_share_report(root)
+            tool_text_result(id_raw, std.json.encode(rep))
+        },
+        "prefs" => {
+            let pr = bernie.flow.prefs_report()
+            tool_text_result(id_raw, std.json.encode(pr))
+        },
+        "topo_check" => {
+            let recipe_id: str = object_field_str(args_json, "recipe") ?? ""
+            let chk = bernie.flow.p2p_checklist(root, recipe_id)
+            tool_text_result(id_raw, std.json.encode(chk))
+        },
+        "onboarding" => {
+            let mode: str = object_field_str(args_json, "mode") ?? ""
+            let recipe_id: str = object_field_str(args_json, "recipe") ?? ""
+            let doc = bernie.flow.build_onboarding(root, mode, recipe_id)
+            tool_text_result(id_raw, std.json.encode(doc))
         },
         _ => rpc_error(id_raw, -32602, "unknown tool: ${tool_name}"),
     }

@@ -198,6 +198,12 @@ fn print_help() needs { std.sys.Stdio } {
     writeln("  compose <id> [flags]           render docker-compose.yml")
     writeln("  smoke [url] [--model M]        run one-shot smoke check")
     writeln("  chat <prompt> [--url U]        send one chat prompt")
+    writeln("  config [show|set K V|unset K]  manage user defaults")
+    writeln("  connect [app] [flags]          print client config snippet")
+    writeln("  models [--json]                list live and cached HF models")
+    writeln("  setup [--root R] [--json]      read-only host remediation plan")
+    writeln("  fleet [list|add|remove]        manage peer bernie hosts")
+    writeln("  up [recipe] [flags]            doctor, select recipe, and serve")
     writeln("  tune [status|power ...]        TunableOp and power caps")
     writeln("  bench [run|list|show|compare|qualify] [--json]")
     writeln("  dash serve [--listen L]        serve HTTP/SSE dashboard")
@@ -816,6 +822,275 @@ fn run_mcp(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process
     0
 }
 
+fn run_config_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let sub = if (opts.pos.len() > 1) { opts.pos[1].clone() } else { "show".clone() }
+    if (sub == "show") {
+        let rep = bernie.flow.prefs_report()
+        if (opts.json) {
+            writeln(std.json.encode(rep))
+        } else {
+            writeln("config: ${rep.path}")
+            for it in rep.items {
+                writeln("  ${it.name}: ${it.resolved} (${it.source})")
+            }
+        }
+        return 0
+    }
+    if (sub == "set") {
+        if (opts.pos.len() < 4) {
+            std.sys.Stdio.eprintln("usage: bernie config set <key> <value>")
+            return 2
+        }
+        match bernie.flow.set_pref(opts.pos[2], opts.pos[3]) {
+            .Ok(rep) => {
+                if (opts.json) { writeln(std.json.encode(rep)) } else { writeln("set ${opts.pos[2]}=${opts.pos[3]}") }
+                return 0
+            }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("config set failed: ${msg}")
+                return 1
+            }
+        }
+    }
+    if (sub == "unset") {
+        if (opts.pos.len() < 3) {
+            std.sys.Stdio.eprintln("usage: bernie config unset <key>")
+            return 2
+        }
+        match bernie.flow.unset_pref(opts.pos[2]) {
+            .Ok(rep) => {
+                if (opts.json) { writeln(std.json.encode(rep)) } else { writeln("unset ${opts.pos[2]}") }
+                return 0
+            }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("config unset failed: ${msg}")
+                return 1
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("unknown config subcommand: ${sub}")
+    2
+}
+
+fn run_connect_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let app_name = if (opts.pos.len() > 1) { opts.pos[1].clone() } else { "openai".clone() }
+    let target = opts.url.trim().clone()
+    let run_name = opts.name.trim().clone()
+    let model = opts.model.trim().clone()
+    if (target.is_empty()) {
+        let runs = bernie.runner.list_runs()
+        for r in runs {
+            if (!run_name.is_empty() && r.name != run_name) { continue }
+            if (r.state == bernie.runner.STATE_RUNNING || !run_name.is_empty()) {
+                let rec = bernie.runner.Record {
+                    name: r.name.clone(),
+                    host: r.host.clone(),
+                    port: r.port,
+                    scheme: r.scheme.clone(),
+                }
+                target = bernie.runner.record_url(rec)
+                if (run_name.is_empty()) { run_name = r.name.clone() }
+                if (model.is_empty()) { model = r.model.clone() }
+                break
+            }
+        }
+    }
+    if (target.is_empty()) {
+        target = "http://127.0.0.1:8000".clone()
+    }
+    if (run_name.is_empty()) {
+        run_name = "default".clone()
+    }
+    if (model.is_empty()) {
+        model = "model".clone()
+    }
+    match bernie.flow.build_connection(app_name, run_name, target, model) {
+        .Ok(conn) => {
+            if (opts.json) {
+                writeln(std.json.encode(conn))
+            } else {
+                writeln(conn.where)
+                writeln("")
+                writeln(conn.config)
+            }
+            0
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("connect failed: ${msg}")
+            2
+        }
+    }
+}
+
+fn run_models_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let rep = bernie.models.list_models()
+    if (opts.json) {
+        writeln(std.json.encode(rep))
+        return 0
+    }
+    writeln("hub_cache: ${rep.hub_cache} (${rep.hub_source})")
+    if (!rep.running.is_empty()) {
+        writeln("running (${rep.running_url}):")
+        for m in rep.running { writeln("  ${m}") }
+    }
+    if (!rep.live_error.is_empty()) {
+        writeln("live_error: ${rep.live_error}")
+    }
+    writeln("cached: ${rep.cached.len()}")
+    for c in rep.cached {
+        writeln("  ${c.repo}  ${c.snapshot_sha}")
+    }
+    0
+}
+
+fn run_setup_cmd(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let plan = bernie.flow.build_setup_plan(opts.root)
+    if (opts.json) {
+        writeln(std.json.encode(plan))
+        return 0
+    }
+    writeln("setup: ready=${plan.ready} os=${plan.os_id} pkg=${plan.pkg_manager}")
+    for s in plan.steps {
+        let mark = if (s.root_required) { " [root]" } else { "" }
+        writeln("  [${s.status}] ${s.title}${mark}: ${s.detail}")
+        for cmd in s.commands {
+            writeln("    ${cmd}")
+        }
+    }
+    0
+}
+
+fn run_fleet_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let sub = if (opts.pos.len() > 1) { opts.pos[1].clone() } else { "list".clone() }
+    if (sub == "list") {
+        let fl = bernie.fleet.fleet_summary(opts.root)
+        if (opts.json) {
+            writeln(std.json.encode(fl))
+        } else {
+            for h in fl.hosts {
+                let tag = if (h.me) { " (self)" } else { "" }
+                let st = if (h.reachable) { h.state } else { "unreachable" }
+                writeln("  ${h.name}${tag}  ${st}  ${h.recipe}  gpus=${h.gpus.len()}")
+                if (!h.error.is_empty()) { writeln("    error: ${h.error}") }
+            }
+        }
+        return 0
+    }
+    if (sub == "add") {
+        if (opts.pos.len() < 4) {
+            std.sys.Stdio.eprintln("usage: bernie fleet add <name> <url> [--token T]")
+            return 2
+        }
+        match bernie.fleet.add_peer(opts.pos[2], opts.pos[3], opts.token) {
+            .Ok(entry) => {
+                if (opts.json) { writeln(std.json.encode(entry)) } else { writeln("added fleet peer ${entry.name} (${entry.url})") }
+                return 0
+            }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("fleet add failed: ${msg}")
+                return 1
+            }
+        }
+    }
+    if (sub == "remove" || sub == "rm") {
+        if (opts.pos.len() < 3) {
+            std.sys.Stdio.eprintln("usage: bernie fleet remove <name>")
+            return 2
+        }
+        match bernie.fleet.remove_peer(opts.pos[2]) {
+            .Ok(()) => {
+                if (opts.json) { writeln("{\"removed\":${std.json.encode(opts.pos[2])}}") } else { writeln("removed fleet peer ${opts.pos[2]}") }
+                return 0
+            }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("fleet remove failed: ${msg}")
+                return 1
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("unknown fleet subcommand: ${sub}")
+    2
+}
+
+fn run_up_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let doc = bernie.doctor.run_doctor(opts.root, opts.venv)
+    if (doc.failed()) {
+        let plan = bernie.flow.build_setup_plan(opts.root)
+        if (opts.json) {
+            writeln("{\"blocked\":true,\"reason\":\"doctor checks failed\",\"setup\":${std.json.encode(plan)}}")
+        } else {
+            writeln("up: stopped: doctor reported ${doc.summary.fail} failure(s)")
+            for s in plan.steps {
+                for cmd in s.commands {
+                    writeln("  ${cmd}")
+                }
+            }
+        }
+        return 1
+    }
+    let (recipes, errs) = load_all_recipes()
+    let gpus = bernie.machine.list_gpus(opts.root)
+    let chosen: Option<bernie.recipe.Recipe> = .None
+    if (opts.pos.len() > 1) {
+        chosen = find_recipe(recipes.view_of(), opts.pos[1])
+        if (chosen.is_none()) {
+            std.sys.Stdio.eprintln("unknown recipe: ${opts.pos[1]}")
+            return 1
+        }
+    } else {
+        let listing = bernie.recipe.list_recipes(recipes.view_of(), errs.view_of(), gpus.view_of(), !gpus.is_empty(), false)
+        if (!listing.recipes.is_empty()) {
+            chosen = find_recipe(recipes.view_of(), listing.recipes[0].id)
+        }
+    }
+    let .Some(r) = chosen else {
+        let msg = "no fitting recipe found; run: bernie recipe sync"
+        if (opts.json) {
+            writeln("{\"blocked\":true,\"reason\":${std.json.encode(msg)}}")
+        } else {
+            writeln("up: ${msg}")
+        }
+        return 1
+    }
+    let name = if (opts.name.is_empty()) { r.id.clone() } else { opts.name.clone() }
+    let po = bernie.recipe.PlanOptions {
+        mode: opts.mode.clone(),
+        name: name,
+        variant: opts.variant.clone(),
+        use_latest_tag: opts.latest,
+        sets: opts.sets.clone(),
+        gpus: gpus.clone(),
+        has_gpu_data: !gpus.is_empty(),
+    }
+    let plan = match bernie.recipe.build_plan(r, po) {
+        .Ok(p) => p,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("up: plan failed: ${msg}")
+            return 1
+        }
+    }
+    let so = bernie.runner.StartOptions {
+        venv: opts.venv.clone(),
+        engine: opts.engine.clone(),
+        no_pull: false,
+    }
+    match bernie.runner.start_run(plan, so) {
+        .Ok(rec) => {
+            if (opts.json) {
+                writeln(std.json.encode(rec))
+            } else {
+                writeln("${rec.recipe} started (${rec.mode} mode) at ${bernie.runner.record_url(rec)}")
+                writeln("  logs: bernie logs ${rec.name}   stop: bernie stop ${rec.name}")
+            }
+            0
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("up: start failed: ${msg}")
+            1
+        }
+    }
+}
+
 fn run_status(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let gpus = bernie.machine.list_gpus(opts.root)
     let rep = bernie.doctor.run_doctor(opts.root, opts.venv)
@@ -862,6 +1137,12 @@ pub fn main() -> u8 {
         if (cmd == "compose") { return run_compose_cmd(opts) }
         if (cmd == "smoke") { return run_smoke_cmd(opts) }
         if (cmd == "chat") { return run_chat_cmd(opts) }
+        if (cmd == "config") { return run_config_cmd(opts) }
+        if (cmd == "connect") { return run_connect_cmd(opts) }
+        if (cmd == "models") { return run_models_cmd(opts) }
+        if (cmd == "setup") { return run_setup_cmd(opts) }
+        if (cmd == "fleet") { return run_fleet_cmd(opts) }
+        if (cmd == "up") { return run_up_cmd(opts) }
         if (cmd == "tune") { return run_tune_cmd(opts) }
         if (cmd == "bench") {
             let code: u8 = 0

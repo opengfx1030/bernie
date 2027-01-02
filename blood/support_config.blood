@@ -36,13 +36,120 @@ pub fn save(c: Config) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError
     save_file(config_path(), c)?
 }
 
-/// Saves config to one YAML file, creating its parent directory.
+/// Validates Config fields before saving.
+pub fn validate(c: Config) -> Result<(), str> {
+    if c.mode != "" && c.mode != "host" && c.mode != "container" {
+        return .Err("config mode must be host or container, not ${c.mode}")
+    }
+    if c.engine != "" && c.engine != "docker" && c.engine != "podman" {
+        return .Err("config engine must be docker or podman, not ${c.engine}")
+    }
+    if c.device_access != "" && c.device_access != "classic" && c.device_access != "cdi" && c.device_access != "auto" {
+        return .Err("config device_access must be classic, cdi or auto, not ${c.device_access}")
+    }
+    if c.recipes_source.contains("://") {
+        if !c.recipes_source.starts_with("http://") && !c.recipes_source.starts_with("https://") {
+            return .Err("config recipes_source must use http://, https:// or a local path")
+        }
+        let rest = if c.recipes_source.starts_with("http://") {
+            c.recipes_source[7..c.recipes_source.len()]
+        } else {
+            c.recipes_source[8..c.recipes_source.len()]
+        }
+        let end = rest.len()
+        for i in 0..rest.len() {
+            let b = rest.byte(i)
+            if b == '/' || b == '?' || b == '#' {
+                end = i
+                break
+            }
+        }
+        if end == 0 {
+            return .Err("config recipes_source URL must name a host")
+        }
+    }
+    let vals = [c.venv.clone(), c.mode.clone(), c.hf_home.clone(), c.engine.clone(), c.device_access.clone(), c.recipes_source.clone()]
+    for v in vals {
+        for i in 0..v.len() {
+            let b = v.byte(i)
+            if b == '\r' || b == '\n' || b == 0 {
+                return .Err("config value must not contain control characters")
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Sets one allowlisted scalar key on Config and validates the result.
+pub fn set_key(mut c: Config, key: str, value: str) -> Result<(), str> {
+    let trimmed = value.trim().clone()
+    match key {
+        "venv" => { c.venv = trimmed },
+        "mode" => { c.mode = trimmed },
+        "hf_home" => { c.hf_home = trimmed },
+        "engine" => { c.engine = trimmed },
+        "device_access" => { c.device_access = trimmed },
+        "recipes_source" => { c.recipes_source = trimmed },
+        _ => { return .Err("unknown config key: ${key}") },
+    }
+    validate(c)
+}
+
+/// Saves config to one YAML file atomically, creating its parent directory.
+/// Preserves unknown top-level YAML keys/blocks (such as Go `fleet`, `set`,
+/// `auto_yes`, and `download_limit`) when updating an existing file.
 pub fn save_file(path: str, c: Config) needs { std.sys.Fs } fails { std.sys.IoError } {
     let parent = try { std.path.parent(path)? } catch { std.NotFound {} => "" }
     if !parent.is_empty() && parent != "." {
         bernie.support.paths.ensure_dir(parent)?
     }
-    std.sys.write_text(path, render_yaml(c))?
+    let existing = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    let merged = merge_preserving_unknown_yaml(existing, render_yaml(c))
+    let data = std.bytes.of_str(merged)
+    std.sys.Fs.write_atomic(path, data.view_of())?
+}
+
+priv fn is_managed_key(k: str) -> bool {
+    k == "venv" || k == "mode" || k == "hf_home" || k == "engine"
+        || k == "device_access" || k == "recipes_source"
+}
+
+priv fn merge_preserving_unknown_yaml(existing: str, managed: str) -> str {
+    if existing.trim().is_empty() {
+        return managed.clone()
+    }
+    let preserved = ""
+    let skip_block = false
+    for raw_line in existing.lines() {
+        let is_indented = raw_line.starts_with(" ") || raw_line.starts_with("\t")
+        let trimmed = raw_line.trim()
+        if !is_indented && !trimmed.is_empty() && !trimmed.starts_with("#") {
+            let pair = try {
+                std.text.split_once(trimmed, ":")?
+            } catch {
+                NotFound {} => {
+                    skip_block = false
+                    preserved.push("$raw_line\n")
+                    continue
+                },
+            }
+            let key = pair.before.trim()
+            skip_block = is_managed_key(key)
+        }
+        if !skip_block {
+            preserved.push("$raw_line\n")
+        }
+    }
+    let out = managed.clone()
+    if !preserved.trim().is_empty() {
+        out.push(preserved)
+    }
+    out
 }
 
 /// Parses simple key: value YAML lines into a Config.
@@ -102,14 +209,48 @@ priv fn push_field(mut out: str, key: str, value: str) {
 }
 
 priv fn needs_quotes(s: str) -> bool {
-    s.contains(":") || s.contains("#") || s.contains("\"") || s.contains("'")
-        || s.starts_with(" ") || s.ends_with(" ")
+    if s.contains(":") || s.contains("#") || s.contains("\"") || s.contains("'")
+        || s.contains("\t") || s.starts_with(" ") || s.ends_with(" ") {
+        return true
+    }
+    if !s.is_empty() {
+        let b0 = s.byte(0)
+        if b0 == '-' || b0 == '?' || b0 == '[' || b0 == '{' || b0 == '&'
+            || b0 == '*' || b0 == '!' || b0 == '|' || b0 == '>' || b0 == '%'
+            || b0 == '@' || b0 == '`' {
+            return true
+        }
+    }
+    false
 }
 
 priv fn unquote_yaml(raw: str) -> str {
     if raw.len() >= 2 && raw.starts_with("\"") && raw.ends_with("\"") {
-        let inner = raw[1..raw.len() - 1].clone()
-        return inner.replace("\\\"", "\"").replace("\\\\", "\\")
+        let inner = raw[1..raw.len() - 1]
+        let out = ""
+        let i: u64 = 0
+        while i < inner.len() {
+            let b = inner.byte(i)
+            if b == '\\' && i + 1 < inner.len() {
+                let nb = inner.byte(i + 1)
+                if nb == '"' {
+                    out.push("\"")
+                    i += 2
+                    continue
+                } else if nb == '\\' {
+                    out.push("\\")
+                    i += 2
+                    continue
+                }
+            }
+            let next_i = i + 1
+            while next_i < inner.len() && !inner.is_char_boundary(next_i) {
+                next_i += 1
+            }
+            out.push(inner[i..next_i])
+            i = next_i
+        }
+        return out
     }
     if raw.len() >= 2 && raw.starts_with("'") && raw.ends_with("'") {
         let inner = raw[1..raw.len() - 1].clone()
