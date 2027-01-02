@@ -41,6 +41,11 @@ test "mcp tools_list exposes read-only catalog" {
         assert resp.contains("\"name\":\"discover\"")
         assert resp.contains("\"name\":\"recipe_list\"")
         assert resp.contains("\"name\":\"recipe_plan\"")
+        assert resp.contains("\"name\":\"ps\"")
+        assert resp.contains("\"name\":\"power\"")
+        assert resp.contains("\"name\":\"tuning\"")
+        assert resp.contains("\"name\":\"bench_list\"")
+        assert resp.contains("\"name\":\"qualify_list\"")
     }
 }
 
@@ -75,6 +80,41 @@ test "mcp tools_call dispatches read-only tools" {
         )
         assert disc_resp.contains("\"id\":13")
         assert disc_resp.contains("\"type\":\"text\"")
+
+        let ps_resp: str = bernie.mcp.handle_jsonrpc(
+            "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"ps\"}}",
+            "/fake",
+        )
+        assert ps_resp.contains("\"id\":14")
+        assert ps_resp.contains("\"type\":\"text\"")
+
+        let pw_resp: str = bernie.mcp.handle_jsonrpc(
+            "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/call\",\"params\":{\"name\":\"power\"}}",
+            "/fake",
+        )
+        assert pw_resp.contains("\"id\":15")
+        assert pw_resp.contains("\"type\":\"text\"")
+
+        let tune_resp: str = bernie.mcp.handle_jsonrpc(
+            "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"tools/call\",\"params\":{\"name\":\"tuning\"}}",
+            "/fake",
+        )
+        assert tune_resp.contains("\"id\":16")
+        assert tune_resp.contains("\"type\":\"text\"")
+
+        let bench_resp: str = bernie.mcp.handle_jsonrpc(
+            "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"tools/call\",\"params\":{\"name\":\"bench_list\"}}",
+            "/fake",
+        )
+        assert bench_resp.contains("\"id\":17")
+        assert bench_resp.contains("\"type\":\"text\"")
+
+        let qual_resp: str = bernie.mcp.handle_jsonrpc(
+            "{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"tools/call\",\"params\":{\"name\":\"qualify_list\"}}",
+            "/fake",
+        )
+        assert qual_resp.contains("\"id\":18")
+        assert qual_resp.contains("\"type\":\"text\"")
     }
 }
 

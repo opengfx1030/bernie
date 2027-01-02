@@ -15,6 +15,16 @@ pub struct CliOpts {
     pub listen: str = "127.0.0.1:7860"
     pub web_dir: str = "../dashboard/web"
     pub token: str = ""
+    pub engine: str = ""
+    pub name: str = ""
+    pub model: str = ""
+    pub url: str = ""
+    pub file: str = ""
+    pub qualify_id: str = ""
+    pub tail: u64 = 200
+    pub max_tokens: u64 = 512
+    pub quick: bool = false
+    pub allow_remote: bool = false
     pub sets: Vec<str> = []
     pub pos: Vec<str> = []
 }
@@ -63,6 +73,36 @@ fn parse_opts(args: [str]) -> CliOpts {
         } else if (a == "--token" && i + 1 < args.len()) {
             opts.token = args[i + 1].clone()
             i += 2
+        } else if (a == "--engine" && i + 1 < args.len()) {
+            opts.engine = args[i + 1].clone()
+            i += 2
+        } else if (a == "--name" && i + 1 < args.len()) {
+            opts.name = args[i + 1].clone()
+            i += 2
+        } else if (a == "--model" && i + 1 < args.len()) {
+            opts.model = args[i + 1].clone()
+            i += 2
+        } else if (a == "--url" && i + 1 < args.len()) {
+            opts.url = args[i + 1].clone()
+            i += 2
+        } else if (a == "--file" && i + 1 < args.len()) {
+            opts.file = args[i + 1].clone()
+            i += 2
+        } else if (a == "--qualify" && i + 1 < args.len()) {
+            opts.qualify_id = args[i + 1].clone()
+            i += 2
+        } else if (a == "--tail" && i + 1 < args.len()) {
+            opts.tail = std.num.parse_u64(args[i + 1]) ?? 200
+            i += 2
+        } else if (a == "--max-tokens" && i + 1 < args.len()) {
+            opts.max_tokens = std.num.parse_u64(args[i + 1]) ?? 512
+            i += 2
+        } else if (a == "--quick") {
+            opts.quick = true
+            i += 1
+        } else if (a == "--allow-remote") {
+            opts.allow_remote = true
+            i += 1
         } else if (a.starts_with("--root=")) {
             opts.root = a[7..a.len()].clone()
             i += 1
@@ -92,6 +132,30 @@ fn parse_opts(args: [str]) -> CliOpts {
             i += 1
         } else if (a.starts_with("--token=")) {
             opts.token = a[8..a.len()].clone()
+            i += 1
+        } else if (a.starts_with("--engine=")) {
+            opts.engine = a[9..a.len()].clone()
+            i += 1
+        } else if (a.starts_with("--name=")) {
+            opts.name = a[7..a.len()].clone()
+            i += 1
+        } else if (a.starts_with("--model=")) {
+            opts.model = a[8..a.len()].clone()
+            i += 1
+        } else if (a.starts_with("--url=")) {
+            opts.url = a[6..a.len()].clone()
+            i += 1
+        } else if (a.starts_with("--file=")) {
+            opts.file = a[7..a.len()].clone()
+            i += 1
+        } else if (a.starts_with("--qualify=")) {
+            opts.qualify_id = a[10..a.len()].clone()
+            i += 1
+        } else if (a.starts_with("--tail=")) {
+            opts.tail = std.num.parse_u64(a[7..a.len()]) ?? 200
+            i += 1
+        } else if (a.starts_with("--max-tokens=")) {
+            opts.max_tokens = std.num.parse_u64(a[13..a.len()]) ?? 512
             i += 1
         } else {
             opts.pos.push(a.clone())
@@ -125,7 +189,17 @@ fn print_help() needs { std.sys.Stdio } {
     writeln("  recipe validate [--json]       validate synced recipes")
     writeln("  recipe plan <id> [flags]       preview launch plan")
     writeln("  recipe sync [--source URL]     sync community recipes")
-    writeln("  recipe export <id> [--format]  export v2 YAML or env bundle")
+    writeln("  recipe export <id> [--qualify] export v2 YAML or env bundle")
+    writeln("  serve <id> [flags]             start a recipe run")
+    writeln("  ps [--json]                    list recorded and attached runs")
+    writeln("  stop [name] [--json]           stop a run or forget attached")
+    writeln("  logs <name> [--tail N]         tail run logs")
+    writeln("  attach <url> [--name N]        attach an external server")
+    writeln("  compose <id> [flags]           render docker-compose.yml")
+    writeln("  smoke [url] [--model M]        run one-shot smoke check")
+    writeln("  chat <prompt> [--url U]        send one chat prompt")
+    writeln("  tune [status|power ...]        TunableOp and power caps")
+    writeln("  bench [run|list|show|compare|qualify] [--json]")
     writeln("  dash serve [--listen L]        serve HTTP/SSE dashboard")
     writeln("  mcp                            JSON-RPC 2.0 MCP over stdio")
 }
@@ -277,14 +351,22 @@ fn run_recipe_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
         return 0
     }
     if (sub == "export") {
+        let target = bernie.recipe.clone_recipe(r)
+        if (!opts.qualify_id.is_empty()) {
+            let .Ok(q) = bernie.qualify.load_qualify_result(opts.qualify_id) else {
+                std.sys.Stdio.eprintln("unknown qualify result: ${opts.qualify_id}")
+                return 1
+            }
+            target.receipts.push(q.receipt)
+        }
         if (opts.format == "env") {
-            let (env_text, ext, side_text) = bernie.recipe.export_env_bundle(r)
-            writeln("# ${r.id}.env")
+            let (env_text, ext, side_text) = bernie.recipe.export_env_bundle(target)
+            writeln("# ${target.id}.env")
             writeln(env_text)
-            writeln("# ${r.id}${ext}")
+            writeln("# ${target.id}${ext}")
             writeln(side_text)
         } else {
-            writeln(bernie.recipe.export_v2_yaml(r))
+            writeln(bernie.recipe.export_v2_yaml(target))
         }
         return 0
     }
@@ -320,6 +402,401 @@ fn run_recipe_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
         }
     }
     std.sys.Stdio.eprintln("unknown recipe subcommand: ${sub}")
+    2
+}
+
+fn run_serve_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    if (opts.pos.len() < 2) {
+        std.sys.Stdio.eprintln("serve requires a recipe id")
+        return 2
+    }
+    let id = opts.pos[1].clone()
+    let (recipes, _errs) = load_all_recipes()
+    let .Some(r) = find_recipe(recipes.view_of(), id) else {
+        std.sys.Stdio.eprintln("unknown recipe: ${id}")
+        return 1
+    }
+    let gpus = bernie.machine.list_gpus(opts.root)
+    let po = bernie.recipe.PlanOptions {
+        mode: opts.mode.clone(),
+        name: if (opts.name.is_empty()) { id.clone() } else { opts.name.clone() },
+        variant: opts.variant.clone(),
+        use_latest_tag: opts.latest,
+        sets: opts.sets.clone(),
+        gpus: gpus.clone(),
+        has_gpu_data: !gpus.is_empty(),
+    }
+    let plan = match bernie.recipe.build_plan(r, po) {
+        .Ok(p) => p,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("plan failed: ${msg}")
+            return 1
+        }
+    }
+    let so = bernie.runner.StartOptions {
+        venv: opts.venv.clone(),
+        engine: opts.engine.clone(),
+    }
+    match bernie.runner.start_run(plan, so) {
+        .Ok(rec) => {
+            if (opts.json) { writeln(std.json.encode(rec)) } else { writeln("started ${rec.name} (${rec.mode}) at ${bernie.runner.record_url(rec)}") }
+            0
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("serve failed: ${msg}")
+            1
+        }
+    }
+}
+
+fn run_ps_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let runs = bernie.runner.list_runs()
+    if (opts.json) {
+        writeln(std.json.encode(runs))
+        return 0
+    }
+    if (runs.is_empty()) {
+        writeln("no recorded runs")
+        return 0
+    }
+    for r in runs {
+        let kind = if (r.foreign) { "attached" } else { r.mode.clone() }
+        writeln("${r.name}  ${r.state}  ${kind}  port=${r.port}  ${r.model}")
+    }
+    0
+}
+
+fn run_stop_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let name = if (opts.pos.len() > 1) {
+        opts.pos[1].clone()
+    } else if (!opts.name.is_empty()) {
+        opts.name.clone()
+    } else {
+        let runs = bernie.runner.list_runs()
+        let picked = ""
+        for r in runs {
+            if (r.state != bernie.runner.STATE_EXITED) {
+                picked = r.name.clone()
+                break
+            }
+        }
+        if (picked.is_empty()) {
+            std.sys.Stdio.eprintln("stop requires a run name")
+            return 2
+        }
+        picked
+    }
+    match bernie.runner.stop_run(name) {
+        .Ok(rec) => {
+            if (opts.json) { writeln(std.json.encode(rec)) } else { writeln("stopped ${rec.name}") }
+            0
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("stop failed: ${msg}")
+            1
+        }
+    }
+}
+
+fn run_logs_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if (opts.pos.len() < 2) {
+        std.sys.Stdio.eprintln("logs requires a run name")
+        return 2
+    }
+    match bernie.runner.tail_logs(opts.pos[1], opts.tail) {
+        .Ok(txt) => {
+            if (opts.json) { writeln("{\"name\":${std.json.encode(opts.pos[1])},\"logs\":${std.json.encode(txt)}}") } else { writeln(txt) }
+            0
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("logs failed: ${msg}")
+            1
+        }
+    }
+}
+
+fn run_attach_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if (opts.pos.len() < 2) {
+        std.sys.Stdio.eprintln("attach requires a server URL")
+        return 2
+    }
+    let name = if (opts.name.is_empty()) { "attached" } else { opts.name }
+    match bernie.runner.attach_server(opts.pos[1], name, opts.model) {
+        .Ok(rec) => {
+            if (opts.json) { writeln(std.json.encode(rec)) } else { writeln("attached ${rec.name} -> ${bernie.runner.record_url(rec)}") }
+            0
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("attach failed: ${msg}")
+            1
+        }
+    }
+}
+
+fn run_compose_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if (opts.pos.len() < 2) {
+        std.sys.Stdio.eprintln("compose requires a recipe id")
+        return 2
+    }
+    let id = opts.pos[1].clone()
+    let (recipes, _errs) = load_all_recipes()
+    let .Some(r) = find_recipe(recipes.view_of(), id) else {
+        std.sys.Stdio.eprintln("unknown recipe: ${id}")
+        return 1
+    }
+    let gpus = bernie.machine.list_gpus(opts.root)
+    let po = bernie.recipe.PlanOptions {
+        mode: bernie.recipe.MODE_CONTAINER,
+        name: if (opts.name.is_empty()) { id.clone() } else { opts.name.clone() },
+        variant: opts.variant.clone(),
+        use_latest_tag: opts.latest,
+        sets: opts.sets.clone(),
+        gpus: gpus.clone(),
+        has_gpu_data: !gpus.is_empty(),
+    }
+    let plan = match bernie.recipe.build_plan(r, po) {
+        .Ok(p) => p,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("plan failed: ${msg}")
+            return 1
+        }
+    }
+    match bernie.runner.render_compose(plan) {
+        .Ok(yaml) => {
+            writeln(yaml)
+            0
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("compose failed: ${msg}")
+            1
+        }
+    }
+}
+
+fn run_smoke_cmd(opts: CliOpts) -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let target = if (opts.pos.len() > 1) {
+        opts.pos[1].clone()
+    } else if (!opts.url.is_empty()) {
+        opts.url.clone()
+    } else {
+        "http://127.0.0.1:8000"
+    }
+    match bernie.runner.smoke_test(target, opts.model) {
+        .Ok(res) => {
+            if (opts.json) { writeln(std.json.encode(res)) } else { writeln("ok=${res.ok} latency_ms=${res.latency_ms} reply=${res.reply}") }
+            if (res.ok) { 0 } else { 1 }
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("smoke failed: ${msg}")
+            1
+        }
+    }
+}
+
+fn run_chat_cmd(opts: CliOpts) -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    if (opts.pos.len() < 2) {
+        std.sys.Stdio.eprintln("chat requires a prompt")
+        return 2
+    }
+    let target = if (!opts.url.is_empty()) { opts.url } else { "http://127.0.0.1:8000" }
+    match bernie.runner.chat_once(target, opts.model, opts.pos[1], opts.max_tokens) {
+        .Ok(res) => {
+            if (opts.json) { writeln(std.json.encode(res)) } else { writeln(res.text) }
+            if (res.ok) { 0 } else { 1 }
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("chat failed: ${msg}")
+            1
+        }
+    }
+}
+
+fn is_effective_root() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/id")
+    std.sys.arg(mut cmd, "-u")
+    std.sys.timeout(mut cmd, 2_000_000_000)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let ok = match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    ok && out.stdout.trim() == "0"
+}
+
+fn run_tune_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let sub = if (opts.pos.len() > 1) { opts.pos[1].clone() } else { "status" }
+    let gpus = bernie.machine.list_gpus(opts.root)
+    if (sub == "status") {
+        let profiles = bernie.tuning.discover_tunableop_profiles("tunableop")
+        let st = bernie.tuning.match_tunableop(profiles.view_of(), gpus.view_of(), "")
+        if (opts.json) {
+            writeln("{\"status\":${std.json.encode(st)},\"profiles\":${std.json.encode(profiles)}}")
+        } else {
+            writeln("tunableop: matched=${st.matched} profiles=${st.profiles_checked} ${st.reason}")
+        }
+        return 0
+    }
+    if (sub == "power") {
+        let psub = if (opts.pos.len() > 2) { opts.pos[2].clone() } else { "status" }
+        let file = if (opts.file.is_empty()) { bernie.tuning.power_desired_path() } else { opts.file.clone() }
+        if (psub == "status") {
+            let states = bernie.tuning.power_status(opts.root, gpus.view_of())
+            if (opts.json) {
+                writeln(std.json.encode(states))
+            } else {
+                for s in states { writeln("GPU ${s.hip_index}: ${s.cap_w}W (${s.min_w}..${s.max_w}W) ${s.name}") }
+            }
+            return 0
+        }
+        if (psub == "set") {
+            if (opts.pos.len() < 4) {
+                std.sys.Stdio.eprintln("tune power set requires watts")
+                return 2
+            }
+            let watts = std.num.parse_f64(opts.pos[3]) catch {
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("invalid watts: ${opts.pos[3]}")
+                    return 2
+                }
+            }
+            let desired = match bernie.tuning.load_power_desired(file) {
+                .Ok(d) => d,
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("load power desired failed: ${msg}")
+                    return 1
+                }
+            }
+            desired.default_w = watts
+            if bernie.tuning.save_power_desired(file, desired) is .Err(msg) {
+                std.sys.Stdio.eprintln("save power desired failed: ${msg}")
+                return 1
+            }
+            let cmd = bernie.tuning.power_root_command("bernie", file)
+            if (opts.json) {
+                writeln("{\"saved\":true,\"file\":${std.json.encode(file)},\"default_w\":${watts},\"root_command\":${std.json.encode(cmd)}}")
+            } else {
+                writeln("saved default_w=${watts}W to ${file}")
+                writeln("run as root: ${cmd}")
+            }
+            return 0
+        }
+        if (psub == "apply") {
+            let is_root = is_effective_root()
+            match bernie.tuning.apply_power_desired(opts.root, gpus.view_of(), file, "bernie", is_root) {
+                .Ok(res) => {
+                    if (opts.json) {
+                        writeln(std.json.encode(res))
+                    } else if (res.needs_root) {
+                        writeln("needs root; run: ${res.root_command}")
+                    } else {
+                        writeln("applied to ${res.gpus.len()} GPU(s)")
+                    }
+                    return if (res.needs_root) { 1 } else { 0 }
+                }
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("power apply failed: ${msg}")
+                    return 1
+                }
+            }
+        }
+        if (psub == "units") {
+            match bernie.tuning.generate_power_units("/usr/local/bin/bernie", file) {
+                .Ok(units) => {
+                    if (opts.json) {
+                        writeln(std.json.encode(units))
+                    } else {
+                        writeln("# ${units.service_file}\n${units.service}\n# ${units.path_file}\n${units.path}")
+                    }
+                    return 0
+                }
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("generate power units failed: ${msg}")
+                    return 1
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("unknown tune power subcommand: ${psub}")
+        return 2
+    }
+    std.sys.Stdio.eprintln("unknown tune subcommand: ${sub}")
+    2
+}
+
+fn run_bench_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let sub = if (opts.pos.len() > 1) { opts.pos[1].clone() } else { "list" }
+    if (sub == "list") {
+        let rs = bernie.bench.list_results()
+        if (opts.json) { writeln(std.json.encode(rs)) } else { for r in rs { writeln("${r.id}  ${r.model}  ${r.tag}") } }
+        return 0
+    }
+    if (sub == "show") {
+        if (opts.pos.len() < 3) { std.sys.Stdio.eprintln("bench show requires an id"); return 2 }
+        match bernie.bench.load_result(opts.pos[2]) {
+            .Ok(r) => { writeln(std.json.encode(r)); return 0 }
+            .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+        }
+    }
+    if (sub == "delete") {
+        if (opts.pos.len() < 3) { std.sys.Stdio.eprintln("bench delete requires an id"); return 2 }
+        match bernie.bench.delete_result(opts.pos[2]) {
+            .Ok(()) => { if (opts.json) { writeln("{\"deleted\":${std.json.encode(opts.pos[2])}}") } else { writeln("deleted ${opts.pos[2]}") }; return 0 }
+            .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+        }
+    }
+    if (sub == "compare") {
+        if (opts.pos.len() < 4) { std.sys.Stdio.eprintln("bench compare requires two ids"); return 2 }
+        let .Ok(a) = bernie.bench.load_result(opts.pos[2]) else { std.sys.Stdio.eprintln("unknown bench id: ${opts.pos[2]}"); return 1 }
+        let .Ok(b) = bernie.bench.load_result(opts.pos[3]) else { std.sys.Stdio.eprintln("unknown bench id: ${opts.pos[3]}"); return 1 }
+        writeln(std.json.encode(bernie.bench.compare_results(a, b)))
+        return 0
+    }
+    if (sub == "run") {
+        let target = if (!opts.url.is_empty()) { opts.url.clone() } else { "http://127.0.0.1:8000" }
+        let bo = bernie.bench.BenchOptions {
+            url: target,
+            model: opts.model.clone(),
+            concurrency: [1],
+            allow_remote: opts.allow_remote,
+        }
+        match bernie.bench.run_bench(bo) {
+            .Ok(res) => { writeln(std.json.encode(res)); return 0 }
+            .Err(msg) => { std.sys.Stdio.eprintln("bench run failed: ${msg}"); return 1 }
+        }
+    }
+    if (sub == "qualify") {
+        let qsub = if (opts.pos.len() > 2) { opts.pos[2].clone() } else { "list" }
+        if (qsub == "list") {
+            let qs = bernie.qualify.list_qualify_results()
+            if (opts.json) { writeln(std.json.encode(qs)) } else { for q in qs { writeln("${q.id}  ${q.stage}  pass=${q.pass}  ${q.model}") } }
+            return 0
+        }
+        if (qsub == "show") {
+            if (opts.pos.len() < 4) { std.sys.Stdio.eprintln("bench qualify show requires an id"); return 2 }
+            match bernie.qualify.load_qualify_result(opts.pos[3]) {
+                .Ok(q) => { writeln(std.json.encode(q)); return 0 }
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+            }
+        }
+        if (qsub == "run") {
+            let target = if (!opts.url.is_empty()) { opts.url.clone() } else { "http://127.0.0.1:8000" }
+            let qo = bernie.qualify.QualifyOptions {
+                url: target,
+                model: opts.model.clone(),
+                tiers: [],
+                quick: opts.quick,
+                allow_remote: opts.allow_remote,
+            }
+            match bernie.qualify.run_qualify(qo, opts.root, .None) {
+                .Ok(q) => { writeln(std.json.encode(q)); return if (q.pass) { 0 } else { 1 } }
+                .Err(msg) => { std.sys.Stdio.eprintln("qualify run failed: ${msg}"); return 1 }
+            }
+        }
+        std.sys.Stdio.eprintln("unknown bench qualify subcommand: ${qsub}")
+        return 2
+    }
+    std.sys.Stdio.eprintln("unknown bench subcommand: ${sub}")
     2
 }
 
@@ -377,6 +854,16 @@ pub fn main() -> u8 {
         if (cmd == "doctor") { return run_doctor_cmd(opts) }
         if (cmd == "discover") { return run_discover(opts) }
         if (cmd == "recipe") { return run_recipe_cmd(opts) }
+        if (cmd == "serve") { return run_serve_cmd(opts) }
+        if (cmd == "ps") { return run_ps_cmd(opts) }
+        if (cmd == "stop") { return run_stop_cmd(opts) }
+        if (cmd == "logs") { return run_logs_cmd(opts) }
+        if (cmd == "attach") { return run_attach_cmd(opts) }
+        if (cmd == "compose") { return run_compose_cmd(opts) }
+        if (cmd == "smoke") { return run_smoke_cmd(opts) }
+        if (cmd == "chat") { return run_chat_cmd(opts) }
+        if (cmd == "tune") { return run_tune_cmd(opts) }
+        if (cmd == "bench") { return run_bench_cmd(opts) }
         if (cmd == "mcp") { return run_mcp(opts) }
         if (cmd == "dash") {
             let err_msg = ""

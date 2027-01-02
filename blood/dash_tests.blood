@@ -248,3 +248,89 @@ test "dash serves binary static asset and redacts plan secrets" {
     assert clean.args[1] == "<redacted>"
     assert clean.args[3] == "8000"
 }
+
+test "dash wave 2 routes handle runs power tuning bench attach and csrf" {
+    provide { std.sys.Env.Test, std.sys.MemFs(), std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("BERNIE_CONFIG_DIR", "/cfg")
+        std.sys.Env.Test.set("BERNIE_STATE_DIR", "/state")
+        std.sys.Fs.make_dir_all("/web")?
+        std.sys.Fs.write("/web/index.html", std.bytes.of_str("<h1>bernie</h1>"))?
+
+        let (pw_code, pw_body) = bernie.dash.route_api_get("/api/power", "", "/fake")
+        assert pw_code == 200
+        assert pw_body.contains("root_command")
+
+        let (tu_code, tu_body) = bernie.dash.route_api_get("/api/tuning", "", "/fake")
+        assert tu_code == 200
+        assert tu_body.contains("profiles")
+
+        let (bn_code, bn_body) = bernie.dash.route_api_get("/api/bench", "", "/fake")
+        assert bn_code == 200
+        assert bn_body == "[]"
+
+        let (ql_code, ql_body) = bernie.dash.route_api_get("/api/bench/qualify", "", "/fake")
+        assert ql_code == 200
+        assert ql_body == "[]"
+
+        let no_csrf_put: str = bernie.dash.handle_http_request(
+            "PUT /api/power HTTP/1.1\r\nHost: 127.0.0.1:7860\r\nContent-Type: application/json\r\n\r\n{\"gpu\":\"all\",\"watts\":180}",
+            "/web",
+            "",
+            "/fake",
+            true,
+        )
+        assert no_csrf_put.starts_with("HTTP/1.1 403 Forbidden\r\n")
+
+        let ok_put: str = bernie.dash.handle_http_request(
+            "PUT /api/power HTTP/1.1\r\nHost: 127.0.0.1:7860\r\nX-Bernie: 1\r\nContent-Type: application/json\r\n\r\n{\"gpu\":\"all\",\"watts\":180}",
+            "/web",
+            "",
+            "/fake",
+            true,
+        )
+        assert ok_put.starts_with("HTTP/1.1 200 OK\r\n")
+        assert ok_put.contains("\"saved\":true")
+        assert ok_put.contains("sudo ")
+
+        let num_gpu_put: str = bernie.dash.handle_http_request(
+            "PUT /api/power HTTP/1.1\r\nHost: 127.0.0.1:7860\r\nX-Bernie: 1\r\nContent-Type: application/json\r\n\r\n{\"gpu\":0,\"watts\":175}",
+            "/web",
+            "",
+            "/fake",
+            true,
+        )
+        assert num_gpu_put.starts_with("HTTP/1.1 200 OK\r\n")
+        assert num_gpu_put.contains("\"saved\":true")
+
+        let attach_resp: str = bernie.dash.handle_http_request(
+            "POST /api/attach HTTP/1.1\r\nHost: 127.0.0.1:7860\r\nX-Bernie: 1\r\nContent-Type: application/json\r\n\r\n{\"url\":\"http://127.0.0.1:8000\",\"name\":\"local8000\",\"model\":\"m\"}",
+            "/web",
+            "",
+            "/fake",
+            true,
+        )
+        assert attach_resp.starts_with("HTTP/1.1 201 Created\r\n")
+
+        let (runs_code, runs_body) = bernie.dash.route_api_get("/api/runs", "", "/fake")
+        assert runs_code == 200
+        assert runs_body.contains("local8000")
+
+        let bad_smoke: str = bernie.dash.handle_http_request(
+            "POST /api/smoke HTTP/1.1\r\nHost: 127.0.0.1:7860\r\nX-Bernie: 1\r\nContent-Type: application/json\r\n\r\n{\"url\":\"http://169.254.169.254/latest/meta-data\"}",
+            "/web",
+            "",
+            "/fake",
+            true,
+        )
+        assert bad_smoke.starts_with("HTTP/1.1 400 Bad Request\r\n")
+
+        let del_resp: str = bernie.dash.handle_http_request(
+            "DELETE /api/runs/local8000 HTTP/1.1\r\nHost: 127.0.0.1:7860\r\nX-Bernie: 1\r\n\r\n",
+            "/web",
+            "",
+            "/fake",
+            true,
+        )
+        assert del_resp.starts_with("HTTP/1.1 200 OK\r\n")
+    }
+}

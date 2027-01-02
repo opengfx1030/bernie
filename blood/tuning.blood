@@ -1,0 +1,734 @@
+/// GPU power cap inspection/application, desired state persistence, systemd unit
+/// generation, and TunableOp profile discovery/matching.
+namespace bernie.tuning
+
+/// Names of the generated systemd units.
+pub const POWER_SERVICE_UNIT: str = "bernie-power.service"
+pub const POWER_PATH_UNIT: str = "bernie-power.path"
+
+/// Number of hex digits of librocblas.so.5 SHA-256 compared during matching.
+pub const SHA_PREFIX_LEN: u64 = 12
+
+priv const MANIFEST_NAME: str = "profile.json"
+priv const POWER_FILE_NAME: str = "power.json"
+
+/// Observed power cap state for one GPU (watts). path is the power1_cap file.
+@derive(std.Json)
+pub struct PowerState {
+    pub hip_index: u64,
+    pub name: str,
+    pub cap_w: f64,
+    pub min_w: f64 = 0.0,
+    pub max_w: f64 = 0.0,
+    pub path: str,
+}
+
+/// Desired GPU power caps persisted to <config>/power.json.
+/// Resolution order: by_pci -> by_index -> default_w.
+@derive(std.Json)
+pub struct PowerDesired {
+    pub default_w: f64 = 0.0,
+    pub by_pci: Map<str, f64>,
+    pub by_index: Map<str, f64>,
+}
+
+/// Outcome of applying a desired power cap to one GPU.
+@derive(std.Json)
+pub struct PowerApplyGPU {
+    pub hip_index: u64,
+    pub name: str,
+    pub path: str,
+    pub current_w: f64,
+    pub requested_w: f64,
+    pub effective_w: f64,
+    pub min_w: f64,
+    pub max_w: f64,
+    pub clamped: bool,
+    pub changed: bool,
+    pub wrote: bool,
+}
+
+/// Result document for `tune power apply`.
+@derive(std.Json)
+pub struct PowerApplyResult {
+    pub file: str,
+    pub needs_root: bool = false,
+    pub root_command: str = "",
+    pub gpus: Vec<PowerApplyGPU>,
+}
+
+/// Generated hardened systemd unit filenames and contents.
+@derive(std.Json)
+pub struct PowerUnits {
+    pub service_file: str,
+    pub path_file: str,
+    pub service: str,
+    pub path: str,
+}
+
+/// One TunableOp profile manifest parsed from profile.json.
+@derive(std.Json)
+pub struct TunableProfile {
+    pub name: str,
+    pub dir: str = "",
+    pub arch: Vec<str>,
+    pub rocblas: str = "",
+    pub rocm: str = "",
+    pub torch: str = "",
+    pub lib_sha256: str = "",
+    pub status: str = "",
+    pub rows_per_rank: u64 = 0,
+    pub venv: str = "",
+    pub covers: Vec<str>,
+    pub ranks: Vec<str>,
+}
+
+/// Result of matching TunableOp profiles against GPUs and rocBLAS SHA-256.
+@derive(std.Json)
+pub struct TunableStatus {
+    pub matched: bool = false,
+    pub profile: str = "",
+    pub reason: str = "",
+    pub sha_prefix: str = "",
+    pub profiles_checked: u64 = 0,
+}
+
+/// Reads power1_cap, power1_cap_min, and power1_cap_max (microwatts -> watts)
+/// for each GPU with a hwmon power1_cap file. GPUs without power1_cap are skipped.
+pub fn power_status(root: str, gpus: [bernie.machine.Gpu]) -> Vec<PowerState> needs { std.sys.Fs } {
+    let out: Vec<PowerState> = []
+    for i in 0..gpus.len() {
+        if gpus[i].sysfs_path.is_empty() {
+            continue
+        }
+        let dev = join_under_root(root, gpus[i].sysfs_path)
+        let hw = hwmon_dir(dev)
+        if hw.is_empty() {
+            continue
+        }
+        let cap_path = std.path.join(hw, "power1_cap")
+        let .Some(cap_w) = read_micro_opt(cap_path) else {
+            continue
+        }
+        let min_w = read_micro_opt(std.path.join(hw, "power1_cap_min")) ?? 0.0
+        let max_w = read_micro_opt(std.path.join(hw, "power1_cap_max")) ?? 0.0
+        out.push(PowerState {
+            hip_index: gpus[i].hip_index,
+            name: gpus[i].name.clone(),
+            cap_w: cap_w,
+            min_w: min_w,
+            max_w: max_w,
+            path: cap_path,
+        })
+    }
+    out
+}
+
+/// Clamps watts to [min_w, max_w] when bounds are positive (set).
+/// Returns (effective_watts, clamped) or an error for non-positive/non-finite
+/// watts or inverted ranges.
+pub fn clamp_power(watts: f64, min_w: f64, max_w: f64) -> Result<(f64, bool), str> {
+    if watts <= 0.0 || !is_finite_f64(watts) || watts > 10000.0 {
+        return .Err("power cap must be a finite value in (0, 10000] watts")
+    }
+    if min_w < 0.0 || max_w < 0.0 || !is_finite_f64(min_w) || !is_finite_f64(max_w) {
+        return .Err("invalid hwmon power range")
+    }
+    if min_w > 0.0 && max_w > 0.0 && min_w > max_w {
+        return .Err("invalid hwmon power range: min $min_w W > max $max_w W")
+    }
+    let out = watts
+    let clamped = false
+    if min_w > 0.0 && out < min_w {
+        out = min_w
+        clamped = true
+    }
+    if max_w > 0.0 && out > max_w {
+        out = max_w
+        clamped = true
+    }
+    .Ok((out, clamped))
+}
+
+/// Path to <config>/power.json.
+pub fn power_desired_path() -> str needs { std.sys.Env } {
+    std.path.join(bernie.support.paths.config_dir(), POWER_FILE_NAME)
+}
+
+/// Returns an empty desired power state.
+pub fn empty_power_desired() -> PowerDesired {
+    PowerDesired {
+        default_w: 0.0,
+        by_pci: Map.new(),
+        by_index: Map.new(),
+    }
+}
+
+/// Loads desired power caps from JSON. A missing or empty file returns an empty state.
+pub fn load_power_desired(file: str) -> Result<PowerDesired, str> needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(file) catch {
+        e => return .Err("check $file: ${std.text.show(e)}"),
+    }
+    if !exists {
+        return .Ok(empty_power_desired())
+    }
+    let st = std.sys.Fs.lstat(file) catch {
+        std.sys.IoError { .. } => return .Err("lstat $file: io error"),
+    }
+    if st.kind != .File {
+        return .Err("$file: must be a regular file (symlinks are not allowed)")
+    }
+    let text = try {
+        std.sys.Fs.read_text(file)?
+    } catch {
+        std.sys.IoError { .. } => { return .Err("read $file: io error") },
+        std.Malformed { .. } => { return .Err("read $file: invalid utf-8") },
+    }
+    if text.trim().is_empty() {
+        return .Ok(empty_power_desired())
+    }
+    let desired = std.json.decode<PowerDesired>(text) catch {
+        e => return .Err("parse $file: ${std.text.show(e)}"),
+    }
+    match validate_power_desired(desired) {
+        .Ok(_) => {},
+        .Err(msg) => return .Err(msg),
+    }
+    .Ok(desired)
+}
+
+/// Validates and atomically writes desired power caps to file, creating parent dirs.
+pub fn save_power_desired(file: str, d: PowerDesired) -> Result<(), str> needs { std.sys.Fs } {
+    match validate_power_desired(d) {
+        .Ok(_) => {},
+        .Err(msg) => return .Err(msg),
+    }
+    let parent = try {
+        std.path.parent(file)?
+    } catch {
+        std.NotFound {} => "",
+    }
+    if !parent.is_empty() && parent != "." {
+        bernie.support.paths.ensure_dir(parent) catch {
+            e => return .Err("create dir $parent: ${std.text.show(e)}"),
+        }
+    }
+    let encoded = std.json.encode_pretty(d)
+    let bytes = std.bytes.of_str("$encoded\n")
+    std.sys.Fs.write_atomic(file, bytes.view_of()) catch {
+        e => return .Err("write $file: ${std.text.show(e)}"),
+    }
+    .Ok(())
+}
+
+/// Returns the single-line command an operator runs as root.
+/// bernie only prints this command and never invokes sudo.
+pub fn power_root_command(binary: str, file: str) -> str {
+    let bin = if binary.is_empty() { "bernie" } else { binary }
+    "sudo ${shell_quote(bin)} tune power apply --file ${shell_quote(file)}"
+}
+
+/// Applies desired power caps to sysfs hwmon power1_cap files.
+/// Never touches sysfs when is_root is false; instead returns needs_root and root_command.
+/// When is_root is true, resolves by_pci -> by_index -> default_w, clamps each value,
+/// and writes only power1_cap (in microwatts) when the cap changes by more than 0.001 W.
+pub fn apply_power_desired(
+    root: str,
+    gpus: [bernie.machine.Gpu],
+    file: str,
+    binary: str,
+    is_root: bool,
+) -> Result<PowerApplyResult, str> needs { std.sys.Fs } {
+    let res = PowerApplyResult {
+        file: file.clone(),
+        needs_root: false,
+        root_command: "",
+        gpus: [],
+    }
+    if !is_root {
+        res.needs_root = true
+        res.root_command = power_root_command(binary, file)
+        return .Ok(res)
+    }
+    let desired = match load_power_desired(file) {
+        .Ok(d) => d,
+        .Err(msg) => return .Err(msg),
+    }
+    let states = power_status(root, gpus)
+    for i in 0..states.len() {
+        let hip_index = states[i].hip_index
+        let pci = find_gpu_pci(gpus, hip_index)
+        let .Some(requested) = resolve_desired_w(desired, hip_index, pci) else {
+            continue
+        }
+        let clamped_res = clamp_power(requested, states[i].min_w, states[i].max_w)
+        let (effective, clamped) = match clamped_res {
+            .Ok(pair) => pair,
+            .Err(msg) => return .Err("GPU $hip_index: $msg"),
+        }
+        let changed = abs_f64(states[i].cap_w - effective) > 0.001
+        let wrote = false
+        if changed {
+            let uw: u64 = round_u64(effective * 1000000.0)
+            let p_path = states[i].path
+            std.sys.write_text(p_path, show_u64(uw)) catch {
+                e => return .Err("GPU $hip_index: write $p_path: ${std.text.show(e)}"),
+            }
+            wrote = true
+        }
+        res.gpus.push(PowerApplyGPU {
+            hip_index: hip_index,
+            name: states[i].name.clone(),
+            path: states[i].path.clone(),
+            current_w: states[i].cap_w,
+            requested_w: requested,
+            effective_w: effective,
+            min_w: states[i].min_w,
+            max_w: states[i].max_w,
+            clamped: clamped,
+            changed: changed,
+            wrote: wrote,
+        })
+    }
+    .Ok(res)
+}
+
+/// Generates hardened bernie-power.service and bernie-power.path systemd unit contents.
+/// Rejects control chars (CR/LF/NUL) and escapes `%` specifiers to prevent directive injection.
+pub fn generate_power_units(binary: str, file: str) -> Result<PowerUnits, str> {
+    let bin = if binary.is_empty() { "bernie" } else { binary }
+    if has_ctl_or_nul(bin) || has_ctl_or_nul(file) {
+        return .Err("binary and desired file paths must not contain control characters or NUL bytes")
+    }
+    let q_bin = unit_quote(bin)
+    let q_file = unit_quote(file)
+    let svc_lines: Vec<str> = [
+        "[Unit]",
+        "Description=Apply bernie GPU power caps",
+        "After=systemd-modules-load.service",
+        "ConditionPathExists=$q_file",
+        "",
+        "[Service]",
+        "Type=oneshot",
+        "ExecStart=$q_bin tune power apply --file $q_file",
+        "RemainAfterExit=no",
+        "UMask=0022",
+        "NoNewPrivileges=yes",
+        "PrivateTmp=yes",
+        "ProtectSystem=strict",
+        "ProtectHome=read-only",
+        "ReadOnlyPaths=$q_file",
+        "ReadWritePaths=/sys/class/drm /sys/class/hwmon",
+        "ProtectKernelTunables=yes",
+        "ProtectKernelModules=yes",
+        "ProtectKernelLogs=yes",
+        "ProtectControlGroups=yes",
+        "RestrictAddressFamilies=AF_UNIX",
+        "IPAddressDeny=any",
+        "LockPersonality=yes",
+        "MemoryDenyWriteExecute=yes",
+        "RestrictRealtime=yes",
+        "RestrictSUIDSGID=yes",
+        "SystemCallArchitectures=native",
+        "StandardOutput=journal",
+        "StandardError=journal",
+        "",
+        "[Install]",
+        "WantedBy=multi-user.target",
+    ]
+    let path_lines: Vec<str> = [
+        "[Unit]",
+        "Description=Apply bernie GPU power caps when the desired state changes",
+        "",
+        "[Path]",
+        "PathExists=$q_file",
+        "PathChanged=$q_file",
+        "Unit=$POWER_SERVICE_UNIT",
+        "",
+        "[Install]",
+        "WantedBy=multi-user.target",
+    ]
+    let service = std.text.join(svc_lines, "\n")
+    service.push("\n")
+    let path = std.text.join(path_lines, "\n")
+    path.push("\n")
+    .Ok(PowerUnits {
+        service_file: POWER_SERVICE_UNIT.clone(),
+        path_file: POWER_PATH_UNIT.clone(),
+        service: service,
+        path: path,
+    })
+}
+
+/// Recursively walks dir for profile.json manifests, parses valid profiles, and
+/// returns them sorted by name. Returns an empty Vec if dir does not exist.
+pub fn discover_tunableop_profiles(dir: str) -> Vec<TunableProfile> needs { std.sys.Fs } {
+    if dir.is_empty() || !fs_exists_opt(dir) {
+        return []
+    }
+    let out: Vec<TunableProfile> = []
+    walk_tunableop_dir(dir, mut out)
+    out.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    out
+}
+
+/// Matches TunableOp profiles against the selected GPUs and librocblas.so.5 SHA-256
+/// using the leading 12 hex digits and bernie.machine.arch_match.
+pub fn match_tunableop(
+    profiles: [TunableProfile],
+    gpus: [bernie.machine.Gpu],
+    rocm_lib_sha256: str,
+) -> TunableStatus {
+    let sha = std.text.ascii_lower_str(rocm_lib_sha256.trim())
+    let sha_prefix = if sha.len() >= SHA_PREFIX_LEN {
+        sha[0..SHA_PREFIX_LEN].clone()
+    } else {
+        sha.clone()
+    }
+    if sha.len() < SHA_PREFIX_LEN {
+        return TunableStatus {
+            matched: false,
+            profile: "",
+            reason: "rocBLAS lib sha256 is empty or shorter than 12 hex characters",
+            sha_prefix: sha_prefix,
+            profiles_checked: profiles.len(),
+        }
+    }
+    let checked: u64 = 0
+    let arch_mismatch_name = ""
+    for i in 0..profiles.len() {
+        checked += 1
+        let p_sha = std.text.ascii_lower_str(profiles[i].lib_sha256.trim())
+        if p_sha.len() < SHA_PREFIX_LEN || p_sha[0..SHA_PREFIX_LEN] != sha_prefix {
+            continue
+        }
+        if profile_fits_gpus(profiles[i].arch.view_of(), gpus) {
+            let name = profiles[i].name.clone()
+            return TunableStatus {
+                matched: true,
+                profile: name,
+                reason: "matched sha256 prefix $sha_prefix and GPU architecture",
+                sha_prefix: sha_prefix,
+                profiles_checked: checked,
+            }
+        }
+        if arch_mismatch_name.is_empty() {
+            arch_mismatch_name = profiles[i].name.clone()
+        }
+    }
+    if !arch_mismatch_name.is_empty() {
+        return TunableStatus {
+            matched: false,
+            profile: "",
+            reason: "profile $arch_mismatch_name matches sha256 prefix $sha_prefix but not GPU architecture",
+            sha_prefix: sha_prefix,
+            profiles_checked: profiles.len(),
+        }
+    }
+    if profiles.is_empty() {
+        return TunableStatus {
+            matched: false,
+            profile: "",
+            reason: "no TunableOp profiles available",
+            sha_prefix: sha_prefix,
+            profiles_checked: 0,
+        }
+    }
+    TunableStatus {
+        matched: false,
+        profile: "",
+        reason: "no TunableOp profile matched sha256 prefix $sha_prefix",
+        sha_prefix: sha_prefix,
+        profiles_checked: profiles.len(),
+    }
+}
+
+priv fn walk_tunableop_dir(dir: str, mut out: Vec<TunableProfile>) needs { std.sys.Fs } {
+    let entries = fs_list_opt(dir)
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        let full = std.path.join(dir, name)
+        if name == MANIFEST_NAME && is_regular_file_opt(full) {
+            if read_text_opt(full) is .Some(text) {
+                if parse_profile_manifest(text, dir) is .Some(pr) {
+                    out.push(pr)
+                }
+            }
+        } else if is_real_dir_opt(full) {
+            walk_tunableop_dir(full, mut out)
+        }
+    }
+}
+
+priv fn parse_profile_manifest(text: str, dir: str) -> Option<TunableProfile> needs { std.sys.Fs } {
+    let raw = std.bytes.of_str(text)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let name = cur_opt_str(cur, "name")
+    let arch = cur_opt_str_vec(cur, "arch")
+    let lib_sha256 = cur_opt_str(cur, "lib_sha256")
+    if name.is_empty() || arch.is_empty() || lib_sha256.len() < SHA_PREFIX_LEN {
+        return .None
+    }
+    let ranks = cur_opt_str_vec(cur, "ranks")
+    if ranks.is_empty() {
+        ranks = discover_rank_files(dir)
+    }
+    .Some(TunableProfile {
+        name: name,
+        dir: dir.clone(),
+        arch: arch,
+        rocblas: cur_opt_str(cur, "rocblas"),
+        rocm: cur_opt_str(cur, "rocm"),
+        torch: cur_opt_str(cur, "torch"),
+        lib_sha256: lib_sha256,
+        status: cur_opt_str(cur, "status"),
+        rows_per_rank: cur_opt_u64(cur, "rows_per_rank"),
+        venv: cur_opt_str(cur, "venv"),
+        covers: cur_opt_str_vec(cur, "covers"),
+        ranks: ranks,
+    })
+}
+
+priv fn discover_rank_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let ranks: Vec<str> = []
+    for e in fs_list_opt(dir) {
+        if e.name.starts_with("tunableop_results") && e.name.ends_with(".csv") {
+            ranks.push(e.name.clone())
+        }
+    }
+    ranks.sort()
+    ranks
+}
+
+priv fn cur_opt_str(cur: std.json.Cursor, key: str) -> str {
+    try {
+        cur.field(key)?.as_str()?
+    } catch {
+        std.json.Bad { .. } => "",
+    }
+}
+
+priv fn cur_opt_u64(cur: std.json.Cursor, key: str) -> u64 {
+    try {
+        cur.field(key)?.as_u64()?
+    } catch {
+        std.json.Bad { .. } => 0,
+    }
+}
+
+priv fn cur_opt_str_vec(cur: std.json.Cursor, key: str) -> Vec<str> {
+    let arr = try {
+        cur.field(key)?
+    } catch {
+        std.json.Bad { .. } => { return [] },
+    }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while true {
+        let item = try {
+            arr.index(i)?.as_str()?
+        } catch {
+            std.json.Bad { .. } => { break },
+        }
+        out.push(item)
+        i += 1
+    }
+    out
+}
+
+priv fn profile_fits_gpus(patterns: [str], gpus: [bernie.machine.Gpu]) -> bool {
+    for i in 0..gpus.len() {
+        if !bernie.machine.arch_match(patterns, gpus[i].gfx) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_power_desired(d: PowerDesired) -> Result<(), str> {
+    if d.default_w < 0.0 || !is_finite_f64(d.default_w) {
+        return .Err("default_w must be a non-negative finite number of watts")
+    }
+    match validate_f64_map(d.by_pci, "by_pci") {
+        .Ok(_) => {},
+        .Err(msg) => return .Err(msg),
+    }
+    match validate_f64_map(d.by_index, "by_index") {
+        .Ok(_) => {},
+        .Err(msg) => return .Err(msg),
+    }
+    .Ok(())
+}
+
+priv fn validate_f64_map(m: Map<str, f64>, label: str) -> Result<(), str> {
+    let ks = m.keys()
+    ks.sort()
+    for k in ks {
+        if m.lookup(k) is .Some(w) {
+            if w <= 0.0 || !is_finite_f64(w) {
+                return .Err("$label[$k] must be a positive finite number of watts")
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn resolve_desired_w(desired: PowerDesired, hip_index: u64, pci: str) -> Option<f64> {
+    if !pci.is_empty() {
+        if desired.by_pci.lookup(pci) is .Some(w) {
+            return .Some(w)
+        }
+        let low = std.text.ascii_lower_str(pci)
+        if desired.by_pci.lookup(low) is .Some(w) {
+            return .Some(w)
+        }
+    }
+    let idx_key = show_u64(hip_index)
+    if desired.by_index.lookup(idx_key) is .Some(w) {
+        return .Some(w)
+    }
+    if desired.default_w > 0.0 {
+        return .Some(desired.default_w)
+    }
+    .None
+}
+
+priv fn find_gpu_pci(gpus: [bernie.machine.Gpu], hip_index: u64) -> str {
+    for i in 0..gpus.len() {
+        if gpus[i].hip_index == hip_index {
+            return gpus[i].pci.clone()
+        }
+    }
+    ""
+}
+
+priv fn join_under_root(root: str, rel: str) -> str {
+    let base = if root.is_empty() { "/" } else { root }
+    let trimmed = if rel.starts_with("/") {
+        rel[1..rel.len()].clone()
+    } else {
+        rel.clone()
+    }
+    std.path.join(base, trimmed)
+}
+
+priv fn hwmon_dir(dev: str) -> str needs { std.sys.Fs } {
+    let parent = std.path.join(dev, "hwmon")
+    let names: Vec<str> = []
+    for e in fs_list_opt(parent) {
+        if e.name.starts_with("hwmon") {
+            names.push(e.name.clone())
+        }
+    }
+    if names.is_empty() {
+        return ""
+    }
+    names.sort()
+    std.path.join(parent, names[0])
+}
+
+priv fn read_micro_opt(path: str) -> Option<f64> needs { std.sys.Fs } {
+    let .Some(text) = read_text_opt(path) else { return .None }
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let uw = try {
+        std.num.parse_u64(trimmed)?
+    } catch {
+        std.Malformed { .. } => { return .None },
+        std.Overflow {} => { return .None },
+    }
+    .Some(uw.to_f64() / 1000000.0)
+}
+
+priv fn has_ctl_or_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32 || b == 127 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn unit_quote(s: str) -> str {
+    let escaped = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("%", "%%")
+    "\"$escaped\""
+}
+
+priv fn shell_quote(s: str) -> str {
+    let clean = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 32 && b != 127 {
+            clean.push(s[i..i + 1])
+        }
+    }
+    let escaped = clean.replace("'", "'\\''")
+    "'$escaped'"
+}
+
+priv fn is_finite_f64(x: f64) -> bool {
+    x - x == 0.0
+}
+
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+priv fn round_u64(x: f64) -> u64 {
+    if x <= 0.0 {
+        return 0
+    }
+    (x + 0.5).to_u64()
+}
+
+priv fn show_u64(n: u64) -> str {
+    let out = ""
+    std.text.push_u64(mut out, n)
+    out
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn fs_list_opt(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => [],
+    }
+}
+
+priv fn fs_exists_opt(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn is_regular_file_opt(path: str) -> bool needs { std.sys.Fs } {
+    let st = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { .. } => { return false },
+    }
+    st.kind == .File
+}
+
+priv fn is_real_dir_opt(path: str) -> bool needs { std.sys.Fs } {
+    let st = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { .. } => { return false },
+    }
+    st.kind == .Dir
+}

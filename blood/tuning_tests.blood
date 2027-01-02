@@ -1,0 +1,311 @@
+/// Unit tests for bernie.tuning using in-memory fixture trees via std.sys.MemFs.
+namespace bernie.tuning.tests
+
+priv fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    let diff = if a > b { a - b } else { b - a }
+    diff <= eps
+}
+
+priv fn make_gpu(hip_index: u64, name: str, gfx: str, pci: str, sysfs_path: str) -> bernie.machine.Gpu {
+    bernie.machine.Gpu {
+        hip_index: hip_index,
+        kfd_node: hip_index + 1,
+        name: name.clone(),
+        gfx: gfx.clone(),
+        gfx_target_version: 0,
+        pci: pci.clone(),
+        device_id: "0x73a1",
+        vram_bytes: 0,
+        render_minor: 128 + hip_index,
+        numa_node: 0,
+        link: bernie.machine.Link {},
+        power_cap_w: 0.0,
+        sysfs_path: sysfs_path.clone(),
+    }
+}
+
+priv fn seed_hwmon(
+    root: str,
+    rel: str,
+    cap_uw: str,
+    min_uw: str,
+    max_uw: str,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let hw = "$root$rel/hwmon/hwmon0"
+    std.sys.Fs.make_dir_all(hw)?
+    std.sys.write_text("$hw/power1_cap", "$cap_uw\n")?
+    std.sys.write_text("$hw/power1_cap_min", "$min_uw\n")?
+    std.sys.write_text("$hw/power1_cap_max", "$max_uw\n")?
+    "$hw/power1_cap"
+}
+
+test "tuning power_status reads hwmon power caps and skips missing" {
+    provide { std.sys.MemFs } {
+        let root = "/mock"
+        let rel0 = "/sys/devices/pci0000:00/0000:03:00.0"
+        let rel1 = "/sys/devices/pci0000:00/0000:04:00.0"
+        let cap0 = seed_hwmon(root, rel0, "180000000", "150000000", "250000000")?
+        std.sys.Fs.make_dir_all("$root$rel1/hwmon/hwmon0")?
+
+        let gpus: Vec<bernie.machine.Gpu> = [
+            make_gpu(0, "Radeon PRO V620", "gfx1030", "0000:03:00.0", rel0),
+            make_gpu(1, "NoCap GPU", "gfx1030", "0000:04:00.0", rel1),
+            make_gpu(2, "NoSysfs GPU", "gfx1100", "0000:05:00.0", ""),
+        ]
+        let states = bernie.tuning.power_status(root, gpus.view_of())
+        assert states.len() == 1
+        assert states[0].hip_index == 0
+        assert states[0].name == "Radeon PRO V620"
+        assert approx_eq(states[0].cap_w, 180.0, 1.0e-6)
+        assert approx_eq(states[0].min_w, 150.0, 1.0e-6)
+        assert approx_eq(states[0].max_w, 250.0, 1.0e-6)
+        assert states[0].path == cap0
+    }
+}
+
+test "tuning clamp_power handles bounds and invalid inputs" {
+    let .Ok((ok_w, ok_clamped)) = bernie.tuning.clamp_power(180.0, 150.0, 250.0) else {
+        assert false
+        return
+    }
+    assert approx_eq(ok_w, 180.0, 1.0e-6)
+    assert !ok_clamped
+
+    let .Ok((lo_w, lo_clamped)) = bernie.tuning.clamp_power(100.0, 150.0, 250.0) else {
+        assert false
+        return
+    }
+    assert approx_eq(lo_w, 150.0, 1.0e-6)
+    assert lo_clamped
+
+    let .Ok((hi_w, hi_clamped)) = bernie.tuning.clamp_power(300.0, 150.0, 250.0) else {
+        assert false
+        return
+    }
+    assert approx_eq(hi_w, 250.0, 1.0e-6)
+    assert hi_clamped
+
+    let .Ok((unbound_w, unbound_clamped)) = bernie.tuning.clamp_power(210.0, 0.0, 0.0) else {
+        assert false
+        return
+    }
+    assert approx_eq(unbound_w, 210.0, 1.0e-6)
+    assert !unbound_clamped
+
+    assert bernie.tuning.clamp_power(180.0, 250.0, 150.0).is_err()
+    assert bernie.tuning.clamp_power(0.0, 150.0, 250.0).is_err()
+    assert bernie.tuning.clamp_power(-10.0, 150.0, 250.0).is_err()
+}
+
+test "tuning load_power_desired and save_power_desired round-trip" {
+    provide { std.sys.MemFs } {
+        let file = "/cfg/bernie/power.json"
+        let .Ok(missing) = bernie.tuning.load_power_desired(file) else {
+            assert false
+            return
+        }
+        assert approx_eq(missing.default_w, 0.0, 1.0e-6)
+        assert missing.by_pci.len() == 0
+        assert missing.by_index.len() == 0
+
+        let d = bernie.tuning.empty_power_desired()
+        d.default_w = 180.0
+        d.by_pci.insert("0000:03:00.0", 200.0)
+        d.by_index.insert("1", 165.5)
+
+        let .Ok(_) = bernie.tuning.save_power_desired(file, d) else {
+            assert false
+            return
+        }
+        assert std.sys.Fs.exists(file)?
+
+        let .Ok(loaded) = bernie.tuning.load_power_desired(file) else {
+            assert false
+            return
+        }
+        assert approx_eq(loaded.default_w, 180.0, 1.0e-6)
+        assert approx_eq(loaded.by_pci.lookup("0000:03:00.0") ?? 0.0, 200.0, 1.0e-6)
+        assert approx_eq(loaded.by_index.lookup("1") ?? 0.0, 165.5, 1.0e-6)
+    }
+}
+
+test "tuning power_root_command single-quotes spaces and apostrophes" {
+    let simple = bernie.tuning.power_root_command("/usr/local/bin/bernie", "/etc/bernie/power.json")
+    assert simple == "sudo '/usr/local/bin/bernie' tune power apply --file '/etc/bernie/power.json'"
+
+    let tricky = bernie.tuning.power_root_command("/opt/my bin/bernie", "/home/o'brien/power cap.json")
+    assert tricky == "sudo '/opt/my bin/bernie' tune power apply --file '/home/o'\\''brien/power cap.json'"
+
+    let empty_bin = bernie.tuning.power_root_command("", "/cfg/power.json")
+    assert empty_bin == "sudo 'bernie' tune power apply --file '/cfg/power.json'"
+}
+
+test "tuning apply_power_desired refuses non-root and clamps root writes" {
+    provide { std.sys.MemFs } {
+        let root = "/apply"
+        let rel0 = "/sys/devices/pci0000:00/0000:03:00.0"
+        let rel1 = "/sys/devices/pci0000:00/0000:04:00.0"
+        let rel2 = "/sys/devices/pci0000:00/0000:05:00.0"
+        let cap0 = seed_hwmon(root, rel0, "250000000", "150000000", "250000000")?
+        let cap1 = seed_hwmon(root, rel1, "200000000", "150000000", "250000000")?
+        let cap2 = seed_hwmon(root, rel2, "180000000", "150000000", "250000000")?
+
+        let file = "/cfg/power.json"
+        let d = bernie.tuning.empty_power_desired()
+        d.default_w = 180.0
+        d.by_pci.insert("0000:03:00.0", 120.0)
+        d.by_index.insert("1", 300.0)
+        let .Ok(_) = bernie.tuning.save_power_desired(file, d) else {
+            assert false
+            return
+        }
+
+        let gpus: Vec<bernie.machine.Gpu> = [
+            make_gpu(0, "V620", "gfx1030", "0000:03:00.0", rel0),
+            make_gpu(1, "V620", "gfx1030", "0000:04:00.0", rel1),
+            make_gpu(2, "V620", "gfx1030", "0000:05:00.0", rel2),
+        ]
+
+        // Non-root must not modify sysfs and must return needs_root + root_command.
+        let .Ok(non_root) = bernie.tuning.apply_power_desired(root, gpus.view_of(), file, "/usr/bin/bernie", false) else {
+            assert false
+            return
+        }
+        assert non_root.needs_root
+        assert non_root.root_command.contains("sudo '/usr/bin/bernie' tune power apply --file '/cfg/power.json'")
+        assert non_root.gpus.len() == 0
+        assert std.sys.Fs.read_text(cap0)?.trim() == "250000000"
+        assert std.sys.Fs.read_text(cap1)?.trim() == "200000000"
+        assert std.sys.Fs.read_text(cap2)?.trim() == "180000000"
+
+        // Root resolves by_pci -> by_index -> default_w, clamps, and writes only changed caps.
+        let .Ok(as_root) = bernie.tuning.apply_power_desired(root, gpus.view_of(), file, "/usr/bin/bernie", true) else {
+            assert false
+            return
+        }
+        assert !as_root.needs_root
+        assert as_root.gpus.len() == 3
+
+        assert as_root.gpus[0].clamped
+        assert as_root.gpus[0].changed
+        assert as_root.gpus[0].wrote
+        assert approx_eq(as_root.gpus[0].effective_w, 150.0, 1.0e-6)
+        assert std.sys.Fs.read_text(cap0)?.trim() == "150000000"
+
+        assert as_root.gpus[1].clamped
+        assert as_root.gpus[1].changed
+        assert as_root.gpus[1].wrote
+        assert approx_eq(as_root.gpus[1].effective_w, 250.0, 1.0e-6)
+        assert std.sys.Fs.read_text(cap1)?.trim() == "250000000"
+
+        assert !as_root.gpus[2].clamped
+        assert !as_root.gpus[2].changed
+        assert !as_root.gpus[2].wrote
+        assert approx_eq(as_root.gpus[2].effective_w, 180.0, 1.0e-6)
+        assert std.sys.Fs.read_text(cap2)?.trim() == "180000000"
+
+        // Min and max files remain untouched.
+        assert std.sys.Fs.read_text("$root$rel0/hwmon/hwmon0/power1_cap_min")?.trim() == "150000000"
+        assert std.sys.Fs.read_text("$root$rel0/hwmon/hwmon0/power1_cap_max")?.trim() == "250000000"
+    }
+}
+
+test "tuning generate_power_units emits hardened service and path units" {
+    let .Ok(units) = bernie.tuning.generate_power_units("/usr/local/bin/bernie", "/home/alice/.config/bernie/power.json") else {
+        assert false
+        return
+    }
+    assert bernie.tuning.generate_power_units("/usr/local/bin/bernie\nExecStartPost=/bin/sh", "/home/alice/power.json").is_err()
+    assert units.service_file == "bernie-power.service"
+    assert units.path_file == "bernie-power.path"
+
+    assert units.service.contains("[Unit]")
+    assert units.service.contains("[Service]")
+    assert units.service.contains("Type=oneshot")
+    assert units.service.contains("NoNewPrivileges=yes")
+    assert units.service.contains("PrivateTmp=yes")
+    assert units.service.contains("ProtectSystem=strict")
+    assert units.service.contains("ProtectHome=read-only")
+    assert units.service.contains("ReadWritePaths=/sys/class/drm /sys/class/hwmon")
+    assert units.service.contains("RestrictAddressFamilies=AF_UNIX")
+    assert units.service.contains("IPAddressDeny=any")
+    assert units.service.contains("MemoryDenyWriteExecute=yes")
+    assert units.service.contains("ExecStart=\"/usr/local/bin/bernie\" tune power apply --file \"/home/alice/.config/bernie/power.json\"")
+
+    assert units.path.contains("[Path]")
+    assert units.path.contains("PathExists=\"/home/alice/.config/bernie/power.json\"")
+    assert units.path.contains("PathChanged=\"/home/alice/.config/bernie/power.json\"")
+    assert units.path.contains("Unit=bernie-power.service")
+}
+
+test "tuning discover_tunableop_profiles and match_tunableop" {
+    provide { std.sys.MemFs } {
+        let missing = bernie.tuning.discover_tunableop_profiles("/does-not-exist")
+        assert missing.len() == 0
+
+        let p_b = "/profiles/gfx1030/zeta-profile"
+        let p_a = "/profiles/gfx1100/alpha-profile"
+        std.sys.Fs.make_dir_all(p_b)?
+        std.sys.Fs.make_dir_all(p_a)?
+        std.sys.write_text(
+            "$p_b/profile.json",
+            "{\"name\":\"zeta-profile\",\"arch\":[\"gfx1030\"],\"rocblas\":\"5.5\",\"rocm\":\"7.14\",\"torch\":\"2.12\",\"lib_sha256\":\"f30bb442e9b5a3c479f6\",\"status\":\"canonical\",\"rows_per_rank\":2707,\"covers\":[\"qwen\"]}\n",
+        )?
+        std.sys.write_text("$p_b/tunableop_results0.csv", "header\n")?
+        std.sys.write_text(
+            "$p_a/profile.json",
+            "{\"name\":\"alpha-profile\",\"arch\":[\"gfx110\"],\"rocblas\":\"5.6\",\"rocm\":\"7.15\",\"lib_sha256\":\"abcdef0123456789abcd\",\"status\":\"ok\"}\n",
+        )?
+
+        let profiles = bernie.tuning.discover_tunableop_profiles("/profiles")
+        assert profiles.len() == 2
+        assert profiles[0].name == "alpha-profile"
+        assert profiles[1].name == "zeta-profile"
+        assert profiles[1].dir == p_b
+        assert profiles[1].rows_per_rank == 2707
+        assert profiles[1].ranks.len() == 1
+        assert profiles[1].ranks[0] == "tunableop_results0.csv"
+
+        let g1030: Vec<bernie.machine.Gpu> = [make_gpu(0, "V620", "gfx1030", "0000:03:00.0", "")]
+        let g1100: Vec<bernie.machine.Gpu> = [make_gpu(0, "W7800", "gfx1100", "0000:04:00.0", "")]
+
+        // Exact SHA prefix + arch match (case-insensitive SHA prefix).
+        let exact = bernie.tuning.match_tunableop(
+            profiles.view_of(),
+            g1030.view_of(),
+            "F30BB442E9B5deadbeef0000",
+        )
+        assert exact.matched
+        assert exact.profile == "zeta-profile"
+        assert exact.sha_prefix == "f30bb442e9b5"
+        assert exact.profiles_checked == 2
+
+        // Arch prefix match (gfx110 matches gfx1100).
+        let prefix = bernie.tuning.match_tunableop(
+            profiles.view_of(),
+            g1100.view_of(),
+            "abcdef01234599999999",
+        )
+        assert prefix.matched
+        assert prefix.profile == "alpha-profile"
+
+        // SHA matches zeta-profile, arch does not match gfx1100.
+        let arch_miss = bernie.tuning.match_tunableop(
+            profiles.view_of(),
+            g1100.view_of(),
+            "f30bb442e9b500000000",
+        )
+        assert !arch_miss.matched
+        assert arch_miss.reason.contains("architecture")
+
+        // Unknown SHA prefix.
+        let sha_miss = bernie.tuning.match_tunableop(
+            profiles.view_of(),
+            g1030.view_of(),
+            "11112222333344445555",
+        )
+        assert !sha_miss.matched
+        assert sha_miss.sha_prefix == "111122223333"
+        assert sha_miss.profiles_checked == 2
+    }
+}

@@ -1,0 +1,176 @@
+/// Types, constants, and pure helpers for bernie run records and validation.
+namespace bernie.runner
+
+pub const STATE_RUNNING: str = "running"
+pub const STATE_STARTING: str = "starting"
+pub const STATE_EXITED: str = "exited"
+pub const STOP_TIMEOUT_S: u64 = 20
+
+/// Persistent run record stored at `<state>/runs/<name>/run.json`.
+@derive(std.Json)
+pub struct Record {
+    pub name: str,
+    pub recipe: str = "",
+    pub mode: str = "",
+    pub pid: u64 = 0,
+    pub container: str = "",
+    pub engine: str = "",
+    pub host: str = "127.0.0.1",
+    pub port: u64 = 8000,
+    pub started_at: str = "",
+    pub log: str = "",
+    pub image: str = "",
+    pub image_digest: str = "",
+    pub foreign: bool = false,
+    pub server_engine: str = "",
+    pub scheme: str = "http",
+    pub model: str = "",
+}
+
+/// Run record paired with its derived live state (flat JSON matching Go `Status`).
+@derive(std.Json)
+pub struct Status {
+    pub name: str,
+    pub recipe: str = "",
+    pub mode: str = "",
+    pub pid: u64 = 0,
+    pub container: str = "",
+    pub engine: str = "",
+    pub host: str = "127.0.0.1",
+    pub port: u64 = 8000,
+    pub started_at: str = "",
+    pub log: str = "",
+    pub image: str = "",
+    pub image_digest: str = "",
+    pub foreign: bool = false,
+    pub server_engine: str = "",
+    pub scheme: str = "http",
+    pub model: str = "",
+    pub state: str = "exited",
+    pub waiting: str = "",
+}
+
+/// Options controlling `start_run`.
+@derive(std.Json)
+pub struct StartOptions {
+    pub venv: str = "",
+    pub engine: str = "",
+    pub no_pull: bool = false,
+}
+
+/// Outcome of a minimal completion smoke test against a running server.
+@derive(std.Json)
+pub struct SmokeResult {
+    pub ok: bool = false,
+    pub url: str = "",
+    pub model: str = "",
+    pub latency_ms: u64 = 0,
+    pub reply: str = "",
+    pub error: str = "",
+}
+
+/// Outcome of a single non-streaming chat completion request.
+@derive(std.Json)
+pub struct ChatResult {
+    pub ok: bool = false,
+    pub url: str = "",
+    pub model: str = "",
+    pub text: str = "",
+    pub reasoning: str = "",
+    pub prompt_tokens: u64 = 0,
+    pub completion_tokens: u64 = 0,
+    pub latency_ms: u64 = 0,
+    pub error: str = "",
+}
+
+/// Directory holding `run.json` and `serve.log` for a named run.
+pub fn run_dir(name: str) -> str needs { std.sys.Env } {
+    std.path.join(std.path.join(bernie.support.paths.state_dir(), "runs"), name)
+}
+
+/// Directory holding per-run compile caches (host mode).
+pub fn cache_dir(name: str) -> str needs { std.sys.Env } {
+    std.path.join(std.path.join(bernie.support.paths.cache_dir(), "runs"), name)
+}
+
+/// Container name assigned to a bernie-managed container run.
+pub fn container_name(name: str) -> str {
+    "bernie-$name"
+}
+
+/// Base URL of a run's HTTP endpoint, mapping wildcard hosts to `127.0.0.1`.
+pub fn record_url(r: Record) -> str {
+    let raw_host = r.host.trim()
+    let mapped = match raw_host {
+        "" | "0.0.0.0" | "::" | "[::]" => "127.0.0.1",
+        _ => raw_host,
+    }
+    let host = if mapped.contains(":") && !mapped.starts_with("[") {
+        "[$mapped]"
+    } else {
+        mapped.clone()
+    }
+    let scheme = if r.scheme.trim().is_empty() {
+        "http"
+    } else {
+        r.scheme.trim()
+    }
+    "$scheme://$host:${r.port}"
+}
+
+/// Validates a run name for safe use in paths, labels, and container names.
+/// Allows non-empty `[a-zA-Z0-9._-]+` up to 64 bytes; rejects leading `.`/`-`,
+/// path separators, `..`, and NUL bytes.
+pub fn validate_run_name(name: str) -> Result<(), str> {
+    if name.is_empty() {
+        return .Err("run name is empty")
+    }
+    if name.len() > 64 {
+        return .Err("run name exceeds 64 characters")
+    }
+    let first = name.byte(0)
+    if first == '.' || first == '-' {
+        return .Err("run name '$name' must not start with '.' or '-'")
+    }
+    if name.contains("..") {
+        return .Err("run name '$name' must not contain '..'")
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == 0 {
+            return .Err("run name must not contain NUL bytes")
+        }
+        if b == '/' || b == '\\' {
+            return .Err("run name '$name' must not contain path separators")
+        }
+        let ok = std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-'
+        if !ok {
+            return .Err("run name '$name' contains invalid character; use [a-zA-Z0-9._-]")
+        }
+    }
+    .Ok(())
+}
+
+/// Copies a `Record` into a flat `Status` with the given live state and reason.
+pub fn status_from_record(r: Record, state: str, waiting: str) -> Status {
+    Status {
+        name: r.name.clone(),
+        recipe: r.recipe.clone(),
+        mode: r.mode.clone(),
+        pid: r.pid,
+        container: r.container.clone(),
+        engine: r.engine.clone(),
+        host: r.host.clone(),
+        port: r.port,
+        started_at: r.started_at.clone(),
+        log: r.log.clone(),
+        image: r.image.clone(),
+        image_digest: r.image_digest.clone(),
+        foreign: r.foreign,
+        server_engine: r.server_engine.clone(),
+        scheme: r.scheme.clone(),
+        model: r.model.clone(),
+        state: state.clone(),
+        waiting: waiting.clone(),
+    }
+}

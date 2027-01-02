@@ -1,0 +1,1036 @@
+/// OpenAI-compatible HTTP benchmark runner, SSE parser, statistics, summary,
+/// comparison, and result persistence under `<state_dir>/bench`.
+namespace bernie.bench
+
+priv const BENCH_REQUEST_TIMEOUT_NS: u64 = 1_800_000_000_000
+priv const BENCH_MAX_RESPONSE_BYTES: str = "67108864"
+priv const BENCH_COMPARE_BAND_PCT: f64 = 5.0
+
+priv const FILLER_WORDS: [str; 64] = [
+    "alpha", "amber", "anchor", "angle", "apple", "arch", "arrow", "aspen",
+    "atlas", "badge", "basin", "beacon", "bench", "birch", "blade", "block",
+    "bloom", "board", "boulder", "branch", "brick", "bridge", "brook", "cable",
+    "canyon", "cedar", "chalk", "chart", "chord", "cliff", "cloud", "clover",
+    "cobalt", "comet", "copper", "coral", "crane", "creek", "crest", "crown",
+    "delta", "depot", "drift", "eagle", "ember", "field", "flint", "flora",
+    "forest", "forge", "frost", "gable", "garden", "glade", "globe", "grain",
+    "graph", "grove", "harbor", "hazel", "hedge", "heron", "ivory", "jewel",
+]
+
+@derive(std.Json)
+pub struct BenchOptions {
+    pub url: str,
+    pub model: str,
+    pub input_len: u64 = 512,
+    pub output_len: u64 = 128,
+    pub concurrency: Vec<u64>,
+    pub num_prompts: u64 = 4,
+    pub warmup: u64 = 1,
+    pub seed: u64 = 42,
+    pub tag: str = "",
+    pub allow_remote: bool = false,
+}
+
+@derive(std.Json)
+pub struct RequestSample {
+    pub prompt_tokens: u64 = 0,
+    pub completion_tokens: u64 = 0,
+    pub ttft_ms: f64 = 0.0,
+    pub latency_ms: f64 = 0.0,
+    pub decode_tok_s: f64 = 0.0,
+    pub ok: bool = false,
+    pub has_nan: bool = false,
+    pub error: str = "",
+}
+
+@derive(std.Json)
+pub struct CellRef {
+    pub group: str = "",
+    pub input_len: u64 = 0,
+    pub concurrency: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct Cell {
+    pub group: str = "",
+    pub input_len: u64 = 0,
+    pub output_len: u64 = 0,
+    pub concurrency: u64 = 1,
+    pub num_prompts: u64 = 0,
+    pub completed: u64 = 0,
+    pub failed: u64 = 0,
+    pub output_tok_s: f64 = 0.0,
+    pub prefill_tok_s: f64 = 0.0,
+    pub median_decode_tok_s: f64 = 0.0,
+    pub ttft_p50_ms: f64 = 0.0,
+    pub ttft_p95_ms: f64 = 0.0,
+    pub skipped: str = "",
+    pub incomplete: bool = false,
+}
+
+@derive(std.Json)
+pub struct Summary {
+    pub peak_output_tok_s: f64 = 0.0,
+    pub peak: Option<CellRef> = .None,
+    pub single_decode_tok_s: f64 = 0.0,
+    pub single_prefill_tok_s: f64 = 0.0,
+    pub single_prefill_source: str = "",
+    pub single: Option<CellRef> = .None,
+    pub requests: u64 = 0,
+    pub completed: u64 = 0,
+    pub failed: u64 = 0,
+    pub cells: u64 = 0,
+    pub skipped: u64 = 0,
+    pub incomplete: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct BenchResult {
+    pub id: str,
+    pub time: str = "",
+    pub url: str = "",
+    pub model: str = "",
+    pub tag: str = "",
+    pub seed: u64 = 42,
+    pub cells: Vec<Cell>,
+    pub summary: Option<Summary> = .None,
+}
+
+@derive(std.Json)
+pub struct CompareDelta {
+    pub metric: str,
+    pub a: f64,
+    pub b: f64,
+    pub delta_pct: f64,
+    pub status: str,
+}
+
+@derive(std.Json)
+pub struct CompareVerdict {
+    pub a_id: str,
+    pub b_id: str,
+    pub status: str,
+    pub deltas: Vec<CompareDelta>,
+}
+
+priv fn splitmix64(state: u64) -> (u64, u64) {
+    let next_state = std.u64.wrapping_add(state, 0x9e3779b97f4a7c15)
+    let z = next_state
+    z = std.u64.wrapping_mul(z ^ (z >> 30), 0xbf58476d1ce4e5b9)
+    z = std.u64.wrapping_mul(z ^ (z >> 27), 0x94d049bb133111eb)
+    (next_state, z ^ (z >> 31))
+}
+
+/// Builds a deterministic seeded word sequence targeting roughly 4 chars per token.
+pub fn build_prompt(target_tokens: u64, seed: u64) -> str {
+    if target_tokens == 0 {
+        return ""
+    }
+    let capped_tokens = if target_tokens > 1_048_576 { 1_048_576 } else { target_tokens }
+    let target_bytes = capped_tokens * 4
+    let out = ""
+    let state = seed
+    let count = FILLER_WORDS.len()
+    let first = true
+    loop {
+        let (ns, r) = splitmix64(state)
+        state = ns
+        let word = FILLER_WORDS[r % count]
+        if first {
+            out.push(word)
+            first = false
+        } else {
+            if out.len() + 1 + word.len() > target_bytes {
+                break
+            }
+            out.push(" ")
+            out.push(word)
+        }
+        if out.len() >= target_bytes {
+            break
+        }
+    }
+    out
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+priv fn has_utf8_replacement(s: str) -> bool {
+    if s.len() < 3 {
+        return false
+    }
+    let i: u64 = 0
+    while (i + 2 < s.len()) {
+        if s.byte(i) == 0xEF && s.byte(i + 1) == 0xBF && s.byte(i + 2) == 0xBD {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn has_bounded_token_ci(s: str, tok_lower: str) -> bool {
+    let tlen = tok_lower.len()
+    if tlen == 0 || s.len() < tlen {
+        return false
+    }
+    let i: u64 = 0
+    while (i + tlen <= s.len()) {
+        let matched = true
+        for j in 0..tlen {
+            if std.text.ascii_lower(s.byte(i + j)) != tok_lower.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            let left_ok = i == 0 || !is_word_byte(s.byte(i - 1))
+            let right_ok = (i + tlen == s.len()) || !is_word_byte(s.byte(i + tlen))
+            if left_ok && right_ok {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn has_nan_marker(s: str) -> bool {
+    has_utf8_replacement(s)
+        || has_bounded_token_ci(s, "nan")
+        || has_bounded_token_ci(s, "inf")
+        || has_bounded_token_ci(s, "infinity")
+}
+
+/// Scans a raw JSON snippet for unquoted NaN/Infinity tokens outside string literals.
+priv fn has_unquoted_json_nan(payload: str) -> bool {
+    let i: u64 = 0
+    let in_str = false
+    let escaped = false
+    while (i < payload.len()) {
+        let b = payload.byte(i)
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if b == '"' {
+            in_str = true
+            i += 1
+            continue
+        }
+        if matches_unquoted_keyword(payload, i, "nan")
+            || matches_unquoted_keyword(payload, i, "infinity")
+            || matches_unquoted_keyword(payload, i, "inf") {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn matches_unquoted_keyword(s: str, at: u64, kw_lower: str) -> bool {
+    let klen = kw_lower.len()
+    if at + klen > s.len() {
+        return false
+    }
+    if at > 0 && is_word_byte(s.byte(at - 1)) {
+        return false
+    }
+    for j in 0..klen {
+        if std.text.ascii_lower(s.byte(at + j)) != kw_lower.byte(j) {
+            return false
+        }
+    }
+    (at + klen == s.len()) || !is_word_byte(s.byte(at + klen))
+}
+
+/// Parses an OpenAI chat (or completions fallback) SSE response stream.
+/// Returns `(text, reasoning, prompt_tokens, completion_tokens, has_nan)`.
+pub fn parse_chat_sse(raw: str) -> (str, str, u64, u64, bool) {
+    let text = ""
+    let reasoning = ""
+    let prompt_tokens: u64 = 0
+    let completion_tokens: u64 = 0
+    let has_nan = false
+
+    let lines = raw.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if !line.starts_with("data:") {
+            continue
+        }
+        let payload = line[5..line.len()].trim()
+        if payload.is_empty() {
+            continue
+        }
+        if payload == "[DONE]" {
+            break
+        }
+        if has_unquoted_json_nan(payload) || has_utf8_replacement(payload) {
+            has_nan = true
+        }
+        let bytes = std.bytes.of_str(payload)
+        let cur = std.json.Cursor.new(bytes.view_of())
+        let choices_opt = cur.opt_field("choices") catch {
+            std.json.Bad { .. } => {
+                if has_nan_marker(payload) {
+                    has_nan = true
+                }
+                continue
+            }
+        }
+        if choices_opt is .Some(choices) {
+            let c_cur = choices
+            loop {
+                let elem_opt = c_cur.next_elem() catch {
+                    std.json.Bad { .. } => {
+                        if has_nan_marker(payload) {
+                            has_nan = true
+                        }
+                        break
+                    }
+                }
+                let .Some(ch) = elem_opt else { break }
+                let fr = ch.opt_str("finish_reason") catch { std.json.Bad { .. } => .None }
+                if fr is .Some(f) {
+                    if has_nan_marker(f) {
+                        has_nan = true
+                    }
+                }
+                let delta_opt = ch.opt_field("delta") catch { std.json.Bad { .. } => .None }
+                if delta_opt is .Some(d) {
+                    let ct = d.opt_str("content") catch { std.json.Bad { .. } => .None }
+                    if ct is .Some(c) {
+                        if has_nan_marker(c) {
+                            has_nan = true
+                        }
+                        text.push(c)
+                    }
+                    let rc1 = d.opt_str("reasoning_content") catch { std.json.Bad { .. } => .None }
+                    if rc1 is .Some(r) {
+                        if has_nan_marker(r) {
+                            has_nan = true
+                        }
+                        reasoning.push(r)
+                    }
+                    let rc2 = d.opt_str("reasoning") catch { std.json.Bad { .. } => .None }
+                    if rc2 is .Some(r) {
+                        if has_nan_marker(r) {
+                            has_nan = true
+                        }
+                        reasoning.push(r)
+                    }
+                }
+                let tx = ch.opt_str("text") catch { std.json.Bad { .. } => .None }
+                if tx is .Some(t) {
+                    if has_nan_marker(t) {
+                        has_nan = true
+                    }
+                    text.push(t)
+                }
+            }
+        }
+        let usage_opt = cur.opt_field("usage") catch { std.json.Bad { .. } => .None }
+        if usage_opt is .Some(u) {
+            let pt = u.opt_u64("prompt_tokens") catch { std.json.Bad { .. } => .None }
+            if pt is .Some(v) {
+                prompt_tokens = v
+            }
+            let ct = u.opt_u64("completion_tokens") catch { std.json.Bad { .. } => .None }
+            if ct is .Some(v) {
+                completion_tokens = v
+            }
+        }
+    }
+    (text, reasoning, prompt_tokens, completion_tokens, has_nan)
+}
+
+/// Returns the `p`-quantile (`p` in `0.0..=1.0`) of an ascending-sorted slice using
+/// linear interpolation between closest ranks.
+pub fn percentile(sorted: [f64], p: f64) -> f64 {
+    let n = sorted.len()
+    if n == 0 {
+        return 0.0
+    }
+    if n == 1 {
+        return sorted[0]
+    }
+    let q = if p < 0.0 {
+        0.0
+    } else if p > 1.0 {
+        1.0
+    } else {
+        p
+    }
+    let rank = q * (n - 1).to_f64()
+    let lo = std.f64.floor(rank).to_u64()
+    if lo >= n - 1 {
+        return sorted[n - 1]
+    }
+    let frac = rank - lo.to_f64()
+    sorted[lo] + frac * (sorted[lo + 1] - sorted[lo])
+}
+
+/// Sorts a copy of `vals` ascending (placing NaN values at the end).
+pub fn sort_f64_copy(vals: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(vals.len())
+    for i in 0..vals.len() {
+        out.push(vals[i])
+    }
+    if out.len() <= 1 {
+        return out
+    }
+    for i in 1..out.len() {
+        let key = out[i]
+        let key_nan = std.f64.is_nan(key)
+        let j = i
+        while (j > 0) {
+            let prev = out[j - 1]
+            let prev_nan = std.f64.is_nan(prev)
+            let swap = if prev_nan && !key_nan {
+                true
+            } else if prev_nan || key_nan {
+                false
+            } else {
+                prev > key
+            }
+            if !swap {
+                break
+            }
+            out[j] = prev
+            j -= 1
+        }
+        out[j] = key
+    }
+    out
+}
+
+/// Returns the median of `vals`, or `0.0` when empty.
+pub fn median(vals: [f64]) -> f64 {
+    if vals.len() == 0 {
+        return 0.0
+    }
+    let sorted = sort_f64_copy(vals)
+    percentile(sorted.view_of(), 0.5)
+}
+
+/// Derives the headline `Summary` from a `BenchResult`'s cells.
+pub fn derive_summary(r: BenchResult) -> Summary {
+    let peak_output: f64 = 0.0
+    let peak: Option<CellRef> = .None
+    let single_decode: f64 = 0.0
+    let single_prefill: f64 = 0.0
+    let single_source: str = ""
+    let single: Option<CellRef> = .None
+    let single_input_len: u64 = 0
+    let requests: u64 = 0
+    let completed: u64 = 0
+    let failed: u64 = 0
+    let skipped: u64 = 0
+    let incomplete: u64 = 0
+
+    for i in 0..r.cells.len() {
+        let c = r.cells[i]
+        if !c.skipped.is_empty() {
+            skipped += 1
+            continue
+        }
+        if c.incomplete {
+            incomplete += 1
+        }
+        requests += c.num_prompts
+        completed += c.completed
+        failed += c.failed
+        if c.completed == 0 {
+            continue
+        }
+        if c.output_tok_s > peak_output {
+            peak_output = c.output_tok_s
+            peak = .Some(CellRef {
+                group: c.group.clone(),
+                input_len: c.input_len,
+                concurrency: c.concurrency,
+            })
+        }
+        if c.concurrency == 1 && (single.is_none() || c.input_len < single_input_len) {
+            single_input_len = c.input_len
+            single = .Some(CellRef {
+                group: c.group.clone(),
+                input_len: c.input_len,
+                concurrency: c.concurrency,
+            })
+            single_decode = c.median_decode_tok_s
+            single_prefill = c.prefill_tok_s
+            single_source = if c.prefill_tok_s > 0.0 { "cell" } else { "" }
+        }
+    }
+
+    Summary {
+        peak_output_tok_s: peak_output,
+        peak,
+        single_decode_tok_s: single_decode,
+        single_prefill_tok_s: single_prefill,
+        single_prefill_source: single_source,
+        single,
+        requests,
+        completed,
+        failed,
+        cells: r.cells.len(),
+        skipped,
+        incomplete,
+    }
+}
+
+priv fn push_delta(mut deltas: Vec<CompareDelta>, metric: str, a_val: f64, b_val: f64) {
+    if !(a_val > 0.0 && b_val > 0.0) {
+        return
+    }
+    let pct = (b_val - a_val) / a_val * 100.0
+    let status = if pct < -BENCH_COMPARE_BAND_PCT {
+        "regressed"
+    } else if pct > BENCH_COMPARE_BAND_PCT {
+        "improved"
+    } else {
+        "ok"
+    }
+    deltas.push(CompareDelta {
+        metric: metric.clone(),
+        a: a_val,
+        b: b_val,
+        delta_pct: pct,
+        status,
+    })
+}
+
+/// Compares two benchmark results using a ±5% band on `peak_output_tok_s`,
+/// `single_decode_tok_s`, and `single_prefill_tok_s`.
+pub fn compare_results(a: BenchResult, b: BenchResult) -> CompareVerdict {
+    let sa = if a.summary is .Some(s) {
+        Summary {
+            peak_output_tok_s: s.peak_output_tok_s,
+            peak: .None,
+            single_decode_tok_s: s.single_decode_tok_s,
+            single_prefill_tok_s: s.single_prefill_tok_s,
+            single_prefill_source: "",
+            single: .None,
+            requests: s.requests,
+            completed: s.completed,
+            failed: s.failed,
+            cells: s.cells,
+            skipped: s.skipped,
+            incomplete: s.incomplete,
+        }
+    } else {
+        derive_summary(a)
+    }
+    let sb = if b.summary is .Some(s) {
+        Summary {
+            peak_output_tok_s: s.peak_output_tok_s,
+            peak: .None,
+            single_decode_tok_s: s.single_decode_tok_s,
+            single_prefill_tok_s: s.single_prefill_tok_s,
+            single_prefill_source: "",
+            single: .None,
+            requests: s.requests,
+            completed: s.completed,
+            failed: s.failed,
+            cells: s.cells,
+            skipped: s.skipped,
+            incomplete: s.incomplete,
+        }
+    } else {
+        derive_summary(b)
+    }
+    let deltas: Vec<CompareDelta> = []
+    push_delta(mut deltas, "peak_output_tok_s", sa.peak_output_tok_s, sb.peak_output_tok_s)
+    push_delta(mut deltas, "single_decode_tok_s", sa.single_decode_tok_s, sb.single_decode_tok_s)
+    push_delta(mut deltas, "single_prefill_tok_s", sa.single_prefill_tok_s, sb.single_prefill_tok_s)
+
+    let improved = false
+    let regressed = false
+    for i in 0..deltas.len() {
+        if deltas[i].status == "regressed" {
+            regressed = true
+        } else if deltas[i].status == "improved" {
+            improved = true
+        }
+    }
+    let status = if regressed {
+        "regressed"
+    } else if improved {
+        "improved"
+    } else {
+        "ok"
+    }
+    CompareVerdict {
+        a_id: a.id.clone(),
+        b_id: b.id.clone(),
+        status,
+        deltas,
+    }
+}
+
+/// Validates that a benchmark or qualification ID matches `[a-zA-Z0-9._-]+`,
+/// does not start with `.` or `-`, and contains no `/`, `\`, `..`, or NUL bytes.
+pub fn validate_bench_id(id: str) -> Result<(), str> {
+    if id.is_empty() || id.len() > 128 {
+        return .Err("invalid bench id: must be 1..=128 bytes")
+    }
+    let first = id.byte(0)
+    if first == '.' || first == '-' {
+        return .Err("invalid bench id '$id': must not start with '.' or '-'")
+    }
+    if id.contains("..") {
+        return .Err("invalid bench id '$id': must not contain '..'")
+    }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if b == 0 || b == '/' || b == '\\' {
+            return .Err("invalid bench id '$id': contains disallowed path character")
+        }
+        let ok = std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-'
+        if !ok {
+            return .Err("invalid bench id '$id': use only [a-zA-Z0-9._-]+")
+        }
+    }
+    .Ok(())
+}
+
+/// Directory storing saved benchmark results: `<state_dir>/bench`.
+pub fn bench_dir() -> str needs { std.sys.Env } {
+    std.path.join(bernie.support.paths.state_dir(), "bench")
+}
+
+priv fn clone_cells(xs: [Cell]) -> Vec<Cell> {
+    let out: Vec<Cell> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        let c = xs[i]
+        out.push(Cell {
+            group: c.group.clone(),
+            input_len: c.input_len,
+            output_len: c.output_len,
+            concurrency: c.concurrency,
+            num_prompts: c.num_prompts,
+            completed: c.completed,
+            failed: c.failed,
+            output_tok_s: c.output_tok_s,
+            prefill_tok_s: c.prefill_tok_s,
+            median_decode_tok_s: c.median_decode_tok_s,
+            ttft_p50_ms: c.ttft_p50_ms,
+            ttft_p95_ms: c.ttft_p95_ms,
+            skipped: c.skipped.clone(),
+            incomplete: c.incomplete,
+        })
+    }
+    out
+}
+
+/// Validates and atomically writes `r` as JSON to `<bench_dir>/<id>.json`.
+pub fn save_result(r: BenchResult) -> Result<(), str> needs { std.sys.Env, std.sys.Fs } {
+    if validate_bench_id(r.id) is .Err(e) {
+        return .Err(e)
+    }
+    let dir = bench_dir()
+    std.sys.Fs.make_dir_all(dir) catch {
+        e => return .Err("ensure $dir: ${std.text.show(e)}"),
+    }
+    let stored = BenchResult {
+        id: r.id.clone(),
+        time: r.time.clone(),
+        url: r.url.clone(),
+        model: r.model.clone(),
+        tag: r.tag.clone(),
+        seed: r.seed,
+        cells: clone_cells(r.cells.view_of()),
+        summary: .Some(derive_summary(r)),
+    }
+    let payload = "${std.json.encode(stored)}\n"
+    let path = std.path.join(dir, "${stored.id}.json")
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(payload).view_of()) catch {
+        e => return .Err("write $path: ${std.text.show(e)}"),
+    }
+    .Ok(())
+}
+
+/// Loads one benchmark result by ID from `<bench_dir>/<id>.json`.
+pub fn load_result(id: str) -> Result<BenchResult, str> needs { std.sys.Env, std.sys.Fs } {
+    if validate_bench_id(id) is .Err(e) {
+        return .Err(e)
+    }
+    let path = std.path.join(bench_dir(), "$id.json")
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .Err("no bench result '$id'"),
+        std.Malformed { .. } => return .Err("bench result '$id' is not valid UTF-8"),
+    }
+    let res = std.json.decode<BenchResult>(text) catch {
+        std.json.Bad { .. } => return .Err("bench result '$id' has invalid JSON"),
+    }
+    res.summary = .Some(derive_summary(res))
+    .Ok(res)
+}
+
+/// Lists all valid saved benchmark results under `bench_dir()`, oldest first.
+pub fn list_results() -> Vec<BenchResult> needs { std.sys.Env, std.sys.Fs } {
+    let dir = bench_dir()
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return [],
+    }
+    let out: Vec<BenchResult> = []
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if !name.ends_with(".json") {
+            continue
+        }
+        let path = std.path.join(dir, name)
+        let text = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        let res = std.json.decode<BenchResult>(text) catch {
+            std.json.Bad { .. } => continue,
+        }
+        res.summary = .Some(derive_summary(res))
+        out.push(res)
+    }
+    out.sort_by { a, b =>
+        let c = std.text.cmp(a.time, b.time)
+        if c == .Equal { std.text.cmp(a.id, b.id) } else { c }
+    }
+    out
+}
+
+/// Deletes `<bench_dir>/<id>.json`.
+pub fn delete_result(id: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs } {
+    if validate_bench_id(id) is .Err(e) {
+        return .Err(e)
+    }
+    let path = std.path.join(bench_dir(), "$id.json")
+    std.sys.Fs.remove(path) catch {
+        e => return .Err("delete bench result '$id': ${std.text.show(e)}"),
+    }
+    .Ok(())
+}
+
+/// Normalizes a base URL by trimming whitespace and trailing slashes.
+pub fn normalize_base_url(url: str) -> str {
+    let s = url.trim().clone()
+    while (s.len() > 0 && s.ends_with("/")) {
+        s = s[0..(s.len() - 1)].clone()
+    }
+    s
+}
+
+/// Formats an RFC3339 timestamp and nanosecond salt into a safe ID like `20270102T105606Z-a1b2c3`.
+pub fn make_result_id(now_ts: std.time.Timestamp, url: str, model: str, tag: str) -> str {
+    let rfc = std.time.format_rfc3339(now_ts)
+    let stamp = ""
+    if rfc.len() >= 19 {
+        for i in 0..19 {
+            let b = rfc.byte(i)
+            if b == '-' || b == ':' {
+                continue
+            }
+            if b < 128 {
+                std.text.push_byte(mut stamp, b)
+            }
+        }
+        stamp.push("Z")
+    } else {
+        stamp.push("ts")
+        std.text.push_i64(mut stamp, now_ts.ns)
+    }
+    let h = std.crypto.sha256(std.bytes.of_str("${now_ts.ns}|$url|$model|$tag").view_of())
+    let hex = std.enc.hex_32(h)
+    "$stamp-${hex[0..6]}"
+}
+
+priv fn parse_status_and_body(stdout: str) -> (u64, str) {
+    let idx = std.text.rfind(stdout, "\n") catch {
+        NotFound {} => {
+            let code = std.num.parse_u64(stdout.trim()) ?? 0
+            return (code, "")
+        }
+    }
+    let code_str = stdout[(idx + 1)..stdout.len()].trim()
+    let code = std.num.parse_u64(code_str) ?? 0
+    (code, stdout[0..idx].clone())
+}
+
+priv fn has_ctl_or_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32 || b == 127 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn strip_url_userinfo(url: str) -> str {
+    let sep = url.find("://") catch { NotFound {} => return url.clone() }
+    let auth_start = sep + 3
+    let auth_end = url.len()
+    let at_pos: Option<u64> = .None
+    for i in auth_start..url.len() {
+        let b = url.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            auth_end = i
+            break
+        }
+        if b == '@' {
+            at_pos = .Some(i)
+        }
+    }
+    let .Some(ap) = at_pos else { return url.clone() }
+    let _ = auth_end
+    "${url[0..auth_start]}${url[ap + 1..url.len()]}"
+}
+
+/// Posts a streaming chat completion request via hardened `curl` using a scratch
+/// file under `scratch_dir` (never `/tmp`). Returns `(sample, reply_text)`.
+pub fn send_chat_request(
+    base_url: str,
+    model: str,
+    prompt: str,
+    max_tokens: u64,
+    ignore_eos: bool,
+    scratch_dir: str,
+    seq: u64,
+    timeout_secs: u64,
+) -> (RequestSample, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if has_ctl_or_nul(base_url) || !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+        return (RequestSample {
+            ok: false,
+            error: "invalid endpoint URL: must use http:// or https:// without control bytes",
+        }, "")
+    }
+    let safe_timeout = if timeout_secs > 86_400 { 86_400 } else { timeout_secs }
+    let endpoint = "$base_url/v1/chat/completions"
+    let ignore_str = if ignore_eos { "true" } else { "false" }
+    let model_q = std.json.encode(model)
+    let prompt_q = std.json.encode(prompt)
+    let body_json = "{\"model\":$model_q,\"messages\":[{\"role\":\"user\",\"content\":$prompt_q}],\"max_tokens\":$max_tokens,\"temperature\":0,\"ignore_eos\":$ignore_str,\"stream\":true,\"stream_options\":{\"include_usage\":true}}"
+
+    std.sys.Fs.make_dir_all(scratch_dir) catch {
+        e => {
+            return (RequestSample {
+                ok: false,
+                error: "ensure scratch dir: ${std.text.show(e)}",
+            }, "")
+        }
+    }
+    let now_ns = std.sys.Clock.now()
+    let req_path = std.path.join(scratch_dir, ".req-$now_ns-$seq.json")
+    std.sys.Fs.write_atomic(req_path, std.bytes.of_str(body_json).view_of()) catch {
+        e => {
+            return (RequestSample {
+                ok: false,
+                error: "write request payload: ${std.text.show(e)}",
+            }, "")
+        }
+    }
+    defer {
+        let _ = std.sys.Fs.remove(req_path) catch { _ => () }
+    }
+
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-sS")
+    std.sys.arg(mut cmd, "--noproxy")
+    std.sys.arg(mut cmd, "*")
+    std.sys.arg(mut cmd, "--proto")
+    std.sys.arg(mut cmd, "=http,https")
+    std.sys.arg(mut cmd, "--proto-redir")
+    std.sys.arg(mut cmd, "=http,https")
+    std.sys.arg(mut cmd, "--max-redirs")
+    std.sys.arg(mut cmd, "0")
+    std.sys.arg(mut cmd, "--max-filesize")
+    std.sys.arg(mut cmd, BENCH_MAX_RESPONSE_BYTES)
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "$safe_timeout")
+    std.sys.arg(mut cmd, "-H")
+    std.sys.arg(mut cmd, "Content-Type: application/json")
+    std.sys.arg(mut cmd, "-H")
+    std.sys.arg(mut cmd, "Accept: text/event-stream")
+    std.sys.arg(mut cmd, "--data-binary")
+    std.sys.arg(mut cmd, "@$req_path")
+    std.sys.arg(mut cmd, "-w")
+    std.sys.arg(mut cmd, "\n%{http_code}")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, endpoint)
+    let timeout_ns = if safe_timeout > 0 { safe_timeout * 1_000_000_000 } else { BENCH_REQUEST_TIMEOUT_NS }
+    std.sys.timeout(mut cmd, timeout_ns)
+
+    let t0 = std.sys.Clock.now()
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => {
+            return (RequestSample {
+                ok: false,
+                error: "curl failed: ${std.text.show(e)}",
+            }, "")
+        }
+    }
+    let t1 = std.sys.Clock.now()
+    let elapsed_ms = if t1 >= t0 { (t1 - t0).to_f64() / 1_000_000.0 } else { 0.0 }
+    let exit_ok = match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    if out.timed_out || !exit_ok {
+        let msg = if out.timed_out { "request timed out".clone() } else { bernie.support.redact.scrub_text(out.stderr.trim()) }
+        return (RequestSample {
+            latency_ms: elapsed_ms,
+            ok: false,
+            error: msg,
+        }, "")
+    }
+    let (status_code, body) = parse_status_and_body(out.stdout)
+    if status_code != 200 {
+        return (RequestSample {
+            latency_ms: elapsed_ms,
+            ok: false,
+            error: "HTTP $status_code",
+        }, "")
+    }
+    let (text, reasoning, pt, ct, has_nan) = parse_chat_sse(body)
+    let reply = if text.is_empty() { reasoning } else { text }
+    let decode_tok_s = if elapsed_ms > 0.0 && ct > 0 {
+        ct.to_f64() / (elapsed_ms / 1000.0)
+    } else {
+        0.0
+    }
+    // `std.sys.Process.run_status` buffers stdout until exit, so `ttft_ms`
+    // records end-to-end request time conservatively.
+    (RequestSample {
+        prompt_tokens: pt,
+        completion_tokens: ct,
+        ttft_ms: elapsed_ms,
+        latency_ms: elapsed_ms,
+        decode_tok_s,
+        ok: ct > 0 || !reply.is_empty(),
+        has_nan,
+        error: if ct == 0 && reply.is_empty() { "empty SSE stream" } else { "" },
+    }, reply)
+}
+
+/// Runs warmup and measured benchmark cells against an OpenAI-compatible endpoint,
+/// derives the summary, and persists the result under `<state_dir>/bench`.
+/// Refuses non-loopback URLs unless `opts.allow_remote` is true.
+pub fn run_bench(opts: BenchOptions) -> Result<BenchResult, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let base_url = normalize_base_url(opts.url)
+    if base_url.is_empty() {
+        return .Err("bench url is required")
+    }
+    if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+        return .Err("bench url must use http:// or https://")
+    }
+    if !opts.allow_remote && !bernie.support.netx.is_loopback(base_url) {
+        return .Err("refusing non-loopback target '${strip_url_userinfo(base_url)}' without allow_remote")
+    }
+    if opts.model.trim().is_empty() {
+        return .Err("bench model is required")
+    }
+    let dir = bench_dir()
+    let levels: Vec<u64> = []
+    if opts.concurrency.len() == 0 {
+        levels.push(1)
+    } else {
+        for i in 0..opts.concurrency.len() {
+            let c = opts.concurrency[i]
+            if c > 0 {
+                levels.push(c)
+            }
+        }
+        if levels.len() == 0 {
+            levels.push(1)
+        }
+    }
+    let num_prompts = if opts.num_prompts == 0 { 1 } else { opts.num_prompts }
+    let input_len = if opts.input_len == 0 { 512 } else { opts.input_len }
+    let output_len = if opts.output_len == 0 { 128 } else { opts.output_len }
+
+    let seq: u64 = 0
+    for w in 0..opts.warmup {
+        seq += 1
+        let wp = build_prompt(input_len, opts.seed + w + 1000)
+        let _ = send_chat_request(base_url, opts.model, wp, output_len, true, dir, seq, 300)
+    }
+
+    let cells: Vec<Cell> = []
+    for li in 0..levels.len() {
+        let conc = levels[li]
+        let completed: u64 = 0
+        let failed: u64 = 0
+        let total_comp: u64 = 0
+        let total_prompt: u64 = 0
+        let total_lat_ms: f64 = 0.0
+        let dec_rates: Vec<f64> = []
+        let ttfts: Vec<f64> = []
+
+        for pi in 0..num_prompts {
+            seq += 1
+            let prompt = build_prompt(input_len, opts.seed + seq)
+            let (sample, _reply) = send_chat_request(base_url, opts.model, prompt, output_len, true, dir, seq, 600)
+            if sample.ok && !sample.has_nan {
+                completed += 1
+                total_comp += sample.completion_tokens
+                total_prompt += sample.prompt_tokens
+                total_lat_ms += sample.latency_ms
+                if sample.decode_tok_s > 0.0 {
+                    dec_rates.push(sample.decode_tok_s)
+                }
+                if sample.ttft_ms > 0.0 {
+                    ttfts.push(sample.ttft_ms)
+                }
+            } else {
+                failed += 1
+            }
+        }
+        let sorted_ttft = sort_f64_copy(ttfts.view_of())
+        let wall_s = total_lat_ms / 1000.0
+        let out_rate = if wall_s > 0.0 && total_comp > 0 { total_comp.to_f64() / wall_s } else { 0.0 }
+        let pf_rate = if wall_s > 0.0 && total_prompt > 0 { total_prompt.to_f64() / wall_s } else { 0.0 }
+        cells.push(Cell {
+            group: "bench",
+            input_len,
+            output_len,
+            concurrency: conc,
+            num_prompts,
+            completed,
+            failed,
+            output_tok_s: out_rate,
+            prefill_tok_s: pf_rate,
+            median_decode_tok_s: median(dec_rates.view_of()),
+            ttft_p50_ms: percentile(sorted_ttft.view_of(), 0.50),
+            ttft_p95_ms: percentile(sorted_ttft.view_of(), 0.95),
+            skipped: "",
+            incomplete: failed > 0,
+        })
+    }
+
+    let now_ts = std.sys.Clock.wall()
+    let id = make_result_id(now_ts, base_url, opts.model, opts.tag)
+    let res = BenchResult {
+        id,
+        time: std.time.format_rfc3339(now_ts),
+        url: strip_url_userinfo(base_url),
+        model: opts.model.clone(),
+        tag: opts.tag.clone(),
+        seed: opts.seed,
+        cells,
+        summary: .None,
+    }
+    res.summary = .Some(derive_summary(res))
+    if save_result(res) is .Err(e) {
+        return .Err(e)
+    }
+    .Ok(res)
+}

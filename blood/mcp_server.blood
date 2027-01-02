@@ -180,7 +180,12 @@ priv fn tools_list_json() -> str {
     let discover: str = "{\"name\":\"discover\",\"description\":\"Discover running local vLLM servers.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
     let recipe_list: str = "{\"name\":\"recipe_list\",\"description\":\"List built-in and community recipes (bernie recipe list).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"all\":{\"type\":\"boolean\",\"description\":\"Include recipes that do not fit this host\"}}}}"
     let recipe_plan: str = "{\"name\":\"recipe_plan\",\"description\":\"Resolve and plan a recipe (bernie recipe plan).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"Recipe id\"},\"mode\":{\"type\":\"string\",\"description\":\"host or container\"},\"variant\":{\"type\":\"string\",\"description\":\"Optional recipe variant\"},\"latest\":{\"type\":\"boolean\",\"description\":\"Use latest image tag\"},\"set\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Override expressions\"}},\"required\":[\"id\"]}}"
-    "{\"tools\":[${hw},${topo},${doctor},${discover},${recipe_list},${recipe_plan}]}"
+    let ps_t: str = "{\"name\":\"ps\",\"description\":\"List recorded and attached runs (bernie ps).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
+    let power_t: str = "{\"name\":\"power\",\"description\":\"Read GPU hwmon power caps (bernie tune power status).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
+    let tuning_t: str = "{\"name\":\"tuning\",\"description\":\"TunableOp profile match status (bernie tune status).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
+    let bench_t: str = "{\"name\":\"bench_list\",\"description\":\"List saved benchmark results (bernie bench list).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
+    let qualify_t: str = "{\"name\":\"qualify_list\",\"description\":\"List saved Stage B qualification results (bernie bench qualify list).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
+    "{\"tools\":[${hw},${topo},${doctor},${discover},${recipe_list},${recipe_plan},${ps_t},${power_t},${tuning_t},${bench_t},${qualify_t}]}"
 }
 
 // --- Tool dispatch ---
@@ -257,6 +262,31 @@ priv fn dispatch_tool_call(
                 .Ok(plan) => tool_text_result(id_raw, std.json.encode(bernie.recipe.redact_plan(plan))),
                 .Err(msg) => rpc_error(id_raw, -32602, msg),
             }
+        },
+        "ps" => {
+            let runs = bernie.runner.list_runs()
+            tool_text_result(id_raw, std.json.encode(runs))
+        },
+        "power" => {
+            let gpus = bernie.machine.list_gpus(root)
+            let pw = bernie.tuning.power_status(root, gpus.view_of())
+            tool_text_result(id_raw, std.json.encode(pw))
+        },
+        "tuning" => {
+            let gpus = bernie.machine.list_gpus(root)
+            let profiles = bernie.tuning.discover_tunableop_profiles("tunableop")
+            let st = bernie.tuning.match_tunableop(profiles.view_of(), gpus.view_of(), "")
+            let st_j = std.json.encode(st)
+            let pr_j = std.json.encode(profiles)
+            tool_text_result(id_raw, "{\"status\":${st_j},\"profiles\":${pr_j}}")
+        },
+        "bench_list" => {
+            let rs = bernie.bench.list_results()
+            tool_text_result(id_raw, std.json.encode(rs))
+        },
+        "qualify_list" => {
+            let qs = bernie.qualify.list_qualify_results()
+            tool_text_result(id_raw, std.json.encode(qs))
         },
         _ => rpc_error(id_raw, -32602, "unknown tool: ${tool_name}"),
     }

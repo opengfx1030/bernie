@@ -27,6 +27,46 @@ priv struct SyncRequest {
     pub source: str = "",
 }
 
+@derive(std.Json)
+priv struct RunStartRequest {
+    pub recipe: str = "",
+    pub set: Vec<str>,
+    pub mode: str = "",
+    pub name: str = "",
+    pub variant: str = "",
+    pub latest: bool = false,
+}
+
+@derive(std.Json)
+priv struct AttachRequest {
+    pub url: str = "",
+    pub name: str = "",
+    pub model: str = "",
+}
+
+@derive(std.Json)
+priv struct SmokeRequest {
+    pub prompt: str = "",
+    pub run: str = "",
+    pub model: str = "",
+    pub url: str = "",
+}
+
+@derive(std.Json)
+priv struct ChatRequest {
+    pub prompt: str = "",
+    pub run: str = "",
+    pub model: str = "",
+    pub url: str = "",
+    pub max_tokens: u64 = 512,
+}
+
+@derive(std.Json)
+priv struct PowerSetRequest {
+    pub gpu: str = "all",
+    pub watts: f64 = 0.0,
+}
+
 /// Constant-time token equality using SHA-256 digests and `std.crypto.ct_eq_fixed`.
 priv fn ct_eq_str(a: str, b: str) -> bool {
     let ha = std.crypto.sha256(std.bytes.of_str(a).view_of())
@@ -362,7 +402,50 @@ pub fn route_api_get(path: str, query: str, root: str) -> (u64, str) needs { std
         return (200, std.json.encode(servers))
     }
     if path == "/api/runs" {
-        return (200, "{\"runs\":[]}")
+        let runs = bernie.runner.list_runs()
+        let runs_j = std.json.encode(runs)
+        return (200, "{\"runs\":${runs_j}}")
+    }
+    if path.starts_with("/api/runs/") && path.ends_with("/logs") {
+        let name = path[10..path.len() - 5].clone()
+        let tail_raw = query_get(query, "tail")
+        let tail_n: u64 = if tail_raw.is_empty() { 200 } else { parse_u64_opt(tail_raw) ?? 200 }
+        match bernie.runner.tail_logs(name, tail_n) {
+            .Ok(txt) => {
+                let q = std.json.encode(txt)
+                return (200, "{\"name\":${std.json.encode(name)},\"logs\":${q}}")
+            },
+            .Err(msg) => return (404, json_error(msg)),
+        }
+    }
+    if path == "/api/power" {
+        let gpus = bernie.machine.list_gpus(root)
+        let states = bernie.tuning.power_status(root, gpus.view_of())
+        let desired_path = bernie.tuning.power_desired_path()
+        let desired_exists = std.sys.Fs.exists(desired_path) catch { _ => false }
+        let desired = match bernie.tuning.load_power_desired(desired_path) {
+            .Ok(d) => d,
+            .Err(_) => bernie.tuning.empty_power_desired(),
+        }
+        let root_cmd = bernie.tuning.power_root_command("bernie", desired_path)
+        let gpu_items: Vec<str> = []
+        for i in 0..states.len() {
+            let s = states[i]
+            let pci = if i < gpus.len() { gpus[i].pci.clone() } else { "" }
+            gpu_items.push("{\"hip_index\":${s.hip_index},\"name\":${std.json.encode(s.name)},\"pci\":${std.json.encode(pci)},\"cap_w\":${s.cap_w},\"min_w\":${s.min_w},\"max_w\":${s.max_w},\"drift\":false}")
+        }
+        let gpus_j = "[${std.text.join(gpu_items, ",")}]"
+        let des_j = std.json.encode(desired)
+        let cmd_j = std.json.encode(root_cmd)
+        return (200, "{\"installed\":false,\"enabled\":false,\"active\":false,\"state\":\"not_installed\",\"desired_file\":${std.json.encode(desired_path)},\"desired_exists\":${desired_exists},\"drift_count\":0,\"gpus\":${gpus_j},\"desired\":${des_j},\"root_command\":${cmd_j}}")
+    }
+    if path == "/api/tuning" {
+        let gpus = bernie.machine.list_gpus(root)
+        let profiles = bernie.tuning.discover_tunableop_profiles("tunableop")
+        let st = bernie.tuning.match_tunableop(profiles.view_of(), gpus.view_of(), "")
+        let st_j = std.json.encode(st)
+        let pr_j = std.json.encode(profiles)
+        return (200, "{\"status\":${st_j},\"profiles\":${pr_j}}")
     }
     if path == "/api/recipes" {
         let (recipes, errs) = bernie.recipe.load_community_dir(bernie.recipe.sync_dir())
@@ -377,10 +460,85 @@ pub fn route_api_get(path: str, query: str, root: str) -> (u64, str) needs { std
     if extract_recipe_plan_id(path) is .Some(id) {
         return encode_recipe_plan_json(id, query, root)
     }
+    if path == "/api/bench" {
+        let rs = bernie.bench.list_results()
+        return (200, std.json.encode(rs))
+    }
+    if path == "/api/bench/compare" {
+        let a_id = query_get(query, "a")
+        let b_id = query_get(query, "b")
+        if a_id.is_empty() || b_id.is_empty() {
+            return (400, json_error("a and b query parameters are required"))
+        }
+        let .Ok(a) = bernie.bench.load_result(a_id) else {
+            return (404, json_error("unknown bench result: ${a_id}"))
+        }
+        let .Ok(b) = bernie.bench.load_result(b_id) else {
+            return (404, json_error("unknown bench result: ${b_id}"))
+        }
+        let verdict = bernie.bench.compare_results(a, b)
+        return (200, std.json.encode(verdict))
+    }
     if path == "/api/bench/qualify" {
-        return (200, "[]")
+        let qs = bernie.qualify.list_qualify_results()
+        return (200, std.json.encode(qs))
+    }
+    if path.starts_with("/api/bench/qualify/") && path.len() > 19 {
+        let id = path[19..path.len()].clone()
+        match bernie.qualify.load_qualify_result(id) {
+            .Ok(q) => return (200, std.json.encode(q)),
+            .Err(msg) => return (404, json_error(msg)),
+        }
     }
     (404, json_error("no such endpoint: GET ${path}"))
+}
+
+priv fn resolve_chat_or_smoke_target(run_name: str, req_url: str) -> Result<str, (u64, str)> needs { std.sys.Env, std.sys.Fs } {
+    let target = req_url.trim().clone()
+    if target.is_empty() && !run_name.trim().is_empty() {
+        let .Ok(rec) = bernie.runner.read_record(run_name.trim()) else {
+            return .Err((404, "unknown run: ${run_name}"))
+        }
+        target = bernie.runner.record_url(rec)
+    }
+    if target.is_empty() {
+        let runs = bernie.runner.list_runs()
+        for r in runs {
+            if r.state == bernie.runner.STATE_RUNNING {
+                let rec = bernie.runner.Record {
+                    name: r.name.clone(),
+                    host: r.host.clone(),
+                    port: r.port,
+                    scheme: r.scheme.clone(),
+                }
+                target = bernie.runner.record_url(rec)
+                break
+            }
+        }
+    }
+    if target.is_empty() {
+        return .Err((404, "no running server found"))
+    }
+    let allowed = bernie.support.netx.is_loopback(target)
+    if !allowed {
+        let runs = bernie.runner.list_runs()
+        for r in runs {
+            let rec = bernie.runner.Record {
+                name: r.name.clone(),
+                host: r.host.clone(),
+                port: r.port,
+                scheme: r.scheme.clone(),
+            }
+            if r.foreign && bernie.runner.record_url(rec) == target {
+                allowed = true
+                break
+            }
+        }
+    }
+    if !allowed {
+        return .Err((400, "target must be a loopback or attached server"))
+    }
+    .Ok(target)
 }
 
 /// Dispatches dashboard `POST /api/...` routes. Returns `(status_code, json_body)`.
@@ -401,7 +559,166 @@ pub fn route_api_post(path: str, body: str) -> (u64, str) needs { std.sys.Env, s
             .Err(msg) => return (502, json_error(msg)),
         }
     }
+    if path == "/api/runs" {
+        let .Ok(req) = try std.json.decode<RunStartRequest>(body) else {
+            return (400, json_error("invalid JSON body"))
+        }
+        if req.recipe.trim().is_empty() {
+            return (400, json_error("body field recipe is required"))
+        }
+        let (recipes, _errs) = bernie.recipe.load_community_dir(bernie.recipe.sync_dir())
+        let .Some(r) = find_recipe_by_id(recipes.view_of(), req.recipe.trim()) else {
+            return (404, json_error("unknown recipe: ${req.recipe}"))
+        }
+        let gpus = bernie.machine.list_gpus("/")
+        let name = if req.name.trim().is_empty() { req.recipe.trim().clone() } else { req.name.trim().clone() }
+        let po = bernie.recipe.PlanOptions {
+            mode: req.mode,
+            name,
+            variant: req.variant,
+            use_latest_tag: req.latest,
+            sets: req.set,
+            gpus: gpus.clone(),
+            has_gpu_data: !gpus.is_empty(),
+        }
+        let plan = match bernie.recipe.build_plan(r, po) {
+            .Ok(p) => p,
+            .Err(msg) => return (400, json_error(msg)),
+        }
+        match bernie.runner.start_run(plan, bernie.runner.StartOptions {}) {
+            .Ok(rec) => return (201, std.json.encode(rec)),
+            .Err(msg) => return (500, json_error(msg)),
+        }
+    }
+    if path == "/api/attach" {
+        let .Ok(req) = try std.json.decode<AttachRequest>(body) else {
+            return (400, json_error("invalid JSON body"))
+        }
+        if req.url.trim().is_empty() {
+            return (400, json_error("url is required"))
+        }
+        let name = if req.name.trim().is_empty() { "attached".clone() } else { req.name.trim().clone() }
+        if !bernie.support.netx.is_loopback(req.url.trim()) {
+            return (400, json_error("attach URL must be a loopback address"))
+        }
+        match bernie.runner.attach_server(req.url.trim(), name, req.model.trim()) {
+            .Ok(rec) => return (201, std.json.encode(rec)),
+            .Err(msg) => return (400, json_error(msg)),
+        }
+    }
+    if path == "/api/smoke" {
+        let .Ok(req) = try std.json.decode<SmokeRequest>(body) else {
+            return (400, json_error("invalid JSON body"))
+        }
+        let target = match resolve_chat_or_smoke_target(req.run, req.url) {
+            .Ok(u) => u,
+            .Err((code, msg)) => return (code, json_error(msg)),
+        }
+        match bernie.runner.smoke_test(target, req.model.trim()) {
+            .Ok(res) => return (200, std.json.encode(res)),
+            .Err(msg) => return (502, json_error(msg)),
+        }
+    }
     (404, json_error("no such endpoint: POST ${path}"))
+}
+
+/// Dispatches dashboard `PUT /api/...` routes.
+pub fn route_api_put(path: str, body: str) -> (u64, str) needs { std.sys.Env, std.sys.Fs } {
+    if path == "/api/power" {
+        let gpu_val: str = "all"
+        let watts: f64 = 0.0
+        let parsed_ok = true
+        let raw_b = std.bytes.of_str(body)
+        let cur = std.json.Cursor.new(raw_b.view_of())
+        watts = try { cur.opt_f64("watts")? ?? 0.0 } catch { std.json.Bad { .. } => { parsed_ok = false; 0.0 } }
+        if !parsed_ok {
+            return (400, json_error("invalid JSON body"))
+        }
+        let gpu_cur = try { cur.opt_field("gpu")? } catch { std.json.Bad { .. } => .None }
+        if gpu_cur is .Some(gc) {
+            let as_s: Option<str> = try { .Some(gc.as_str()?) } catch { std.json.Bad { .. } => .None }
+            if as_s is .Some(s) {
+                gpu_val = s
+            } else {
+                let as_n: Option<u64> = try { .Some(gc.as_u64()?) } catch { std.json.Bad { .. } => .None }
+                if as_n is .Some(n) {
+                    gpu_val = "$n"
+                } else {
+                    return (400, json_error("body field gpu must be a HIP index or 'all'"))
+                }
+            }
+        }
+        if (watts - watts) != 0.0 || watts <= 0.0 || watts > 2000.0 {
+            return (400, json_error("watts must be a finite number between 0 and 2000"))
+        }
+        let desired_path = bernie.tuning.power_desired_path()
+        let desired = match bernie.tuning.load_power_desired(desired_path) {
+            .Ok(d) => d,
+            .Err(msg) => return (500, json_error("load desired power state failed: $msg")),
+        }
+        let g = gpu_val.trim()
+        if g.is_empty() || g == "all" {
+            desired.default_w = watts
+        } else {
+            let .Some(idx) = parse_u64_opt(g) else {
+                return (400, json_error("gpu must be 'all' or a HIP index"))
+            }
+            desired.by_index.insert("$idx", watts)
+        }
+        if bernie.tuning.save_power_desired(desired_path, desired) is .Err(msg) {
+            return (500, json_error(msg))
+        }
+        let root_cmd = bernie.tuning.power_root_command("bernie", desired_path)
+        let saved_j = std.json.encode(desired)
+        let cmd_j = std.json.encode(root_cmd)
+        return (200, "{\"saved\":true,\"needs_root\":true,\"root_command\":${cmd_j},\"desired\":${saved_j}}")
+    }
+    (404, json_error("no such endpoint: PUT ${path}"))
+}
+
+/// Dispatches dashboard `DELETE /api/...` routes.
+pub fn route_api_delete(path: str) -> (u64, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if path.starts_with("/api/runs/") && path.len() > 10 {
+        let name = path[10..path.len()].clone()
+        match bernie.runner.stop_run(name) {
+            .Ok(rec) => return (200, std.json.encode(rec)),
+            .Err(msg) => return (404, json_error(msg)),
+        }
+    }
+    if path.starts_with("/api/bench/") && path.len() > 11 {
+        let id = path[11..path.len()].clone()
+        match bernie.bench.delete_result(id) {
+            .Ok(()) => return (200, "{\"deleted\":${std.json.encode(id)}}"),
+            .Err(msg) => return (404, json_error(msg)),
+        }
+    }
+    (404, json_error("no such endpoint: DELETE ${path}"))
+}
+
+priv fn handle_chat_sse(body: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Ok(req) = try std.json.decode<ChatRequest>(body) else {
+        return format_http_response(400, "application/json; charset=utf-8", json_error("invalid JSON body"))
+    }
+    if req.prompt.trim().is_empty() {
+        return format_http_response(400, "application/json; charset=utf-8", json_error("prompt is empty"))
+    }
+    let target = match resolve_chat_or_smoke_target(req.run, req.url) {
+        .Ok(u) => u,
+        .Err((code, msg)) => return format_http_response(code, "application/json; charset=utf-8", json_error(msg)),
+    }
+    let max_tok: u64 = if req.max_tokens == 0 { 512 } else { req.max_tokens }
+    match bernie.runner.chat_once(target, req.model.trim(), req.prompt, max_tok) {
+        .Ok(res) => {
+            if !res.ok {
+                return format_sse_response("error", json_error(res.error))
+            }
+            let payload = std.json.encode(res)
+            let sse_body = "event: delta\ndata: {\"text\":${std.json.encode(res.text)}}\n\nevent: done\ndata: ${payload}\n\n"
+            let len = sse_body.len()
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${len}\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n${sse_body}"
+        },
+        .Err(msg) => format_sse_response("error", json_error(msg)),
+    }
 }
 
 /// Parses a raw HTTP/1.1 request message into an `HttpRequest`.
@@ -523,8 +840,19 @@ pub fn handle_http_request_bytes(
         let (code, body) = route_api_get(req.path, req.query, root)
         return str_to_bytes(format_http_response(code, "application/json; charset=utf-8", body))
     }
+    if req.method == "POST" && req.path == "/api/chat" {
+        return str_to_bytes(handle_chat_sse(req.body))
+    }
     if req.method == "POST" && req.path.starts_with("/api/") {
         let (code, body) = route_api_post(req.path, req.body)
+        return str_to_bytes(format_http_response(code, "application/json; charset=utf-8", body))
+    }
+    if req.method == "PUT" && req.path.starts_with("/api/") {
+        let (code, body) = route_api_put(req.path, req.body)
+        return str_to_bytes(format_http_response(code, "application/json; charset=utf-8", body))
+    }
+    if req.method == "DELETE" && req.path.starts_with("/api/") {
+        let (code, body) = route_api_delete(req.path)
         return str_to_bytes(format_http_response(code, "application/json; charset=utf-8", body))
     }
     if req.method != "GET" && req.method != "HEAD" {
