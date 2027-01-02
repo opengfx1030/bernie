@@ -104,24 +104,34 @@ pub fn container_name(name: str) -> str {
     "bernie-$name"
 }
 
-/// Base URL of a run's HTTP endpoint, mapping wildcard hosts to `127.0.0.1`.
-pub fn record_url(r: Record) -> str {
-    let raw_host = r.host.trim()
+priv fn format_url(scheme: str, host: str, port: u64) -> str {
+    let raw_host = host.trim()
     let mapped = match raw_host {
         "" | "0.0.0.0" | "::" | "[::]" => "127.0.0.1",
         _ => raw_host,
     }
-    let host = if mapped.contains(":") && !mapped.starts_with("[") {
+    let formatted_host = if mapped.contains(":") && !mapped.starts_with("[") {
         "[$mapped]"
     } else {
         mapped.clone()
     }
-    let scheme = if r.scheme.trim().is_empty() {
+    let raw_scheme = scheme.trim()
+    let final_scheme = if raw_scheme.is_empty() {
         "http"
     } else {
-        r.scheme.trim()
+        raw_scheme
     }
-    "$scheme://$host:${r.port}"
+    "$final_scheme://$formatted_host:$port"
+}
+
+/// Base URL of a run's HTTP endpoint, mapping wildcard hosts to `127.0.0.1`.
+pub fn record_url(r: Record) -> str {
+    format_url(r.scheme, r.host, r.port)
+}
+
+/// Returns the base URL (`scheme://host:port`) of a run Status, mapping wildcard hosts to `127.0.0.1`.
+pub fn status_url(s: Status) -> str {
+    format_url(s.scheme, s.host, s.port)
 }
 
 /// Validates a run name for safe use in paths, labels, and container names.

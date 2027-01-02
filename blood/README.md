@@ -79,7 +79,7 @@ bernie-blood mcp [--root R]
 | Tuning & Power | `tuning.blood` |
 | Fleet & Models | `fleet.blood`, `models.blood` |
 | Setup, Flow & Glossary | `setup_flow.blood`, `report_glossary.blood` |
-| Dashboard & MCP | `dash_server.blood`, `mcp_server.blood`, `main.blood` (19 read-only MCP tools) |
+| Dashboard & MCP | `dash_server.blood`, `dash_api.blood`, `mcp_server.blood`, `main.blood` (19 read-only MCP tools) |
 
 ## Security Notes
 

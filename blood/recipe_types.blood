@@ -180,6 +180,12 @@ pub struct Fit {
 }
 
 @derive(std.Json)
+pub struct PlanExec {
+    pub argv: Vec<str>
+    pub env: Vec<str> = []
+}
+
+@derive(std.Json)
 pub struct ListEntry {
     pub id: str
     pub name: str
@@ -188,10 +194,14 @@ pub struct ListEntry {
     pub schema: u64
     pub engine: str
     pub model: str
+    pub hf_repo: str = ""
+    pub download_gb: f64 = 0.0
     pub gpus: u64
     pub arch: Vec<str>
     pub max_seq_len: u64 = 0
     pub context_tier: str = ""
+    pub default_mode: str = ""
+    pub required_inputs: Vec<str> = []
     pub variants: Vec<str>
     pub engine_commit: str = ""
     pub image_digest: str = ""
@@ -225,9 +235,14 @@ pub struct Plan {
     pub image_digest: str = ""
     pub model: str
     pub port: u64 = 8000
+    pub gpus: Vec<u64> = []
+    pub hip_devices: str = ""
+    pub gpu_select_reason: str = ""
+    pub shm_size: str = ""
     pub env: Map<str, str>
     pub args: Vec<str>
     pub command: Vec<str>
+    pub exec: Option<PlanExec> = .None
     pub warnings: Vec<str>
 }
 
@@ -546,7 +561,7 @@ priv fn clone_cold_prefill(xs: [ColdPrefillPoint]) -> Vec<ColdPrefillPoint> {
     out
 }
 
-priv fn clone_receipts(xs: [Receipt]) -> Vec<Receipt> {
+pub fn clone_receipts(xs: [Receipt]) -> Vec<Receipt> {
     let out: Vec<Receipt> = Vec.with_capacity(xs.len())
     for i in 0..xs.len() {
         let rc = xs[i]
@@ -608,6 +623,21 @@ pub fn clone_recipe(r: Recipe) -> Recipe {
         receipts: clone_receipts(r.receipts.view_of()),
         fragment: r.fragment,
     }
+}
+
+/// Returns a cloned copy of the first recipe matching `id`, or `.None`.
+pub fn find_recipe(recipes: [Recipe], id: str) -> Option<Recipe> {
+    for i in 0..recipes.len() {
+        if recipes[i].id == id {
+            return .Some(clone_recipe(recipes[i]))
+        }
+    }
+    .None
+}
+
+/// Loads recipes from the on-disk synced community catalog (`sync_dir()`).
+pub fn load_synced() -> (Vec<Recipe>, Vec<LoadError>) needs { std.sys.Env, std.sys.Fs } {
+    load_community_dir(sync_dir())
 }
 
 pub fn gib_bytes() -> f64 { GIB }

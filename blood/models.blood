@@ -155,13 +155,7 @@ pub fn list_models() -> ModelsReport needs { std.sys.Env, std.sys.Fs, std.sys.Pr
     for r in runs {
         if r.state == "running" || r.state == "serving" || r.state == "starting" {
             live_run = r.name.clone()
-            let rec = bernie.runner.Record {
-                name: r.name.clone(),
-                host: r.host.clone(),
-                port: r.port,
-                scheme: r.scheme.clone(),
-            }
-            running_url = bernie.runner.record_url(rec)
+            running_url = bernie.runner.status_url(r)
             break
         }
     }

@@ -229,7 +229,7 @@ priv fn dispatch_tool_call(
             tool_text_result(id_raw, std.json.encode(servers))
         },
         "recipe_list" => {
-            let (recipes, errs) = bernie.recipe.load_community_dir(bernie.recipe.sync_dir())
+            let (recipes, errs) = bernie.recipe.load_synced()
             let gpus = bernie.machine.list_gpus(root)
             let listing = bernie.recipe.list_recipes(recipes.view_of(), errs.view_of(), gpus.view_of(), !gpus.is_empty(), true)
             tool_text_result(id_raw, std.json.encode(listing))
@@ -245,15 +245,8 @@ priv fn dispatch_tool_call(
             let variant: str = object_field_str(args_json, "variant") ?? ""
             let latest: bool = object_field_bool(args_json, "latest")
             let sets: Vec<str> = object_field_str_vec(args_json, "set")
-            let (recipes, _errs) = bernie.recipe.load_community_dir(bernie.recipe.sync_dir())
-            let found: Option<bernie.recipe.Recipe> = .None
-            for r in recipes {
-                if r.id == id {
-                    found = .Some(r.clone())
-                    break
-                }
-            }
-            let .Some(target) = found else {
+            let (recipes, _errs) = bernie.recipe.load_synced()
+            let .Some(target) = bernie.recipe.find_recipe(recipes.view_of(), id) else {
                 return rpc_error(id_raw, -32602, "unknown recipe: ${id}")
             }
             let gpus = bernie.machine.list_gpus(root)

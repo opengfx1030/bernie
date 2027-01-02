@@ -214,18 +214,11 @@ fn print_help() needs { std.sys.Stdio } {
     writeln("  mcp                            JSON-RPC 2.0 MCP over stdio")
 }
 
-fn find_recipe(recipes: [bernie.recipe.Recipe], id: str) -> Option<bernie.recipe.Recipe> {
-    for r in recipes {
-        if (r.id == id) {
-            return .Some(r.clone())
-        }
+fn resolve_effective_mode(cli_mode: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if (!cli_mode.is_empty()) {
+        return cli_mode.clone()
     }
-    .None
-}
-
-fn load_all_recipes() -> (Vec<bernie.recipe.Recipe>, Vec<bernie.recipe.LoadError>) needs { std.sys.Env, std.sys.Fs } {
-    let dir = bernie.recipe.sync_dir()
-    bernie.recipe.load_community_dir(dir)
+    bernie.support.config.load().mode
 }
 
 fn run_hw(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
@@ -310,18 +303,7 @@ fn run_recipe_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
             }
         }
     }
-    let (recipes, errs) = load_all_recipes()
-    if (sub == "suites") {
-        let suites = bernie.flow.bench_suites()
-        if (opts.json) {
-            writeln(std.json.encode(suites))
-        } else {
-            for s in suites {
-                writeln("${s.id}  ${s.cells} cells  ~${s.est_s}s  ${s.name}")
-            }
-        }
-        return 0
-    }
+    let (recipes, errs) = bernie.recipe.load_synced()
     if (sub == "list") {
         let gpus = bernie.machine.list_gpus(opts.root)
         let has_gpu = !gpus.is_empty()
@@ -330,7 +312,9 @@ fn run_recipe_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
             writeln(std.json.encode(listing))
         } else {
             for e in listing.recipes {
-                writeln("${e.id}  ${e.status}  ${e.context_tier}  ${e.fit.status}  ${e.engine}  ${e.name}")
+                let req = if (e.required_inputs.is_empty()) { "" } else { "  req=${std.text.join(e.required_inputs, ",")}" }
+                let dm = if (e.default_mode.is_empty()) { "" } else { "  mode=${e.default_mode}" }
+                writeln("${e.id}  ${e.status}  ${e.context_tier}  ${e.fit.status}  ${e.engine}${dm}${req}  ${e.name}")
             }
         }
         return 0
@@ -359,7 +343,7 @@ fn run_recipe_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
         return 2
     }
     let id = opts.pos[2].clone()
-    let .Some(r) = find_recipe(recipes.view_of(), id) else {
+    let .Some(r) = bernie.recipe.find_recipe(recipes.view_of(), id) else {
         std.sys.Stdio.eprintln("unknown recipe: ${id}")
         return 1
     }
@@ -394,7 +378,7 @@ fn run_recipe_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
     if (sub == "plan") {
         let gpus = bernie.machine.list_gpus(opts.root)
         let po = bernie.recipe.PlanOptions {
-            mode: opts.mode.clone()
+            mode: resolve_effective_mode(opts.mode)
             name: id.clone()
             variant: opts.variant.clone()
             use_latest_tag: opts.latest
@@ -432,14 +416,14 @@ fn run_serve_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
         return 2
     }
     let id = opts.pos[1].clone()
-    let (recipes, _errs) = load_all_recipes()
-    let .Some(r) = find_recipe(recipes.view_of(), id) else {
+    let (recipes, _errs) = bernie.recipe.load_synced()
+    let .Some(r) = bernie.recipe.find_recipe(recipes.view_of(), id) else {
         std.sys.Stdio.eprintln("unknown recipe: ${id}")
         return 1
     }
     let gpus = bernie.machine.list_gpus(opts.root)
     let po = bernie.recipe.PlanOptions {
-        mode: opts.mode.clone(),
+        mode: resolve_effective_mode(opts.mode),
         name: if (opts.name.is_empty()) { id.clone() } else { opts.name.clone() },
         variant: opts.variant.clone(),
         use_latest_tag: opts.latest,
@@ -579,8 +563,8 @@ fn run_compose_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
         return 2
     }
     let id = opts.pos[1].clone()
-    let (recipes, _errs) = load_all_recipes()
-    let .Some(r) = find_recipe(recipes.view_of(), id) else {
+    let (recipes, _errs) = bernie.recipe.load_synced()
+    let .Some(r) = bernie.recipe.find_recipe(recipes.view_of(), id) else {
         std.sys.Stdio.eprintln("unknown recipe: ${id}")
         return 1
     }
@@ -927,13 +911,7 @@ fn run_connect_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
         for r in runs {
             if (!run_name.is_empty() && r.name != run_name) { continue }
             if (r.state == bernie.runner.STATE_RUNNING || !run_name.is_empty()) {
-                let rec = bernie.runner.Record {
-                    name: r.name.clone(),
-                    host: r.host.clone(),
-                    port: r.port,
-                    scheme: r.scheme.clone(),
-                }
-                target = bernie.runner.record_url(rec)
+                target = bernie.runner.status_url(r)
                 if (run_name.is_empty()) { run_name = r.name.clone() }
                 if (model.is_empty()) { model = r.model.clone() }
                 break
@@ -1073,11 +1051,11 @@ fn run_up_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Proc
         }
         return 1
     }
-    let (recipes, errs) = load_all_recipes()
+    let (recipes, errs) = bernie.recipe.load_synced()
     let gpus = bernie.machine.list_gpus(opts.root)
     let chosen: Option<bernie.recipe.Recipe> = .None
     if (opts.pos.len() > 1) {
-        chosen = find_recipe(recipes.view_of(), opts.pos[1])
+        chosen = bernie.recipe.find_recipe(recipes.view_of(), opts.pos[1])
         if (chosen.is_none()) {
             let msg = "unknown recipe: ${opts.pos[1]}"
             if (opts.json) { writeln("{\"error\":${std.json.encode(msg)}}") } else { std.sys.Stdio.eprintln(msg) }
@@ -1086,7 +1064,7 @@ fn run_up_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Proc
     } else {
         let listing = bernie.recipe.list_recipes(recipes.view_of(), errs.view_of(), gpus.view_of(), !gpus.is_empty(), false)
         if (!listing.recipes.is_empty()) {
-            chosen = find_recipe(recipes.view_of(), listing.recipes[0].id)
+            chosen = bernie.recipe.find_recipe(recipes.view_of(), listing.recipes[0].id)
         }
     }
     let .Some(r) = chosen else {
@@ -1100,7 +1078,7 @@ fn run_up_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Proc
     }
     let name = if (opts.name.is_empty()) { r.id.clone() } else { opts.name.clone() }
     let po = bernie.recipe.PlanOptions {
-        mode: opts.mode.clone(),
+        mode: resolve_effective_mode(opts.mode),
         name: name,
         variant: opts.variant.clone(),
         use_latest_tag: opts.latest,

@@ -799,7 +799,7 @@ priv fn resolve_recipe_env(
     if !exists {
         return ("", Map.new())
     }
-    let (recipes, errs) = bernie.recipe.load_community_dir(dir)
+    let (recipes, errs) = bernie.recipe.load_synced()
     if recipes.is_empty() {
         return ("", Map.new())
     }

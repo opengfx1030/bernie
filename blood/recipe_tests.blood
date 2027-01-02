@@ -341,3 +341,223 @@ test "export_v2_yaml round-trips download_gb and export_env_bundle works" {
     assert env_text.contains("TP=")
     assert side_text.contains("tensor-parallel-size")
 }
+
+priv fn make_test_gpu(hip_index: u64, gfx: str, vram_gib: u64) -> bernie.machine.Gpu {
+    bernie.machine.Gpu {
+        hip_index,
+        kfd_node: hip_index + 1,
+        name: "Test GPU",
+        gfx: gfx.clone(),
+        gfx_target_version: 100300,
+        pci: "0000:03:00.0",
+        device_id: "0x73a1",
+        vram_bytes: vram_gib * 1073741824,
+        render_minor: 128 + hip_index,
+        numa_node: 0,
+        link: bernie.machine.Link {},
+        sysfs_path: "",
+    }
+}
+
+test "resolve_extends merges multi-level, multi-parent, preserves gpus, deletes null args" {
+    let base_yaml = "schema: 2\nid: _base\nhardware:\n  arch: [gfx1030]\n  gpus: 4\nruntime:\n  default_mode: bare\n  bare:\n    command: [\"radiance\"]\nenv:\n  KEEP_ENV: \"1\"\n  DROP_ENV: \"yes\"\nargs:\n  host: \"127.0.0.1\"\n  port: 8000\n  drop-arg: \"old\"\n"
+    let mid_yaml = "schema: 2\nid: _mid\nextends: [_base]\nargs:\n  mid-arg: \"m\"\n  drop-arg: null\nenv:\n  DROP_ENV: null\n"
+    let right_yaml = "schema: 2\nid: _right\nargs:\n  port: 9000\n  right-arg: \"r\"\n"
+    let child_yaml = "schema: 2\nid: child-rec\nname: Child\nstatus: reference\nextends: [_mid, _right]\nmodel:\n  source: org/model\nruntime:\n  default_mode: docker\n  docker:\n    image: ghcr.io/opengfx1030/radiance:gfx1030\n"
+    let .Ok(base_r) = bernie.recipe.parse_v2_yaml("_base.yaml", base_yaml) else {
+        assert false
+        return
+    }
+    let .Ok(mid_r) = bernie.recipe.parse_v2_yaml("_mid.yaml", mid_yaml) else {
+        assert false
+        return
+    }
+    let .Ok(right_r) = bernie.recipe.parse_v2_yaml("_right.yaml", right_yaml) else {
+        assert false
+        return
+    }
+    let .Ok(child_r) = bernie.recipe.parse_v2_yaml("child-rec.recipe.yaml", child_yaml) else {
+        assert false
+        return
+    }
+    base_r.fragment = true
+    mid_r.fragment = true
+    right_r.fragment = true
+    let list: Vec<bernie.recipe.Recipe> = [base_r, mid_r, right_r, child_r]
+    let (resolved, errs) = bernie.recipe.resolve_extends(list.view_of())
+    assert errs.len() == 0
+    let .Some(ch) = bernie.recipe.find_recipe(resolved.view_of(), "child-rec") else {
+        assert false
+        return
+    }
+    assert !ch.fragment
+    assert ch.hardware.gpus == 4
+    assert ch.runtime.default_mode == "docker"
+    assert (ch.args.lookup_str("host") ?? "") == "127.0.0.1"
+    assert (ch.args.lookup_str("port") ?? "") == "9000"
+    assert (ch.args.lookup_str("mid-arg") ?? "") == "m"
+    assert (ch.args.lookup_str("right-arg") ?? "") == "r"
+    assert !ch.args.contains_str("drop-arg")
+    assert (ch.env.lookup_str("KEEP_ENV") ?? "") == "1"
+    assert (ch.env.lookup_str("DROP_ENV") ?? "") == bernie.recipe.NULL_SENTINEL
+
+    let missing_yaml = "schema: 2\nid: missing-ext\nname: M\nstatus: reference\nextends: [_nope]\nmodel:\n  source: org/m\nhardware:\n  arch: [gfx1030]\n"
+    let .Ok(mr) = bernie.recipe.parse_v2_yaml("missing.recipe.yaml", missing_yaml) else {
+        assert false
+        return
+    }
+    let (_, m_errs) = bernie.recipe.resolve_extends([mr])
+    assert m_errs.len() == 1
+    assert m_errs[0].error.contains("unknown recipe")
+
+    let c1_yaml = "schema: 2\nid: _cyc1\nextends: [_cyc2]\n"
+    let c2_yaml = "schema: 2\nid: _cyc2\nextends: [_cyc1]\n"
+    let .Ok(c1) = bernie.recipe.parse_v2_yaml("_cyc1.yaml", c1_yaml) else {
+        assert false
+        return
+    }
+    let .Ok(c2) = bernie.recipe.parse_v2_yaml("_cyc2.yaml", c2_yaml) else {
+        assert false
+        return
+    }
+    let (_, cyc_errs) = bernie.recipe.resolve_extends([c1, c2])
+    assert cyc_errs.len() == 2
+    assert cyc_errs[0].error.contains("cycle")
+}
+
+test "build_plan honors default_mode, selects GPUs, builds exec argv, and redacts secrets" {
+    let .Ok(vllm_r) = bernie.recipe.parse_v2_yaml("v.recipe.yaml", sample_v2_yaml()) else {
+        assert false
+        return
+    }
+    vllm_r.env.insert("HF_TOKEN", "hf_supersecretvalue1234567890")
+    let gpus: Vec<bernie.machine.Gpu> = [
+        make_test_gpu(0, "gfx1100", 48),
+        make_test_gpu(1, "gfx1030", 16),
+        make_test_gpu(2, "gfx1030", 32),
+        make_test_gpu(3, "gfx1030", 32),
+    ]
+    let .Ok(vp) = bernie.recipe.build_plan(vllm_r, bernie.recipe.PlanOptions {
+        mode: "",
+        sets: [],
+        gpus,
+        has_gpu_data: true,
+    }) else {
+        assert false
+        return
+    }
+    assert vp.mode == bernie.recipe.MODE_CONTAINER
+    assert vp.shm_size == "32g"
+    assert vp.gpus.len() == 2
+    assert vp.gpus[0] == 2
+    assert vp.gpus[1] == 3
+    assert vp.hip_devices == "2,3"
+    assert (vp.env.lookup_str("HIP_VISIBLE_DEVICES") ?? "") == "2,3"
+    assert vp.gpu_select_reason.contains("gfx1030")
+    let red = bernie.recipe.redact_plan(vp)
+    let .Some(vex) = vp.exec else {
+        assert false
+        return
+    }
+    assert vex.argv[0] == "docker"
+    assert vex.argv[1] == "run"
+    assert vex.argv.contains("serve")
+    assert vex.env.contains("HF_TOKEN=hf_supersecretvalue1234567890")
+
+    let .Some(rex) = red.exec else {
+        assert false
+        return
+    }
+    assert rex.env.contains("HF_TOKEN=<redacted>")
+    assert !rex.env.contains("HF_TOKEN=hf_supersecretvalue1234567890")
+    assert rex.argv.contains("HF_TOKEN=<redacted>")
+    assert !rex.argv.contains("HF_TOKEN=hf_supersecretvalue1234567890")
+
+    let rad_yaml = "schema: 2\nid: rad-bare\nname: Rad\nstatus: reference\nengine: radiance\nmodel:\n  source: /models/m.rad\nhardware:\n  arch: [gfx1030]\n  gpus: 1\nruntime:\n  default_mode: bare\n  docker:\n    image: ghcr.io/opengfx1030/radiance:gfx1030\n  bare:\n    command: [\"radiance\"]\n"
+    let .Ok(rad_r) = bernie.recipe.parse_v2_yaml("rad.recipe.yaml", rad_yaml) else {
+        assert false
+        return
+    }
+    let .Ok(rp) = bernie.recipe.build_plan(rad_r, bernie.recipe.PlanOptions {
+        mode: "",
+        sets: [],
+        gpus: [],
+        has_gpu_data: false,
+    }) else {
+        assert false
+        return
+    }
+    assert rp.mode == bernie.recipe.MODE_HOST
+    let .Some(rad_ex) = rp.exec else {
+        assert false
+        return
+    }
+    assert rad_ex.argv[0] == "radiance"
+
+    let hix_yaml = "schema: 2\nid: hix-bare\nname: Hix\nstatus: reference\nengine: hix2\nmodel:\n  source: /models/h\nhardware:\n  arch: [gfx1030]\n  gpus: 1\nruntime:\n  bare:\n    command: [\"hix2\", \"serve\"]\n"
+    let .Ok(hix_r) = bernie.recipe.parse_v2_yaml("hix.recipe.yaml", hix_yaml) else {
+        assert false
+        return
+    }
+    let .Ok(hp) = bernie.recipe.build_plan(hix_r, bernie.recipe.PlanOptions {
+        mode: "",
+        sets: [],
+        gpus: [],
+        has_gpu_data: false,
+    }) else {
+        assert false
+        return
+    }
+    assert hp.mode == bernie.recipe.MODE_HOST
+    let .Some(hix_ex) = hp.exec else {
+        assert false
+        return
+    }
+    assert hix_ex.argv[0] == "hix2"
+    assert hix_ex.argv[1] == "serve"
+}
+
+test "list_recipes populates hf_repo, download_gb, default_mode, required_inputs and find_recipe works" {
+    let r = make_valid_stage_b_recipe()
+    r.model.hf_repo = "org/model-repo"
+    r.inputs.insert("MODEL", bernie.recipe.InputSpec { required: true })
+    r.inputs.insert("OPTIONAL", bernie.recipe.InputSpec { required: false })
+    r.inputs.insert("WITH_DEF", bernie.recipe.InputSpec { required: true, default_val: "/default" })
+    r.inputs.insert("CHAT_TEMPLATE", bernie.recipe.InputSpec { required: true })
+
+    let listing = bernie.recipe.list_recipes([bernie.recipe.clone_recipe(r)], [], [], false, true)
+    assert listing.recipes.len() == 1
+    let ent = listing.recipes[0]
+    assert ent.hf_repo == "org/model-repo"
+    assert ent.download_gb == 28.5
+    assert ent.default_mode == "docker"
+    assert ent.required_inputs.len() == 2
+    assert ent.required_inputs[0] == "CHAT_TEMPLATE"
+    assert ent.required_inputs[1] == "MODEL"
+
+    let list2: Vec<bernie.recipe.Recipe> = [r]
+    assert bernie.recipe.find_recipe(list2.view_of(), "iq3r-stage-b") is .Some(_)
+    assert bernie.recipe.find_recipe(list2.view_of(), "does-not-exist") is .None
+}
+
+test "redact_plan rejects fake placeholder bypass and validate_recipe rejects flag-like docker image" {
+    let r = make_valid_stage_b_recipe()
+    r.runtime.docker = .Some(bernie.recipe.DockerRuntime { image: "--privileged", shm_size: "-bad" })
+    let verrs = bernie.recipe.validate_recipe(r)
+    assert verrs.len() >= 2
+
+    let bad_plan = bernie.recipe.Plan {
+        recipe: "t",
+        name: "t",
+        mode: bernie.recipe.MODE_CONTAINER,
+        engine: "vllm",
+        model: "org/m",
+        env: Map.new(),
+        args: [],
+        command: [],
+        warnings: [],
+    }
+    bad_plan.env.insert("HF_TOKEN", "$${a}hf_real_secret_1234567890123456}")
+    let safe = bernie.recipe.redact_plan(bad_plan)
+    assert (safe.env.lookup_str("HF_TOKEN") ?? "") == "<redacted>"
+}

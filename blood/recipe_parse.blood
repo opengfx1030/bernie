@@ -510,7 +510,7 @@ pub fn parse_v2_yaml(source: str, text: str) -> Result<Recipe, str> {
         .Some(b) => b.command.len() > 0,
         .None => false,
     }
-    if !has_cmd {
+    if !has_cmd && r.extends.is_empty() {
         if !r.model.source.is_empty() {
             if r.args.get_view_str("model") is .Some(v) {
                 if v.to_owned() == r.model.source {
@@ -1040,5 +1040,283 @@ pub fn load_community_dir(root: str) -> (Vec<Recipe>, Vec<LoadError>) needs { st
             }
         }
     }
-    (recipes, errors)
+    let (resolved, ext_errs) = resolve_extends(recipes.view_of())
+    for i in 0..ext_errs.len() {
+        errors.push(LoadError {
+            source: ext_errs[i].source.clone(),
+            error: ext_errs[i].error.clone(),
+        })
+    }
+    (resolved, errors)
+}
+
+priv fn merge_hardware(base: Hardware, overlay: Hardware) -> Hardware {
+    let gpus = if overlay.gpus > 1 || base.gpus == 0 {
+        overlay.gpus
+    } else {
+        base.gpus
+    }
+    Hardware {
+        arch: if overlay.arch.len() > 0 {
+            clone_vec_str(overlay.arch.view_of())
+        } else {
+            clone_vec_str(base.arch.view_of())
+        },
+        gpus,
+        min_vram_gib_per_gpu: if overlay.min_vram_gib_per_gpu > 0.0 {
+            overlay.min_vram_gib_per_gpu
+        } else {
+            base.min_vram_gib_per_gpu
+        },
+        min_ram_gib: if overlay.min_ram_gib > 0.0 {
+            overlay.min_ram_gib
+        } else {
+            base.min_ram_gib
+        },
+        rocm_min: if !overlay.rocm_min.is_empty() {
+            overlay.rocm_min.clone()
+        } else {
+            base.rocm_min.clone()
+        },
+        topology: if !overlay.topology.is_empty() {
+            overlay.topology.clone()
+        } else {
+            base.topology.clone()
+        },
+        tested_gpus: if overlay.tested_gpus.len() > 0 {
+            clone_vec_str(overlay.tested_gpus.view_of())
+        } else {
+            clone_vec_str(base.tested_gpus.view_of())
+        },
+    }
+}
+
+priv fn merge_docker(base: DockerRuntime, overlay: DockerRuntime) -> DockerRuntime {
+    let shm_size = if !overlay.shm_size.is_empty() && overlay.shm_size != DEFAULT_SHM_SIZE {
+        overlay.shm_size.clone()
+    } else if !base.shm_size.is_empty() {
+        base.shm_size.clone()
+    } else {
+        overlay.shm_size.clone()
+    }
+    let device_access = if !overlay.device_access.is_empty() && overlay.device_access != "auto" {
+        overlay.device_access.clone()
+    } else if !base.device_access.is_empty() {
+        base.device_access.clone()
+    } else {
+        overlay.device_access.clone()
+    }
+    DockerRuntime {
+        image: if !overlay.image.is_empty() { overlay.image.clone() } else { base.image.clone() },
+        digest: if !overlay.digest.is_empty() { overlay.digest.clone() } else { base.digest.clone() },
+        shm_size,
+        device_access,
+        pull: overlay.pull,
+    }
+}
+
+priv fn merge_bare(base: BareRuntime, overlay: BareRuntime) -> BareRuntime {
+    BareRuntime {
+        command: if overlay.command.len() > 0 {
+            clone_vec_str(overlay.command.view_of())
+        } else {
+            clone_vec_str(base.command.view_of())
+        },
+        entrypoint: if !overlay.entrypoint.is_empty() {
+            overlay.entrypoint.clone()
+        } else {
+            base.entrypoint.clone()
+        },
+        backend: if !overlay.backend.is_empty() {
+            overlay.backend.clone()
+        } else {
+            base.backend.clone()
+        },
+        requires_venv: overlay.requires_venv || base.requires_venv,
+    }
+}
+
+priv fn merge_runtime(base: Runtime, overlay: Runtime) -> Runtime {
+    let dk: Option<DockerRuntime> = match (base.docker, overlay.docker) {
+        (.Some(bd), .Some(od)) => .Some(merge_docker(bd, od)),
+        (.None, .Some(od)) => .Some(clone_docker(od)),
+        (.Some(bd), .None) => .Some(clone_docker(bd)),
+        (.None, .None) => .None,
+    }
+    let br: Option<BareRuntime> = match (base.bare, overlay.bare) {
+        (.Some(bb), .Some(ob)) => .Some(merge_bare(bb, ob)),
+        (.None, .Some(ob)) => .Some(clone_bare(ob)),
+        (.Some(bb), .None) => .Some(clone_bare(bb)),
+        (.None, .None) => .None,
+    }
+    Runtime {
+        default_mode: if !overlay.default_mode.is_empty() {
+            overlay.default_mode.clone()
+        } else {
+            base.default_mode.clone()
+        },
+        docker: dk,
+        bare: br,
+    }
+}
+
+priv fn merge_recipe(base: Recipe, overlay: Recipe) -> Recipe {
+    let out = clone_recipe(base)
+    if !overlay.id.is_empty() { out.id = overlay.id.clone() }
+    if !overlay.source.is_empty() { out.source = overlay.source.clone() }
+    if overlay.schema > 0 { out.schema = overlay.schema }
+    if !overlay.name.is_empty() { out.name = overlay.name.clone() }
+    if !overlay.description.is_empty() { out.description = overlay.description.clone() }
+    if !overlay.status.is_empty() { out.status = overlay.status.clone() }
+    out.fragment = overlay.fragment
+    out.extends = clone_vec_str(overlay.extends.view_of())
+
+    if !overlay.engine.is_empty() { out.engine = overlay.engine.clone() }
+    if !overlay.engine_pin.name.is_empty() { out.engine_pin.name = overlay.engine_pin.name.clone() }
+    if !overlay.engine_pin.repo.is_empty() { out.engine_pin.repo = overlay.engine_pin.repo.clone() }
+    if !overlay.engine_pin.git_ref.is_empty() { out.engine_pin.git_ref = overlay.engine_pin.git_ref.clone() }
+    if !overlay.engine_pin.commit.is_empty() { out.engine_pin.commit = overlay.engine_pin.commit.clone() }
+
+    if !overlay.model.source.is_empty() { out.model.source = overlay.model.source.clone() }
+    if !overlay.model.hf_repo.is_empty() { out.model.hf_repo = overlay.model.hf_repo.clone() }
+    if !overlay.model.revision.is_empty() { out.model.revision = overlay.model.revision.clone() }
+    if !overlay.model.format.is_empty() { out.model.format = overlay.model.format.clone() }
+    if !overlay.model.served_name.is_empty() { out.model.served_name = overlay.model.served_name.clone() }
+    if overlay.model.max_seq_len > 0 { out.model.max_seq_len = overlay.model.max_seq_len }
+    if overlay.model.download_gb > 0.0 { out.model.download_gb = overlay.model.download_gb }
+
+    out.hardware = merge_hardware(base.hardware, overlay.hardware)
+    out.runtime = merge_runtime(base.runtime, overlay.runtime)
+
+    let eks = overlay.env.keys()
+    for i in 0..eks.len() {
+        let k = eks[i]
+        if overlay.env.get_view_str(k) is .Some(v) {
+            out.env.insert(k.clone(), v.to_owned())
+        }
+    }
+    let aks = overlay.args.keys()
+    for i in 0..aks.len() {
+        let k = aks[i]
+        if overlay.args.get_view_str(k) is .Some(rv) {
+            let v = rv.to_owned()
+            if v == NULL_SENTINEL {
+                let _ = out.args.remove(k)
+            } else {
+                out.args.insert(k.clone(), v)
+            }
+        }
+    }
+    let iks = overlay.inputs.keys()
+    for i in 0..iks.len() {
+        let k = iks[i]
+        if overlay.inputs.get_view_str(k) is .Some(v) {
+            out.inputs.insert(k.clone(), InputSpec {
+                description: v.description.clone(),
+                required: v.required,
+                is_path: v.is_path,
+                default_val: v.default_val.clone(),
+            })
+        }
+    }
+    let vks = overlay.variants.keys()
+    for i in 0..vks.len() {
+        let k = vks[i]
+        if overlay.variants.get_view_str(k) is .Some(v) {
+            out.variants.insert(k.clone(), VariantSpec {
+                description: v.description.clone(),
+                env: clone_map_str(v.env),
+                args: clone_map_str(v.args),
+            })
+        }
+    }
+    if overlay.receipts.len() > 0 {
+        out.receipts = clone_receipts(overlay.receipts.view_of())
+    }
+    out
+}
+
+priv fn resolve_one(
+    recipes: [Recipe],
+    index: Map<str, u64>,
+    mut visiting: Map<str, bool>,
+    mut resolved_idx: Map<str, u64>,
+    mut resolved_list: Vec<Recipe>,
+    idx: u64,
+) -> Result<Recipe, LoadError> {
+    let r = recipes[idx]
+    if resolved_idx.lookup_str(r.id) is .Some(ri) {
+        return .Ok(clone_recipe(resolved_list[ri]))
+    }
+    if visiting.lookup_str(r.id) ?? false {
+        return .Err(LoadError {
+            source: r.source.clone(),
+            error: "extends cycle involving '${r.id}'",
+        })
+    }
+    if r.extends.len() == 0 {
+        let pos = resolved_list.len()
+        let copy = clone_recipe(r)
+        resolved_list.push(clone_recipe(copy))
+        resolved_idx.insert(r.id.clone(), pos)
+        return .Ok(copy)
+    }
+
+    visiting.insert(r.id.clone(), true)
+    let acc_set = false
+    let acc = empty_recipe(r.id)
+    for i in 0..r.extends.len() {
+        let parent_id = r.extends[i]
+        let .Some(p_idx) = index.lookup_str(parent_id) else {
+            let _ = visiting.remove(r.id)
+            return .Err(LoadError {
+                source: r.source.clone(),
+                error: "extends unknown recipe '$parent_id'",
+            })
+        }
+        let parent_resolved = match resolve_one(recipes, index, mut visiting, mut resolved_idx, mut resolved_list, p_idx) {
+            .Ok(pr) => pr,
+            .Err(e) => {
+                let _ = visiting.remove(r.id)
+                return .Err(e)
+            }
+        }
+        if !acc_set {
+            acc = parent_resolved
+            acc_set = true
+        } else {
+            acc = merge_recipe(acc, parent_resolved)
+        }
+    }
+    let _ = visiting.remove(r.id)
+
+    let merged = merge_recipe(acc, r)
+    let pos = resolved_list.len()
+    resolved_list.push(clone_recipe(merged))
+    resolved_idx.insert(r.id.clone(), pos)
+    .Ok(merged)
+}
+
+/// Resolves `extends` inheritance chains across `recipes` left-to-right with cycle detection.
+/// Fragments stay in the returned list with `fragment: true`.
+pub fn resolve_extends(recipes: [Recipe]) -> (Vec<Recipe>, Vec<LoadError>) {
+    let index: Map<str, u64> = Map.with_capacity(recipes.len())
+    for i in 0..recipes.len() {
+        let id = recipes[i].id
+        if !index.contains_str(id) {
+            index.insert(id.clone(), i)
+        }
+    }
+    let visiting: Map<str, bool> = Map.new()
+    let resolved_idx: Map<str, u64> = Map.with_capacity(recipes.len())
+    let resolved_list: Vec<Recipe> = Vec.with_capacity(recipes.len())
+    let out: Vec<Recipe> = Vec.with_capacity(recipes.len())
+    let errors: Vec<LoadError> = []
+    for i in 0..recipes.len() {
+        match resolve_one(recipes, index, mut visiting, mut resolved_idx, mut resolved_list, i) {
+            .Ok(res) => out.push(res),
+            .Err(err) => errors.push(err),
+        }
+    }
+    (out, errors)
 }

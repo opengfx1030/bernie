@@ -28,6 +28,19 @@ priv fn is_valid_id(id: str) -> bool {
     true
 }
 
+priv fn is_safe_docker_token(s: str) -> bool {
+    if s.is_empty() || s.starts_with("-") {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32 || b == 127 {
+            return false
+        }
+    }
+    true
+}
+
 priv fn is_valid_arch(a: str) -> bool {
     if a.len() < 4 || !a.starts_with("gfx") {
         return false
@@ -150,6 +163,11 @@ pub fn validate_recipe(r: Recipe) -> Vec<str> {
         if r.runtime.docker is .Some(dk) {
             if dk.image.is_empty() {
                 errs.push("runtime.docker.image: required when docker runtime is set")
+            } else if !is_safe_docker_token(dk.image) {
+                errs.push("runtime.docker.image: must not start with '-' or contain whitespace/control characters")
+            }
+            if !dk.shm_size.is_empty() && !is_safe_docker_token(dk.shm_size) {
+                errs.push("runtime.docker.shm_size: must not start with '-' or contain whitespace/control characters")
             }
         }
     }
