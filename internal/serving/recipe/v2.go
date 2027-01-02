@@ -78,6 +78,9 @@ func normalizeV2(r *Recipe) {
 	if r == nil || r.Schema != 2 {
 		return
 	}
+	if r.Requires.DownloadGB == 0 && r.Model.DownloadGB > 0 {
+		r.Requires.DownloadGB = r.Model.DownloadGB
+	}
 	if r.Hardware != nil {
 		if len(r.Requires.Arch) == 0 && len(r.Hardware.Arch) > 0 {
 			r.Requires.Arch = append([]string(nil), r.Hardware.Arch...)

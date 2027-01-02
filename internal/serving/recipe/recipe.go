@@ -20,12 +20,13 @@ var Statuses = []string{"validated", "experimental", "reference"}
 
 // Model is the model a recipe serves.
 type Model struct {
-	Source     string `json:"source,omitempty"`
-	ServedName string `json:"served_name,omitempty"`
-	Revision   string `json:"revision,omitempty"`
-	HFRepo     string `json:"hf_repo,omitempty"`
-	Format     string `json:"format,omitempty"`
-	MaxSeqLen  int    `json:"max_seq_len,omitempty"`
+	Source     string  `json:"source,omitempty"`
+	ServedName string  `json:"served_name,omitempty"`
+	Revision   string  `json:"revision,omitempty"`
+	HFRepo     string  `json:"hf_repo,omitempty"`
+	Format     string  `json:"format,omitempty"`
+	MaxSeqLen  int     `json:"max_seq_len,omitempty"`
+	DownloadGB float64 `json:"download_gb,omitempty"`
 }
 
 // Requires is what a recipe needs from the host.
