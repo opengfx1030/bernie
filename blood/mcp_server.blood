@@ -193,7 +193,10 @@ priv fn tools_list_json() -> str {
     let topo_check_t: str = "{\"name\":\"topo_check\",\"description\":\"Run P2P readiness checklist.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"recipe\":{\"type\":\"string\",\"description\":\"Optional recipe id\"}}}}"
     let onboarding_t: str = "{\"name\":\"onboarding\",\"description\":\"Return ordered onboarding checklist and facts.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"mode\":{\"type\":\"string\",\"description\":\"host or container\"},\"recipe\":{\"type\":\"string\",\"description\":\"Optional recipe id\"}}}}"
     let run_findings_t: str = "{\"name\":\"run_findings\",\"description\":\"Scan a run log for known vLLM/ROCm failure signatures.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Run name\"}},\"required\":[\"name\"]}}"
-    "{\"tools\":[${hw},${topo},${doctor},${discover},${recipe_list},${recipe_plan},${ps_t},${power_t},${tuning_t},${bench_t},${qualify_t},${models_t},${setup_t},${fleet_t},${report_t},${prefs_t},${topo_check_t},${onboarding_t},${run_findings_t}]}"
+    let dash_status_t: str = "{\"name\":\"dash_status\",\"description\":\"Report background dashboard service status (bernie dash status).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
+    let bench_tools_t: str = "{\"name\":\"bench_tools\",\"description\":\"List external benchmark harnesses and availability (bernie bench tools).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
+    let bench_runs_t: str = "{\"name\":\"bench_runs\",\"description\":\"List stored external benchmark harness runs (bernie bench runs list).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
+    "{\"tools\":[${hw},${topo},${doctor},${discover},${recipe_list},${recipe_plan},${ps_t},${power_t},${tuning_t},${bench_t},${qualify_t},${models_t},${setup_t},${fleet_t},${report_t},${prefs_t},${topo_check_t},${onboarding_t},${run_findings_t},${dash_status_t},${bench_tools_t},${bench_runs_t}]}"
 }
 
 // --- Tool dispatch ---
@@ -250,17 +253,23 @@ priv fn dispatch_tool_call(
                 return rpc_error(id_raw, -32602, "unknown recipe: ${id}")
             }
             let gpus = bernie.machine.list_gpus(root)
+            let (hf_home, _hf_src) = bernie.models.resolve_hf_home()
+            let cached = bernie.models.read_cached_models(hf_home)
+            let (resolved_sets, auto_warns) = bernie.recipe.auto_resolve_sets(target, sets.view_of(), cached.view_of())
             let opts = bernie.recipe.PlanOptions {
                 mode: mode,
                 name: id.clone(),
                 variant: variant,
                 use_latest_tag: latest,
-                sets: sets,
+                sets: resolved_sets,
                 gpus: gpus.clone(),
                 has_gpu_data: !gpus.is_empty(),
             }
             match bernie.recipe.build_plan(target, opts) {
-                .Ok(plan) => tool_text_result(id_raw, std.json.encode(bernie.recipe.redact_plan(plan))),
+                .Ok(plan) => {
+                    for w in auto_warns { plan.warnings.push(w.clone()) }
+                    tool_text_result(id_raw, std.json.encode(bernie.recipe.redact_plan(plan)))
+                }
                 .Err(msg) => rpc_error(id_raw, -32602, msg),
             }
         },
@@ -339,6 +348,18 @@ priv fn dispatch_tool_call(
             }
             let doc = bernie.logdoc.scan_log_findings(name, raw_log)
             tool_text_result(id_raw, std.json.encode(doc))
+        },
+        "dash_status" => {
+            let st = bernie.dashsvc.get_status(false)
+            tool_text_result(id_raw, std.json.encode(st))
+        },
+        "bench_tools" => {
+            let tools = bernie.harness.list_tools()
+            tool_text_result(id_raw, std.json.encode(tools))
+        },
+        "bench_runs" => {
+            let runs = bernie.harness.list_runs()
+            tool_text_result(id_raw, std.json.encode(runs))
         },
         _ => rpc_error(id_raw, -32602, "unknown tool: ${tool_name}"),
     }

@@ -299,7 +299,7 @@ pub fn handle_http_request_bytes(
     token: str,
     root: str,
     is_loopback_bind: bool,
-) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let empty_ring = bernie.history.new_ring(0)
     handle_http_request_with_history(raw, web_dir, token, root, is_loopback_bind, empty_ring)
 }
@@ -312,7 +312,7 @@ pub fn handle_http_request_with_history(
     root: str,
     is_loopback_bind: bool,
     ring: bernie.history.HistoryRing,
-) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let .Some(req) = parse_http_request(raw) else {
         return str_to_bytes(format_http_response(400, "application/json; charset=utf-8", json_error("malformed HTTP request")))
     }
@@ -441,6 +441,16 @@ pub fn handle_http_request_with_history(
     if req.method != "GET" && req.method != "HEAD" {
         return str_to_bytes(format_http_response(405, "application/json; charset=utf-8", json_error("method not allowed")))
     }
+    if web_dir.trim().is_empty() {
+        let .Some((ct, body)) = bernie.webassets.get_asset(req.path) else {
+            return str_to_bytes(format_http_response(404, "application/json; charset=utf-8", json_error("not found")))
+        }
+        if req.method == "HEAD" {
+            let len: u64 = body.len()
+            return str_to_bytes("HTTP/1.1 200 OK\r\nContent-Type: ${ct}\r\nContent-Length: ${len}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n")
+        }
+        return format_http_response_bytes(200, ct, body.view_of())
+    }
     let .Some(file_path) = safe_static_path(web_dir, req.path) else {
         return str_to_bytes(format_http_response(400, "application/json; charset=utf-8", json_error("invalid path")))
     }
@@ -478,7 +488,7 @@ pub fn handle_http_request(
     token: str,
     root: str,
     is_loopback_bind: bool,
-) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let resp = handle_http_request_bytes(raw, web_dir, token, root, is_loopback_bind)
     std.text.from_utf8_lossy(resp.view_of())
 }
@@ -742,19 +752,121 @@ priv fn try_serve_chat_stream_live(
     true
 }
 
-/// Binds a TCP listener and serves dashboard HTTP/1.1 requests, `/api/events` SSE snapshots,
-/// live chunked `POST /api/chat`, loopback `/mcp`, and static assets from `web_dir`.
-/// Refuses to serve on a non-loopback address when `token` is empty.
-pub fn serve_dashboard(
-    listen: str,
-    web_dir: str,
+/// Options for `serve_dashboard_opts`.
+pub struct ServeOptions {
+    pub listen: str,
+    pub web_dir: str = "",
+    pub token: str = "",
+    pub root: str = "/",
+    pub version: str = "",
+    pub write_startup: bool = false,
+}
+
+/// Checks auth + CSRF for live async endpoints before enqueueing work.
+priv fn check_live_post_auth(req: HttpRequest, token: str, is_loopback_bind: bool) -> bool {
+    if token.is_empty() {
+        if !is_loopback_bind || req.host.is_empty() || !bernie.support.netx.is_loopback_hostport(req.host) {
+            return false
+        }
+    }
+    if !check_auth(token, req.authorization, "", req.cookie) {
+        return false
+    }
+    req.x_bernie == "1"
+}
+
+priv fn try_serve_async_bench_live(
+    conn: std.os.Fd,
+    raw: str,
     token: str,
-    root: str,
-) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    is_loopback_bind: bool,
+    job_tx: std.sync.Sink<BgBenchJob>,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let .Some(req) = parse_http_request(raw) else { return false }
+    if req.method != "POST" || (req.path != "/api/bench/run" && req.path != "/api/bench/ab" && req.path != "/api/harness/runs") {
+        return false
+    }
+    if !check_live_post_auth(req, token, is_loopback_bind) {
+        return false
+    }
+    let res = if req.path == "/api/bench/run" {
+        enqueue_bench_run_job(req.body)
+    } else if req.path == "/api/harness/runs" {
+        enqueue_harness_job(req.body)
+    } else {
+        enqueue_bench_ab_job(req.body)
+    }
+    match res {
+        .Ok((job_id, job)) => {
+            if job_tx.try_send(move job) is .Err(_) {
+                let kind = if req.path == "/api/bench/ab" { "ab" } else if req.path == "/api/harness/runs" { "harness" } else { "run" }
+                let _ = bernie.benchjobs.save_job(bernie.benchjobs.BenchJobDoc {
+                    id: job_id.clone(),
+                    kind,
+                    status: bernie.benchjobs.STATUS_FAILED,
+                    phase: "failed",
+                    done: 0,
+                    total: 0,
+                    error: "benchmark queue is full",
+                })
+                write_conn_response_bytes(conn, str_to_bytes(format_http_response(503, "application/json; charset=utf-8", json_error("benchmark queue is full"))))
+                return true
+            }
+            let body = "{\"id\":${std.json.encode(job_id)}}"
+            write_conn_response_bytes(conn, str_to_bytes(format_http_response(202, "application/json; charset=utf-8", body)))
+            true
+        }
+        .Err((code, msg)) => {
+            write_conn_response_bytes(conn, str_to_bytes(format_http_response(code, "application/json; charset=utf-8", json_error(msg))))
+            true
+        }
+    }
+}
+
+priv fn try_serve_history_live(
+    conn: std.os.Fd,
+    raw: str,
+    token: str,
+    is_loopback_bind: bool,
+    ring_shared: view std.sync.Shared<std.sync.Mutex<bernie.history.HistoryRing>>,
+) -> bool needs { std.sys.Clock, std.sys.Net } {
+    let .Some(req) = parse_http_request(raw) else { return false }
+    if req.method != "GET" || req.path != "/api/gpus/history" {
+        return false
+    }
+    if token.is_empty() {
+        if !is_loopback_bind || req.host.is_empty() || !bernie.support.netx.is_loopback_hostport(req.host) {
+            return false
+        }
+    }
+    if !check_auth(token, req.authorization, "", req.cookie) {
+        return false
+    }
+    let win = query_get(req.query, "window")
+    let now_ms = std.time.wall_ns() / 1_000_000
+    let rendered = std.sync.Shared.with_mutex(ring_shared) { mut r =>
+        bernie.history.render_window_json(r, now_ms, win)
+    }
+    match rendered {
+        .Ok(body) => write_conn_response_bytes(conn, str_to_bytes(format_http_response(200, "application/json; charset=utf-8", body))),
+        .Err(msg) => write_conn_response_bytes(conn, str_to_bytes(format_http_response(400, "application/json; charset=utf-8", json_error(msg)))),
+    }
+    true
+}
+
+/// Binds a TCP listener and serves dashboard HTTP/1.1 requests concurrently using a bounded
+/// worker pool, background telemetry ring ticker, live chunked `POST /api/chat`, async
+/// `POST /api/bench/run` & `/ab` queue, loopback `/mcp`, and embedded or disk static assets.
+pub fn serve_dashboard_opts(
+    opts: ServeOptions,
+) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let token = opts.token.clone()
+    let web_dir = opts.web_dir.clone()
+    let root = opts.root.clone()
     if !is_safe_token(token) {
         return .Err("invalid token characters")
     }
-    let eff_listen: str = if listen.trim().is_empty() { DEFAULT_LISTEN } else { listen.trim() }
+    let eff_listen: str = if opts.listen.trim().is_empty() { DEFAULT_LISTEN } else { opts.listen.trim() }
     let loopback: bool = bernie.support.netx.is_loopback_hostport(eff_listen)
     if !loopback && token.is_empty() {
         return .Err("refusing non-loopback listen without a token: ${eff_listen}")
@@ -769,47 +881,181 @@ pub fn serve_dashboard(
     )?
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Net.set_nonblocking(listener, true)?
-    let ring = bernie.history.new_ring(bernie.history.DEFAULT_CAPACITY)
+    if opts.write_startup {
+        if bernie.dashsvc.write_child_startup(eff_listen, opts.version) is .Err(e) {
+            std.sys.Stdio.eprintln("bernie dash: startup write warning: $e")
+        }
+    }
+    run_server_loop(listener, eff_listen, web_dir, token, root, loopback)
+    .Ok(())
+}
+
+priv fn run_server_loop(
+    listener: std.os.Fd,
+    eff_listen: str,
+    web_dir: str,
+    token: str,
+    root: str,
+    loopback: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Random, std.tasks.Tasks } {
+    let init_ring = bernie.history.new_ring(bernie.history.DEFAULT_CAPACITY)
     let init_gpus = bernie.machine.list_gpus(root)
     let init_samples = bernie.machine.telemetry(root, init_gpus.view_of())
-    bernie.history.record_sample(mut ring, std.time.wall_ns() / 1_000_000, init_samples.view_of())
+    bernie.history.record_sample(mut init_ring, std.time.wall_ns() / 1_000_000, init_samples.view_of())
+    let ring_shared = std.sync.Shared.new_mutex(move init_ring)
+    let conn_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(64)
+    let job_ch: std.sync.Channel<BgBenchJob> = std.sync.Channel.new(32)
+    let job_tx: std.sync.Sink<BgBenchJob> = job_ch.sink()
     std.sys.Stdio.eprintln("bernie dash: listening on http://${eff_listen}/")
-    loop {
-        let now_ms = std.time.wall_ns() / 1_000_000
-        if ring.last_ts_ms == 0 || now_ms >= ring.last_ts_ms + bernie.history.STEP_MS {
-            let samples = bernie.machine.telemetry(root, init_gpus.view_of())
-            bernie.history.record_sample(mut ring, now_ms, samples.view_of())
-        }
-        match (try std.sys.Net.accept_nonblocking(listener)) {
-            .Ok(conn) => {
-                match read_conn_request(conn) {
-                    .Ok(raw) => {
-                        if !try_serve_chat_stream_live(conn, raw, token, loopback) {
-                            let resp = handle_http_request_with_history(raw, web_dir, token, root, loopback, ring)
-                            write_conn_response_bytes(conn, resp)
-                        }
-                    },
-                    .Err(code, msg) => {
-                        let resp = str_to_bytes(format_http_response(code, "application/json; charset=utf-8", json_error(msg)))
-                        write_conn_response_bytes(conn, resp)
-                    },
-                    .Empty => (),
-                }
-                std.sys.Net.close_quiet(move conn)
-            },
-            .Err(_) => {
+
+    let stop_flag = std.sync.Shared.new_mutex<bool>(false)
+    scope(max_concurrency = 32) {
+        let ticker = fork {
+            let tick_ring = ring_shared.share()
+            let tick_stop = stop_flag.share()
+            let tick_gpus = init_gpus.clone()
+            let tick_root = root.clone()
+            defer std.sync.Shared.release_mutex(move tick_ring)
+            defer std.sync.Shared.release_mutex(move tick_stop)
+            loop {
                 let cancelled = false
                 try {
-                    std.tasks.sleep(std.time.millis(10))?
+                    std.tasks.sleep(std.time.millis(bernie.history.STEP_MS))?
                 } catch {
                     std.tasks.Cancelled { .. } => { cancelled = true }
                 }
-                if cancelled {
+                let stopped = std.sync.Shared.with_mutex(tick_stop) { mut s => s }
+                if cancelled || stopped {
                     break
                 }
-            },
+                let now_ms = std.time.wall_ns() / 1_000_000
+                let samples = bernie.machine.telemetry(tick_root, tick_gpus.view_of())
+                std.sync.Shared.with_mutex(tick_ring) { mut r =>
+                    bernie.history.record_sample(mut r, now_ms, samples.view_of())
+                }
+                continue
+            }
         }
+
+        let job_worker = fork {
+            loop {
+                let job = try {
+                    job_ch.recv()?
+                } catch {
+                    std.sync.ChannelClosed {} => break,
+                }
+                run_bg_bench_job(job)
+                continue
+            }
+        }
+
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..8 {
+            let w = fork {
+                let w_tx = job_tx.share()
+                let w_ring = ring_shared.share()
+                let w_web = web_dir.clone()
+                let w_tok = token.clone()
+                let w_root = root.clone()
+                defer std.sync.Sink.release(move w_tx)
+                defer std.sync.Shared.release_mutex(move w_ring)
+                loop {
+                    let conn: std.os.Fd = try {
+                        conn_ch.recv()?
+                    } catch {
+                        std.sync.ChannelClosed {} => break,
+                    }
+                    match read_conn_request(conn) {
+                        .Ok(raw) => {
+                            if !try_serve_chat_stream_live(conn, raw, w_tok, loopback)
+                                && !try_serve_async_bench_live(conn, raw, w_tok, loopback, w_tx)
+                                && !try_serve_history_live(conn, raw, w_tok, loopback, w_ring) {
+                                let resp = handle_http_request_bytes(raw, w_web, w_tok, w_root, loopback)
+                                write_conn_response_bytes(conn, resp)
+                            }
+                        },
+                        .Err(code, msg) => {
+                            let resp = str_to_bytes(format_http_response(code, "application/json; charset=utf-8", json_error(msg)))
+                            write_conn_response_bytes(conn, resp)
+                        },
+                        .Empty => (),
+                    }
+                    std.sys.Net.close_quiet(move conn)
+                    continue
+                }
+            }
+            workers.push_linear(move w)
+        }
+        loop {
+            match (try std.sys.Net.accept_nonblocking(listener)) {
+                .Ok(conn) => {
+                    match conn_ch.try_send(move conn) {
+                        .Ok(()) => (),
+                        .Err(std.sync.SendError.Full { item }) => {
+                            write_conn_response_bytes(item, str_to_bytes(format_http_response(503, "application/json; charset=utf-8", json_error("server busy"))))
+                            std.sys.Net.close_quiet(move item)
+                        }
+                        .Err(std.sync.SendError.Closed { item }) => {
+                            std.sys.Net.close_quiet(move item)
+                            break
+                        }
+                    }
+                },
+                .Err(_) => {
+                    let cancelled = false
+                    try {
+                        std.tasks.sleep(std.time.millis(10))?
+                    } catch {
+                        std.tasks.Cancelled { .. } => { cancelled = true }
+                    }
+                    if cancelled {
+                        break
+                    }
+                },
+            }
+            continue
+        }
+        std.sync.Shared.with_mutex(stop_flag) { mut s => { s = true } }
+        conn_ch.close()
+        job_ch.close()
+        loop {
+            let w = try { workers.pop_linear()? } catch { std.NotFound {} => break }
+            let _ = w.join_ok()
+            continue
+        }
+        std.Vec.drain_with(move workers) { move w => { let _ = w.join_ok() } }
+        let _ = ticker.join_ok()
+        let _ = job_worker.join_ok()
+    }
+    std.sync.Sink.release(move job_tx)
+    std.sync.Shared.release_mutex(move stop_flag)
+    conn_ch.close()
+    drain_conn_channel(move conn_ch)
+    std.sync.Channel.release(move job_ch)
+    std.sync.Shared.release_mutex(move ring_shared)
+}
+
+priv fn drain_conn_channel(move ch: std.sync.Channel<std.os.Fd>) needs { std.sys.Net } {
+    let leftover = std.sync.Channel.into_vec(move ch)
+    loop {
+        let .Ok(c) = (try leftover.pop_linear()) else { break }
+        std.sys.Net.close_quiet(move c)
         continue
     }
-    .Ok(())
+    std.Vec.drain_with(move leftover) { move c => { let _ = std.os.into_raw(move c) } }
+}
+
+/// Convenience wrapper around `serve_dashboard_opts` for foreground callers.
+pub fn serve_dashboard(
+    listen: str,
+    web_dir: str,
+    token: str,
+    root: str,
+) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    serve_dashboard_opts(ServeOptions {
+        listen: listen.clone(),
+        web_dir: web_dir.clone(),
+        token: token.clone(),
+        root: root.clone(),
+    })?
 }

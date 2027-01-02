@@ -24,14 +24,13 @@ pub fn is_loopback(url: str) -> bool {
             }
         }
         let auth = rest[0..end]
-        // Strip optional userinfo@.
-        let at_idx = try { std.text.rfind(auth, "@")? } catch { NotFound {} => auth.len() }
-        let hostport = if at_idx < auth.len() {
-            auth[at_idx + 1..auth.len()]
-        } else {
-            auth
+        for i in 0..auth.len() {
+            let b = auth.byte(i)
+            if b == '@' || b == '\\' {
+                return false
+            }
         }
-        return is_loopback_hostport(hostport)
+        return is_loopback_hostport(auth)
     }
     is_loopback_hostport(target)
 }

@@ -30,6 +30,11 @@ fi
 
 fail=0
 
+# 0. Verify embedded dashboard web assets are up to date.
+if command -v python3 >/dev/null 2>&1; then
+  python3 "$repo_root/scripts/gen-blood-web-assets.py" --check || fail=1
+fi
+
 # 1. Static hygiene and security checks on non-test Blood sources.
 for f in "$blood_dir"/*.blood; do
   base="$(basename "$f")"

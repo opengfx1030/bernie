@@ -399,7 +399,7 @@ test "resolve_extends merges multi-level, multi-parent, preserves gpus, deletes 
     assert (ch.args.lookup_str("right-arg") ?? "") == "r"
     assert !ch.args.contains_str("drop-arg")
     assert (ch.env.lookup_str("KEEP_ENV") ?? "") == "1"
-    assert (ch.env.lookup_str("DROP_ENV") ?? "") == bernie.recipe.NULL_SENTINEL
+    assert !ch.env.contains_str("DROP_ENV")
 
     let missing_yaml = "schema: 2\nid: missing-ext\nname: M\nstatus: reference\nextends: [_nope]\nmodel:\n  source: org/m\nhardware:\n  arch: [gfx1030]\n"
     let .Ok(mr) = bernie.recipe.parse_v2_yaml("missing.recipe.yaml", missing_yaml) else {
@@ -560,4 +560,44 @@ test "redact_plan rejects fake placeholder bypass and validate_recipe rejects fl
     bad_plan.env.insert("HF_TOKEN", "$${a}hf_real_secret_1234567890123456}")
     let safe = bernie.recipe.redact_plan(bad_plan)
     assert (safe.env.lookup_str("HF_TOKEN") ?? "") == "<redacted>"
+}
+
+test "extends null sentinel removes inherited env and auto_resolve_sets finds cached model" {
+    let base = bernie.recipe.empty_recipe("base")
+    base.fragment = true
+    base.env.insert("DROP_ME", "1")
+    base.env.insert("KEEP_ME", "yes")
+    base.args.insert("port", "8000")
+
+    let mid = bernie.recipe.empty_recipe("mid")
+    mid.fragment = true
+    mid.extends.push("base")
+    mid.env.insert("DROP_ME", bernie.recipe.NULL_SENTINEL.clone())
+
+    let leaf = bernie.recipe.empty_recipe("leaf")
+    leaf.extends.push("mid")
+    leaf.model.source = "$${MODEL}"
+    leaf.model.hf_repo = "org/demo-model"
+    leaf.inputs.insert("MODEL", bernie.recipe.InputSpec { required: true })
+    leaf.runtime.bare = .Some(bernie.recipe.BareRuntime { command: ["radiance"] })
+
+    let (resolved, errs) = bernie.recipe.resolve_extends([base, mid, leaf])
+    assert errs.len() == 0
+    let .Some(r_leaf) = bernie.recipe.find_recipe(resolved.view_of(), "leaf") else {
+        assert false
+        return
+    }
+    assert !r_leaf.env.contains_str("DROP_ME")
+    assert (r_leaf.env.lookup_str("KEEP_ME") ?? "") == "yes"
+
+    let cached: Vec<bernie.models.CachedModel> = [bernie.models.CachedModel {
+        repo: "org/demo-model",
+        snapshot_sha: "deadbeef1234",
+        hub_cache: "/data/hf",
+    }]
+    let (sets, warns) = bernie.recipe.auto_resolve_sets(r_leaf, [], cached.view_of())
+    assert sets.len() == 1
+    assert sets[0] == "MODEL=/data/hf/hub/models--org--demo-model/snapshots/deadbeef1234"
+    assert warns.len() == 1
+    assert warns[0].contains("auto-resolved MODEL")
 }

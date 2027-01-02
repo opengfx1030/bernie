@@ -1191,8 +1191,13 @@ priv fn merge_recipe(base: Recipe, overlay: Recipe) -> Recipe {
     let eks = overlay.env.keys()
     for i in 0..eks.len() {
         let k = eks[i]
-        if overlay.env.get_view_str(k) is .Some(v) {
-            out.env.insert(k.clone(), v.to_owned())
+        if overlay.env.get_view_str(k) is .Some(rv) {
+            let v = rv.to_owned()
+            if v == NULL_SENTINEL {
+                let _ = out.env.remove(k)
+            } else {
+                out.env.insert(k.clone(), v)
+            }
         }
     }
     let aks = overlay.args.keys()

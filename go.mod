@@ -2,7 +2,7 @@ module github.com/opengfx1030/bernie
 
 go 1.26
 
-toolchain go1.26.11
+toolchain go1.26.12
 
 require (
 	github.com/google/jsonschema-go v0.4.4

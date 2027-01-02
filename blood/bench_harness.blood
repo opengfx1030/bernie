@@ -1,0 +1,920 @@
+/// External LLM benchmark harness registry, availability probes, runner, store, and comparison.
+/// Mirrors Go `internal/serving/bench/harness/`.
+namespace bernie.harness
+
+pub const STATUS_RUNNING: str = "running"
+pub const STATUS_DONE: str = "done"
+pub const STATUS_FAILED: str = "failed"
+pub const STATUS_CANCELLED: str = "cancelled"
+
+priv const NOISE_BAND_PCT: f64 = 2.0
+
+/// Describes an external benchmark harness bernie can probe and launch.
+@derive(std.Json)
+pub struct Tool {
+    pub id: str,
+    pub name: str = "",
+    pub kind: str = "speed",
+    pub description: str = "",
+    pub command: Vec<str> = [],
+    pub quick_args: Vec<str> = [],
+    pub fallback_cmd: Vec<str> = [],
+    pub output_mode: str = "file",
+    pub fallback_output_mode: str = "",
+    pub install_hint: str = "",
+    pub parser: str = "generic",
+    pub available: bool = false,
+    pub resolved_bin: str = "",
+    pub source: str = "builtin",
+    pub resolved_cmd: Vec<str> = [],
+    pub resolved_out: str = "",
+}
+
+/// One normalized metric row extracted from a harness result file.
+@derive(std.Json)
+pub struct MetricRow {
+    pub group: str,
+    pub decode_tok_s: Option<f64> = .None,
+    pub agg_tok_s: Option<f64> = .None,
+    pub prefill_tok_s: Option<f64> = .None,
+    pub ttft_ms: Option<f64> = .None,
+    pub accept_pct: Option<f64> = .None,
+}
+
+/// Summary extracted from a harness output JSON.
+@derive(std.Json)
+pub struct Summary {
+    pub headline: str = "",
+    pub decode_c1_tok_s: Option<f64> = .None,
+    pub peak_agg_tok_s: Option<f64> = .None,
+    pub prefill_max_tok_s: Option<f64> = .None,
+    pub ttft_p50_ms: Option<f64> = .None,
+    pub spec_accept_pct: Option<f64> = .None,
+    pub accuracy_pct: Option<f64> = .None,
+    pub rows: Vec<MetricRow> = [],
+}
+
+/// Launch options for one harness run.
+pub struct RunOptions {
+    pub tool: str,
+    pub url: str = "",
+    pub model: str = "",
+    pub engine: str = "",
+    pub tag: str = "",
+    pub quick: bool = false,
+    pub extra_args: Vec<str> = [],
+}
+
+/// Persisted `<state>/bench/runs/<id>/run.json`.
+@derive(std.Json)
+pub struct RunRecord {
+    pub id: str,
+    pub tool: str,
+    pub tool_name: str = "",
+    pub kind: str = "",
+    pub status: str = "running",
+    pub started_at: str = "",
+    pub finished_at: str = "",
+    pub duration_s: f64 = 0.0,
+    pub url: str = "",
+    pub model: str = "",
+    pub engine: str = "",
+    pub tag: str = "",
+    pub command: Vec<str> = [],
+    pub exit_code: i64 = 0,
+    pub error: str = "",
+    pub log_file: str = "",
+    pub result_file: str = "",
+    pub summary: Option<Summary> = .None,
+}
+
+/// Reference to one side of a harness comparison.
+@derive(std.Json)
+pub struct RunRef {
+    pub id: str,
+    pub tool: str,
+    pub tool_name: str = "",
+    pub model: str = "",
+    pub engine: str = "",
+    pub tag: str = "",
+    pub started_at: str = "",
+    pub headline: str = "",
+}
+
+/// Delta between base and candidate for one metric.
+@derive(std.Json)
+pub struct MetricDelta {
+    pub metric: str = "",
+    pub label: str = "",
+    pub unit: str = "",
+    pub higher_is_better: bool = true,
+    pub base: Option<f64> = .None,
+    pub cand: Option<f64> = .None,
+    pub delta: Option<f64> = .None,
+    pub pct_change: Option<f64> = .None,
+    pub verdict: str = "na",
+}
+
+/// Row-level alignment across two harness runs.
+@derive(std.Json)
+pub struct RowComparison {
+    pub group: str,
+    pub decode: Option<MetricDelta> = .None,
+    pub agg: Option<MetricDelta> = .None,
+    pub prefill: Option<MetricDelta> = .None,
+    pub ttft: Option<MetricDelta> = .None,
+    pub accept: Option<MetricDelta> = .None,
+}
+
+/// Normalized diff between a base and candidate harness run.
+@derive(std.Json)
+pub struct Comparison {
+    pub base: RunRef,
+    pub cand: RunRef,
+    pub same_tool: bool = false,
+    pub warnings: Vec<str> = [],
+    pub headlines: Vec<MetricDelta> = [],
+    pub rows: Vec<RowComparison> = [],
+}
+
+/// Returns `<config>/harnesses`.
+pub fn config_dir() -> str needs { std.sys.Env } {
+    std.path.join(bernie.support.paths.config_dir(), "harnesses")
+}
+
+/// Returns `<state>/bench/runs`.
+pub fn runs_dir() -> str needs { std.sys.Env } {
+    std.path.join(std.path.join(bernie.support.paths.state_dir(), "bench"), "runs")
+}
+
+/// Validates a harness run ID against path traversal and control bytes.
+pub fn safe_run_id(id: str) -> bool {
+    if id.is_empty() || id == "." || id == ".." || id.trim() != id || id.len() > 128 {
+        return false
+    }
+    if id.contains("/") || id.contains("\\") || id.contains("..") {
+        return false
+    }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if b <= 31 || b == 127 {
+            return false
+        }
+    }
+    true
+}
+
+fn builtin_tools() -> Vec<Tool> {
+    [
+        Tool {
+            id: "betterbench",
+            name: "BetterBench",
+            kind: "speed",
+            description: "8-category single-stream decode, c=1..8 concurrency and 2K..64K cold prefill (L80 / GGZ14).",
+            command: ["L80", "betterbench", "--endpoint", "{url}", "--model", "{model}", "--out", "{out}", "--dry-run"],
+            quick_args: ["--quick"],
+            fallback_cmd: ["betterbench", "--endpoint", "{url}", "--model", "{model}", "--out", "{out}"],
+            output_mode: "file",
+            install_hint: "Install L80 or GGZ14/BetterBench (https://github.com/GGZ14/BetterBench)",
+            parser: "betterbench",
+            source: "builtin",
+        },
+        Tool {
+            id: "lil-bench",
+            name: "LIL Bench",
+            kind: "speed",
+            description: "Sustained concurrency x context throughput matrix and cold prefill (local-inference-lab).",
+            command: ["lil-bench", "run", "--profile", "standard", "--url", "{url}", "--no-upload", "--output", "{out}"],
+            quick_args: ["--profile", "quick"],
+            fallback_cmd: ["python3", "-m", "lil_bench", "run", "--profile", "standard", "--url", "{url}", "--no-upload", "--output", "{out}"],
+            output_mode: "file",
+            install_hint: "pip install git+https://github.com/local-inference-lab/llm-inference-bench",
+            parser: "lil-bench",
+            source: "builtin",
+        },
+        Tool {
+            id: "specbench",
+            name: "SpecBench",
+            kind: "spec",
+            description: "Coding, LiveCodeBench and knowledge-work speculative decoding suites (merveenoyan/specbench).",
+            command: ["specbench", "--url", "{url}", "--model", "{model}", "--out", "{out}"],
+            fallback_cmd: ["python3", "-m", "speculation_benchmark", "--url", "{url}", "--model", "{model}", "--out", "{out}"],
+            output_mode: "file",
+            install_hint: "Install merveenoyan/specbench or override in ~/.config/bernie/harnesses/specbench.yaml",
+            parser: "specbench",
+            source: "builtin",
+        },
+        Tool {
+            id: "broodbench",
+            name: "BroodBench",
+            kind: "quality",
+            description: "Technical-workflow quality evaluation (external broodbench or built-in bernie bench eval).",
+            command: ["broodbench", "--url", "{url}", "--model", "{model}", "--out", "{out}"],
+            fallback_cmd: ["bernie", "bench", "eval", "--url", "{url}", "--model", "{model}", "--json"],
+            output_mode: "file",
+            fallback_output_mode: "stdout",
+            install_hint: "Install broodbench or keep bernie on PATH for the built-in eval suite",
+            parser: "broodbench",
+            source: "builtin",
+        },
+        Tool {
+            id: "qualitybench",
+            name: "QualityBench",
+            kind: "quality",
+            description: "Paired quality evaluation via L80 qualitybench.",
+            command: ["L80", "qualitybench", "--endpoint", "{url}", "--model", "{model}", "--out", "{out}", "--no-publish", "--yes"],
+            quick_args: ["--quick"],
+            output_mode: "file",
+            install_hint: "Install L80 (https://launch80.com)",
+            parser: "qualitybench",
+            source: "builtin",
+        },
+    ]
+}
+
+priv fn y_get(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> Option<yaml.NodeId> {
+    let .Some(raw) = doc.get(map_id, key) else { return .None }
+    doc.resolve(raw)
+}
+
+priv fn y_str(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> str {
+    let .Some(id) = y_get(doc, map_id, key) else { return "" }
+    match doc.as_str(id) {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+}
+
+priv fn y_str_seq(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(id) = y_get(doc, map_id, key) else { return out }
+    if doc.kind(id) != .Seq { return out }
+    let cur = doc.first_child(id)
+    while cur is .Some(c_id) {
+        if doc.resolve(c_id) is .Some(rc) {
+            if doc.as_str(rc) is .Some(s) {
+                out.push(s.clone())
+            }
+        }
+        cur = doc.next_child(id, c_id)
+    }
+    out
+}
+
+priv fn parse_user_tool_yaml(text: str) -> Option<Tool> {
+    let raw_bytes = std.bytes.of_str(text)
+    let doc = yaml.Doc.parse(raw_bytes.view_of()) catch { _ => return .None }
+    let .Some(root) = doc.root_id() else { return .None }
+    let .Some(r_id) = doc.resolve(root) else { return .None }
+    let id = y_str(doc, r_id, "id").trim().clone()
+    let cmd = y_str_seq(doc, r_id, "command")
+    if id.is_empty() || cmd.len() == 0 {
+        return .None
+    }
+    let name = y_str(doc, r_id, "name").trim().clone()
+    let kind = y_str(doc, r_id, "kind").trim().clone()
+    let out_mode = y_str(doc, r_id, "output_mode").trim().clone()
+    let parser = y_str(doc, r_id, "parser").trim().clone()
+    .Some(Tool {
+        id: id.clone(),
+        name: if name.is_empty() { id } else { name },
+        kind: if kind.is_empty() { "speed" } else { kind },
+        description: y_str(doc, r_id, "description"),
+        command: cmd,
+        quick_args: y_str_seq(doc, r_id, "quick_args"),
+        fallback_cmd: y_str_seq(doc, r_id, "fallback_cmd"),
+        output_mode: if out_mode.is_empty() { "file" } else { out_mode },
+        fallback_output_mode: y_str(doc, r_id, "fallback_output_mode"),
+        install_hint: y_str(doc, r_id, "install_hint"),
+        parser: if parser.is_empty() { "generic" } else { parser },
+        source: "user",
+    })
+}
+
+priv fn load_user_tools_dir(dir: str) -> Vec<Tool> needs { std.sys.Fs } {
+    let out: Vec<Tool> = []
+    let entries = std.sys.Fs.list(dir) catch { _ => return out }
+    let files: Vec<str> = []
+    for e in entries {
+        if e.name.ends_with(".yaml") || e.name.ends_with(".yml") {
+            files.push(std.path.join(dir, e.name))
+        }
+    }
+    files.sort()
+    for i in 0..files.len() {
+        let text = std.sys.Fs.read_text(files[i]) catch { _ => continue }
+        if parse_user_tool_yaml(text) is .Some(t) {
+            out.push(t)
+        }
+    }
+    out
+}
+
+priv fn which_bin(name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if name.is_empty() {
+        return ""
+    }
+    if name.starts_with("/") {
+        let st = std.sys.Fs.stat(name) catch { _ => return "" }
+        return if st.kind == .File { name.clone() } else { "" }
+    }
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    let parts = path_env.split(":")
+    for i in 0..parts.len() {
+        let dir = parts[i].trim()
+        if dir.is_empty() { continue }
+        let cand = std.path.join(dir, name)
+        let st = std.sys.Fs.stat(cand) catch { _ => continue }
+        if st.kind == .File {
+            return cand
+        }
+    }
+    ""
+}
+
+priv fn probe_python_module(mod_name: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let py = which_bin("python3")
+    if py.is_empty() {
+        return false
+    }
+    let argv: Vec<str> = [
+        py,
+        "-c",
+        "import importlib.util,sys; sys.exit(0 if importlib.util.find_spec(sys.argv[1]) else 1)",
+        mod_name.clone(),
+    ]
+    match bernie.runner.run_command_vec(argv.view_of(), 2_000_000_000) {
+        .Ok(o) => !o.timed_out && bernie.runner.exit_ok(o.status),
+        .Err(_) => false,
+    }
+}
+
+priv fn resolve_cmd(cmd: [str]) -> (str, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if cmd.len() == 0 {
+        return ("", false)
+    }
+    let bin = cmd[0]
+    let resolved = which_bin(bin)
+    if resolved.is_empty() {
+        return ("", false)
+    }
+    if cmd.len() >= 3 && cmd[1] == "-m" && (bin == "python3" || bin == "python") {
+        if !probe_python_module(cmd[2]) {
+            return ("", false)
+        }
+        return ("$resolved -m ${cmd[2]}", true)
+    }
+    (resolved, true)
+}
+
+priv fn clone_vec_str(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() { out.push(xs[i].clone()) }
+    out
+}
+
+priv fn detect_tool(mut t: Tool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let (res1, ok1) = resolve_cmd(t.command.view_of())
+    if ok1 {
+        t.available = true
+        t.resolved_bin = res1
+        t.resolved_cmd = clone_vec_str(t.command.view_of())
+        t.resolved_out = if t.output_mode.is_empty() { "file" } else { t.output_mode.clone() }
+        return
+    }
+    let (res2, ok2) = resolve_cmd(t.fallback_cmd.view_of())
+    if ok2 {
+        t.available = true
+        t.resolved_bin = res2
+        t.resolved_cmd = clone_vec_str(t.fallback_cmd.view_of())
+        if !t.fallback_output_mode.is_empty() {
+            t.resolved_out = t.fallback_output_mode.clone()
+        } else if !t.output_mode.is_empty() {
+            t.resolved_out = t.output_mode.clone()
+        } else {
+            t.resolved_out = "file"
+        }
+    }
+}
+
+priv fn clone_tool(t: Tool) -> Tool {
+    Tool {
+        id: t.id.clone(),
+        name: t.name.clone(),
+        kind: t.kind.clone(),
+        description: t.description.clone(),
+        command: clone_vec_str(t.command.view_of()),
+        quick_args: clone_vec_str(t.quick_args.view_of()),
+        fallback_cmd: clone_vec_str(t.fallback_cmd.view_of()),
+        output_mode: t.output_mode.clone(),
+        fallback_output_mode: t.fallback_output_mode.clone(),
+        install_hint: t.install_hint.clone(),
+        parser: t.parser.clone(),
+        available: t.available,
+        resolved_bin: t.resolved_bin.clone(),
+        source: t.source.clone(),
+        resolved_cmd: clone_vec_str(t.resolved_cmd.view_of()),
+        resolved_out: t.resolved_out.clone(),
+    }
+}
+
+/// Lists built-in and user-configured harnesses with live availability probing.
+pub fn list_tools() -> Vec<Tool> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let merged: Map<str, Tool> = Map.new()
+    let order: Vec<str> = []
+    let builtins = builtin_tools()
+    for i in 0..builtins.len() {
+        let b = builtins[i]
+        order.push(b.id.clone())
+        merged.insert(b.id.clone(), clone_tool(b))
+    }
+    let users = load_user_tools_dir(config_dir())
+    for i in 0..users.len() {
+        let u = users[i]
+        if !merged.contains_str(u.id) {
+            order.push(u.id.clone())
+        }
+        merged.insert(u.id.clone(), clone_tool(u))
+    }
+    let out: Vec<Tool> = []
+    for i in 0..order.len() {
+        let id = order[i]
+        if merged.get_view_str(id) is .Some(tv) {
+            let t = Tool {
+                id: tv.id.clone(),
+                name: tv.name.clone(),
+                kind: tv.kind.clone(),
+                description: tv.description.clone(),
+                command: clone_vec_str(tv.command.view_of()),
+                quick_args: clone_vec_str(tv.quick_args.view_of()),
+                fallback_cmd: clone_vec_str(tv.fallback_cmd.view_of()),
+                output_mode: tv.output_mode.clone(),
+                fallback_output_mode: tv.fallback_output_mode.clone(),
+                install_hint: tv.install_hint.clone(),
+                parser: tv.parser.clone(),
+                source: tv.source.clone(),
+            }
+            detect_tool(mut t)
+            out.push(t)
+        }
+    }
+    out
+}
+
+/// Finds a harness tool by ID with availability resolved.
+pub fn get_tool(id: str) -> Result<Tool, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let tools = list_tools()
+    for i in 0..tools.len() {
+        if tools[i].id == id {
+            return .Ok(clone_tool(tools[i]))
+        }
+    }
+    .Err("unknown benchmark harness '$id' (run: bernie bench tools)")
+}
+
+priv fn replace_placeholders(arg: str, url: str, model: str, out_file: str, tag: str) -> str {
+    arg.replace("{url}", url).replace("{model}", model).replace("{out}", out_file).replace("{tag}", tag)
+}
+
+/// Expands `{url}`, `{model}`, `{out}`, and `{tag}` in a tool's resolved command template.
+pub fn build_command(t: Tool, o: RunOptions, out_file: str) -> Result<Vec<str>, str> {
+    let tmpl = if t.resolved_cmd.len() > 0 { t.resolved_cmd.view_of() } else { t.command.view_of() }
+    if tmpl.len() == 0 {
+        return .Err("harness '${t.id}' has no command")
+    }
+    let out: Vec<str> = []
+    for i in 0..tmpl.len() {
+        out.push(replace_placeholders(tmpl[i], o.url, o.model, out_file, o.tag))
+    }
+    if o.quick {
+        for i in 0..t.quick_args.len() {
+            out.push(replace_placeholders(t.quick_args[i], o.url, o.model, out_file, o.tag))
+        }
+    }
+    for i in 0..o.extra_args.len() {
+        out.push(o.extra_args[i].clone())
+    }
+    .Ok(out)
+}
+
+priv fn new_run_id(tool: str) -> str needs { std.sys.Clock, std.sys.Random } {
+    let safe: str = ""
+    let lower = std.text.ascii_lower_str(tool)
+    for i in 0..lower.len() {
+        let b = lower.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '-' {
+            let s = lower[i..i + 1]
+            safe.push(s)
+        } else {
+            safe.push("-")
+        }
+    }
+    if safe.is_empty() { safe = "run" }
+    let ts = std.time.wall_ns() / 1_000_000_000
+    let rand_hex = match (try std.sys.Random.bytes(3)) {
+        .Ok(bs) => std.enc.hex_str(bs.view_of()),
+        .Err(_) => "000000",
+    }
+    "$safe-$ts-$rand_hex"
+}
+
+priv fn is_finite(v: f64) -> bool {
+    !v.is_nan() && !v.is_infinite()
+}
+
+priv fn opt_f64_json(cur: std.json.Cursor, key: str) -> Option<f64> {
+    let v = try { cur.opt_f64(key)? } catch { std.json.Bad { .. } => .None }
+    match v {
+        .Some(x) => if is_finite(x) { .Some(x) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn build_headline(s: Summary) -> str {
+    let parts: Vec<str> = []
+    if s.decode_c1_tok_s is .Some(v) { parts.push("$v tok/s c=1") }
+    if s.peak_agg_tok_s is .Some(v) { parts.push("$v tok/s peak agg") }
+    if s.prefill_max_tok_s is .Some(v) { parts.push("$v tok/s prefill") }
+    if s.spec_accept_pct is .Some(v) { parts.push("$v% accept") }
+    if s.accuracy_pct is .Some(v) { parts.push("$v% accuracy") }
+    std.text.join(parts, " | ")
+}
+
+priv fn first_opt_f64(a: Option<f64>, b: Option<f64>, c: Option<f64>) -> Option<f64> {
+    if a.is_some() { return a }
+    if b.is_some() { return b }
+    c
+}
+
+/// Parses a harness JSON result payload into a normalized `Summary`.
+pub fn parse_result_json(parser: str, raw: str) -> Option<Summary> {
+    let trimmed = raw.trim()
+    if !trimmed.starts_with("{") {
+        return .None
+    }
+    let bs = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bs.view_of())
+    let s = Summary {}
+    s.decode_c1_tok_s = first_opt_f64(
+        opt_f64_json(cur, "decode_c1_tok_s"),
+        opt_f64_json(cur, "decode_tok_s"),
+        opt_f64_json(cur, "tok_s"),
+    )
+    s.peak_agg_tok_s = first_opt_f64(
+        opt_f64_json(cur, "peak_agg_tok_s"),
+        opt_f64_json(cur, "agg_tok_s"),
+        .None,
+    )
+    s.prefill_max_tok_s = first_opt_f64(
+        opt_f64_json(cur, "prefill_max_tok_s"),
+        opt_f64_json(cur, "prefill_tok_s"),
+        .None,
+    )
+    s.ttft_p50_ms = first_opt_f64(
+        opt_f64_json(cur, "ttft_p50_ms"),
+        opt_f64_json(cur, "ttft_ms"),
+        .None,
+    )
+    s.spec_accept_pct = first_opt_f64(
+        opt_f64_json(cur, "spec_accept_pct"),
+        opt_f64_json(cur, "accept_pct"),
+        .None,
+    )
+    s.accuracy_pct = first_opt_f64(
+        opt_f64_json(cur, "accuracy_pct"),
+        opt_f64_json(cur, "score_pct"),
+        .None,
+    )
+    if parser == "broodbench" && s.accuracy_pct.is_none() {
+        s.accuracy_pct = opt_f64_json(cur, "pass_rate_pct")
+    }
+    s.headline = build_headline(s)
+    if s.headline.is_empty() { .None } else { .Some(s) }
+}
+
+priv fn save_record_in(base: str, r: RunRecord) -> Result<(), str> needs { std.sys.Fs } {
+    if !safe_run_id(r.id) {
+        return .Err("invalid run id '${r.id}'")
+    }
+    let dir = std.path.join(base, r.id)
+    bernie.support.paths.ensure_dir(dir) catch {
+        e => return .Err("create run dir '$dir': ${std.text.show(e)}"),
+    }
+    let path = std.path.join(dir, "run.json")
+    let payload = "${std.json.encode_pretty(r)}\n"
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(payload).view_of()) catch {
+        e => return .Err("write '$path': ${std.text.show(e)}"),
+    }
+    .Ok(())
+}
+
+/// Lists stored harness runs under `base`, newest first.
+pub fn list_runs_in(base: str) -> Vec<RunRecord> needs { std.sys.Fs } {
+    let out: Vec<RunRecord> = []
+    let entries = std.sys.Fs.list(base) catch { _ => return out }
+    for e in entries {
+        if !safe_run_id(e.name) { continue }
+        let p = std.path.join(std.path.join(base, e.name), "run.json")
+        let text = std.sys.Fs.read_text(p) catch { _ => continue }
+        if (try std.json.decode<RunRecord>(text)) is .Ok(r) {
+            out.push(r)
+        }
+    }
+    out.sort_by { a, b =>
+        std.text.cmp(b.started_at, a.started_at).then(std.text.cmp(b.id, a.id))
+    }
+    out
+}
+
+/// Lists stored harness runs under `<state>/bench/runs`, newest first.
+pub fn list_runs() -> Vec<RunRecord> needs { std.sys.Env, std.sys.Fs } {
+    list_runs_in(runs_dir())
+}
+
+priv fn resolve_run_id_in(base: str, id: str) -> Result<str, str> needs { std.sys.Fs } {
+    if !safe_run_id(id) {
+        return .Err("invalid run id '$id'")
+    }
+    let exact = std.path.join(std.path.join(base, id), "run.json")
+    if (std.sys.Fs.exists(exact) catch { _ => false }) {
+        return .Ok(id.clone())
+    }
+    let runs = list_runs_in(base)
+    let matches: Vec<str> = []
+    for i in 0..runs.len() {
+        if runs[i].id.starts_with(id) {
+            matches.push(runs[i].id.clone())
+        }
+    }
+    if matches.len() == 1 {
+        return .Ok(matches[0].clone())
+    }
+    if matches.len() > 1 {
+        return .Err("run id prefix '$id' matches ${matches.len()} runs")
+    }
+    .Err("no stored harness run with that id")
+}
+
+/// Loads one stored harness run by exact ID or unique prefix.
+pub fn get_run_in(base: str, id: str) -> Result<RunRecord, str> needs { std.sys.Fs } {
+    let real_id = match resolve_run_id_in(base, id) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let p = std.path.join(std.path.join(base, real_id), "run.json")
+    let text = std.sys.Fs.read_text(p) catch { _ => return .Err("no stored harness run with that id") }
+    let rec = std.json.decode<RunRecord>(text) catch { _ => return .Err("invalid run.json for '$real_id'") }
+    .Ok(rec)
+}
+
+/// Loads one stored harness run from `<state>/bench/runs`.
+pub fn get_run(id: str) -> Result<RunRecord, str> needs { std.sys.Env, std.sys.Fs } {
+    get_run_in(runs_dir(), id)
+}
+
+/// Returns up to `tail` lines from a run's `output.log`, scrubbed for secrets.
+/// Rejects `log_file` paths outside `<base>/<real_id>/`.
+pub fn read_logs_in(base: str, id: str, tail: u64) -> Result<(Vec<str>, bool), str> needs { std.sys.Fs } {
+    let real_id = match resolve_run_id_in(base, id) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let r = match get_run_in(base, real_id) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if r.log_file.is_empty() {
+        return .Ok(([], false))
+    }
+    let run_root = std.path.join(base, real_id)
+    let resolved_root = std.path.resolve(run_root) catch { _ => return .Ok(([], false)) }
+    let resolved_log = std.path.resolve(r.log_file) catch { _ => return .Ok(([], false)) }
+    let root_prefix = if resolved_root.ends_with("/") { resolved_root.clone() } else { "$resolved_root/" }
+    if !resolved_log.starts_with(root_prefix) {
+        return .Err("refusing log_file outside run directory")
+    }
+    let text = std.sys.Fs.read_text(resolved_log) catch { _ => return .Ok(([], false)) }
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .Ok(([], false))
+    }
+    let lines = trimmed.lines()
+    let scrubbed: Vec<str> = []
+    for i in 0..lines.len() {
+        scrubbed.push(bernie.support.redact.scrub_text(lines[i]))
+    }
+    if tail > 0 && scrubbed.len() > tail {
+        let start = scrubbed.len() - tail
+        let sliced: Vec<str> = []
+        for i in start..scrubbed.len() { sliced.push(scrubbed[i].clone()) }
+        return .Ok((sliced, true))
+    }
+    .Ok((scrubbed, false))
+}
+
+/// Returns up to `tail` scrubbed log lines from `<state>/bench/runs`.
+pub fn read_logs(id: str, tail: u64) -> Result<(Vec<str>, bool), str> needs { std.sys.Env, std.sys.Fs } {
+    read_logs_in(runs_dir(), id, tail)
+}
+
+/// Marks a running harness run as cancelled.
+pub fn cancel_run(id: str) -> Result<RunRecord, str> needs { std.sys.Env, std.sys.Fs } {
+    let base = runs_dir()
+    let r = match get_run_in(base, id) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if r.status != STATUS_RUNNING {
+        return .Err("no running harness run with that id")
+    }
+    r.status = STATUS_CANCELLED
+    let _ = save_record_in(base, r)
+    .Ok(r)
+}
+
+/// Deletes a finished harness run directory. Refuses active `"running"` runs.
+pub fn delete_run_in(base: str, id: str) -> Result<str, str> needs { std.sys.Fs } {
+    let real_id = match resolve_run_id_in(base, id) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let r = match get_run_in(base, real_id) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if r.status == STATUS_RUNNING {
+        return .Err("cannot delete a running harness run")
+    }
+    let dir = std.path.join(base, real_id)
+    std.sys.Fs.remove_tree(dir) catch {
+        e => return .Err("delete '$dir': ${std.text.show(e)}"),
+    }
+    .Ok(real_id)
+}
+
+/// Deletes a finished harness run from `<state>/bench/runs`.
+pub fn delete_run(id: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    delete_run_in(runs_dir(), id)
+}
+
+priv fn compute_delta(metric: str, label: str, unit: str, higher_is_better: bool, base: Option<f64>, cand: Option<f64>) -> MetricDelta {
+    let d = MetricDelta {
+        metric: metric.clone(),
+        label: label.clone(),
+        unit: unit.clone(),
+        higher_is_better,
+        base,
+        cand,
+        verdict: "na",
+    }
+    let (.Some(b), .Some(c)) = (base, cand) else { return d }
+    if !is_finite(b) || !is_finite(c) { return d }
+    let delta = c - b
+    d.delta = .Some(delta)
+    if b == 0.0 {
+        if c == 0.0 {
+            d.verdict = "same"
+        } else if (higher_is_better && delta > 0.0) || (!higher_is_better && delta < 0.0) {
+            d.verdict = "better"
+        } else {
+            d.verdict = "worse"
+        }
+        return d
+    }
+    let abs_b = if b < 0.0 { -b } else { b }
+    let pct = (delta / abs_b) * 100.0
+    d.pct_change = .Some(pct)
+    let abs_pct = if pct < 0.0 { -pct } else { pct }
+    if abs_pct < NOISE_BAND_PCT {
+        d.verdict = "same"
+    } else if (higher_is_better && delta > 0.0) || (!higher_is_better && delta < 0.0) {
+        d.verdict = "better"
+    } else {
+        d.verdict = "worse"
+    }
+    d
+}
+
+priv fn run_ref(r: RunRecord) -> RunRef {
+    let hl = match r.summary {
+        .Some(s) => s.headline.clone(),
+        .None => "",
+    }
+    RunRef {
+        id: r.id.clone(),
+        tool: r.tool.clone(),
+        tool_name: r.tool_name.clone(),
+        model: r.model.clone(),
+        engine: r.engine.clone(),
+        tag: r.tag.clone(),
+        started_at: r.started_at.clone(),
+        headline: hl,
+    }
+}
+
+/// Compares two stored harness runs and returns headline deltas with a 2% noise band.
+pub fn compare_runs(a: RunRecord, b: RunRecord) -> Comparison {
+    let warnings: Vec<str> = []
+    let same_tool = a.tool == b.tool
+    if !same_tool {
+        warnings.push("comparing different tools: ${a.tool} vs ${b.tool}")
+    }
+    if !a.model.is_empty() && !b.model.is_empty() && a.model != b.model {
+        warnings.push("comparing different models: ${a.model} vs ${b.model}")
+    }
+    let sa = a.summary ?? Summary {}
+    let sb = b.summary ?? Summary {}
+    let headlines: Vec<MetricDelta> = [
+        compute_delta("decode_c1_tok_s", "Decode c=1", "tok/s", true, sa.decode_c1_tok_s, sb.decode_c1_tok_s),
+        compute_delta("peak_agg_tok_s", "Peak agg", "tok/s", true, sa.peak_agg_tok_s, sb.peak_agg_tok_s),
+        compute_delta("prefill_max_tok_s", "Max prefill", "tok/s", true, sa.prefill_max_tok_s, sb.prefill_max_tok_s),
+        compute_delta("ttft_p50_ms", "TTFT p50", "ms", false, sa.ttft_p50_ms, sb.ttft_p50_ms),
+        compute_delta("spec_accept_pct", "Spec accept", "%", true, sa.spec_accept_pct, sb.spec_accept_pct),
+        compute_delta("accuracy_pct", "Accuracy", "%", true, sa.accuracy_pct, sb.accuracy_pct),
+    ]
+    Comparison {
+        base: run_ref(a),
+        cand: run_ref(b),
+        same_tool,
+        warnings,
+        headlines,
+        rows: [],
+    }
+}
+
+/// Executes harness `t`, captures stdout/stderr to `output.log`, parses `result.json`,
+/// and persists `run.json` under `<state>/bench/runs/<id>/`.
+pub fn run_harness(t: Tool, o: RunOptions) -> Result<RunRecord, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let base = runs_dir()
+    let id = new_run_id(t.id)
+    let dir = std.path.join(base, id)
+    bernie.support.paths.ensure_dir(dir) catch {
+        e => return .Err("create run dir '$dir': ${std.text.show(e)}"),
+    }
+    let result_file = std.path.join(dir, "result.json")
+    let log_file = std.path.join(dir, "output.log")
+    let argv = match build_command(t, o, result_file) {
+        .Ok(a) => a,
+        .Err(e) => return .Err(e),
+    }
+    let start_ns = std.time.wall_ns()
+    let rec = RunRecord {
+        id: id.clone(),
+        tool: t.id.clone(),
+        tool_name: t.name.clone(),
+        kind: t.kind.clone(),
+        status: STATUS_RUNNING,
+        started_at: std.time.format_rfc3339(std.sys.Clock.wall()),
+        url: o.url.clone(),
+        model: o.model.clone(),
+        engine: o.engine.clone(),
+        tag: o.tag.clone(),
+        command: argv.clone(),
+        log_file: log_file.clone(),
+    }
+    if save_record_in(base, rec) is .Err(e) {
+        return .Err(e)
+    }
+    let out = match bernie.runner.run_command_vec(argv.view_of(), 600_000_000_000) {
+        .Ok(res) => res,
+        .Err(e) => {
+            rec.status = STATUS_FAILED
+            rec.error = bernie.support.redact.scrub_text(e)
+            rec.finished_at = std.time.format_rfc3339(std.sys.Clock.wall())
+            let _ = save_record_in(base, rec)
+            return .Err(rec.error)
+        }
+    }
+    let combined = bernie.support.redact.scrub_text("${out.stdout}${if !out.stderr.is_empty() { "\n${out.stderr}" } else { "" }}")
+    let _ = std.sys.Fs.write_atomic(log_file, std.bytes.of_str(combined).view_of()) catch { _ => () }
+    rec.finished_at = std.time.format_rfc3339(std.sys.Clock.wall())
+    let end_ns = std.time.wall_ns()
+    if end_ns > start_ns {
+        rec.duration_s = (end_ns - start_ns).to_f64() / 1_000_000_000.0
+    }
+    rec.exit_code = match out.status {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => -number.to_i64(),
+        .Unknown => -1,
+    }
+    let out_mode = if !t.resolved_out.is_empty() { t.resolved_out.clone() } else { t.output_mode.clone() }
+    if out_mode == "stdout" && !out.stdout.trim().is_empty() {
+        let _ = std.sys.Fs.write_atomic(result_file, std.bytes.of_str(out.stdout).view_of()) catch { _ => () }
+    }
+    let res_opt: Option<str> = try std.sys.Fs.read_text(result_file)
+    if res_opt is .Some(res_text) {
+        rec.result_file = result_file
+        rec.summary = parse_result_json(t.parser, res_text)
+    }
+    if out.timed_out {
+        rec.status = STATUS_FAILED
+        rec.error = "harness timed out"
+    } else if bernie.runner.exit_ok(out.status) {
+        rec.status = STATUS_DONE
+    } else {
+        rec.status = STATUS_FAILED
+        rec.error = bernie.support.redact.scrub_text(out.stderr.trim())
+    }
+    let _ = save_record_in(base, rec)
+    .Ok(rec)
+}

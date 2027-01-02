@@ -149,17 +149,23 @@ priv fn encode_recipe_plan_json(id: str, query: str, root: str) -> (u64, str) ne
         return (404, json_error("unknown recipe: ${id}"))
     }
     let gpus = bernie.machine.list_gpus(root)
+    let (hf_home, _hf_src) = bernie.models.resolve_hf_home()
+    let cached = bernie.models.read_cached_models(hf_home)
+    let (resolved_sets, auto_warns) = bernie.recipe.auto_resolve_sets(r, sets.view_of(), cached.view_of())
     let opts = bernie.recipe.PlanOptions {
         mode: mode,
         name: id.clone(),
         variant: variant,
         use_latest_tag: latest,
-        sets: sets,
+        sets: resolved_sets,
         gpus: gpus.clone(),
         has_gpu_data: !gpus.is_empty(),
     }
     match bernie.recipe.build_plan(r, opts) {
-        .Ok(plan) => (200, std.json.encode(bernie.recipe.redact_plan(plan))),
+        .Ok(plan) => {
+            for w in auto_warns { plan.warnings.push(w.clone()) }
+            (200, std.json.encode(bernie.recipe.redact_plan(plan)))
+        }
         .Err(msg) => (400, json_error(msg)),
     }
 }
@@ -236,8 +242,47 @@ pub fn route_api_get(path: str, query: str, root: str) -> (u64, str) needs { std
         let suites = bernie.flow.bench_suites()
         return (200, std.json.encode(suites))
     }
-    if path == "/api/eval" || path == "/api/jobs" || path == "/api/setup/runs" || path == "/api/harness/tools" || path == "/api/harness/runs" {
+    if path == "/api/eval" || path == "/api/jobs" || path == "/api/setup/runs" {
         return (200, "[]")
+    }
+    if path == "/api/harness/tools" {
+        let tools = bernie.harness.list_tools()
+        return (200, "{\"tools\":${std.json.encode(tools)}}")
+    }
+    if path == "/api/harness/runs" {
+        let runs = bernie.harness.list_runs()
+        return (200, "{\"runs\":${std.json.encode(runs)}}")
+    }
+    if path == "/api/harness/compare" {
+        let a_id = query_get(query, "a")
+        let b_id = query_get(query, "b")
+        if a_id.is_empty() || b_id.is_empty() {
+            return (400, json_error("query params a and b are required"))
+        }
+        if a_id == b_id {
+            return (400, json_error("query params a and b must differ"))
+        }
+        let .Ok(a) = bernie.harness.get_run(a_id) else {
+            return (404, json_error("unknown harness run: ${a_id}"))
+        }
+        let .Ok(b) = bernie.harness.get_run(b_id) else {
+            return (404, json_error("unknown harness run: ${b_id}"))
+        }
+        return (200, std.json.encode(bernie.harness.compare_runs(a, b)))
+    }
+    if path.starts_with("/api/harness/runs/") && path.len() > 18 && !path[18..path.len()].contains("/") {
+        let id = path[18..path.len()].clone()
+        let .Ok(rec) = bernie.harness.get_run(id) else {
+            return (404, json_error("no stored harness run with that id"))
+        }
+        let (lines, trunc) = match bernie.harness.read_logs(id, 200) {
+            .Ok(pair) => pair,
+            .Err(_) => {
+                let empty: Vec<str> = []
+                (empty, false)
+            }
+        }
+        return (200, "{\"run\":${std.json.encode(rec)},\"lines\":${std.json.encode(lines)},\"truncated\":$trunc}")
     }
     if path == "/api/doctor" {
         let report: bernie.doctor.Report = bernie.doctor.run_doctor(root, "")
@@ -462,12 +507,12 @@ priv fn resolve_chat_or_smoke_target(run_name: str, req_url: str) -> Result<str,
 }
 
 /// Dispatches dashboard `POST /api/...` routes. Returns `(status_code, json_body)`.
-pub fn route_api_post(path: str, body: str) -> (u64, str) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+pub fn route_api_post(path: str, body: str) -> (u64, str) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     route_api_post_with_root(path, body, "/")
 }
 
 /// Dispatches dashboard `POST /api/...` routes using the supplied host `root`.
-pub fn route_api_post_with_root(path: str, body: str, root: str) -> (u64, str) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+pub fn route_api_post_with_root(path: str, body: str, root: str) -> (u64, str) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     if path == "/api/recipes/sync" {
         let source: str = ""
         if !body.trim().is_empty() {
@@ -496,13 +541,16 @@ pub fn route_api_post_with_root(path: str, body: str, root: str) -> (u64, str) n
             return (404, json_error("unknown recipe: ${req.recipe}"))
         }
         let gpus = bernie.machine.list_gpus(root)
+        let (hf_home, _hf_src) = bernie.models.resolve_hf_home()
+        let cached = bernie.models.read_cached_models(hf_home)
+        let (resolved_sets, auto_warns) = bernie.recipe.auto_resolve_sets(r, req.set.view_of(), cached.view_of())
         let name = if req.name.trim().is_empty() { req.recipe.trim().clone() } else { req.name.trim().clone() }
         let po = bernie.recipe.PlanOptions {
             mode: req.mode,
             name,
             variant: req.variant,
             use_latest_tag: req.latest,
-            sets: req.set,
+            sets: resolved_sets,
             gpus: gpus.clone(),
             has_gpu_data: !gpus.is_empty(),
         }
@@ -510,6 +558,7 @@ pub fn route_api_post_with_root(path: str, body: str, root: str) -> (u64, str) n
             .Ok(p) => p,
             .Err(msg) => return (400, json_error(msg)),
         }
+        for w in auto_warns { plan.warnings.push(w.clone()) }
         match bernie.runner.start_run(plan, bernie.runner.StartOptions {}) {
             .Ok(rec) => return (201, std.json.encode(rec)),
             .Err(msg) => return (500, json_error(msg)),
@@ -566,6 +615,53 @@ pub fn route_api_post_with_root(path: str, body: str, root: str) -> (u64, str) n
     }
     if path == "/api/bench" {
         return handle_bench_post(body)
+    }
+    if path == "/api/harness/runs" {
+        let raw_b = std.bytes.of_str(body)
+        let cur = std.json.Cursor.new(raw_b.view_of())
+        let tool_id = try { cur.opt_str("tool")? ?? "" } catch { std.json.Bad { .. } => { return (400, json_error("invalid JSON body")) } }
+        let url_s = try { cur.opt_str("url")? ?? "" } catch { std.json.Bad { .. } => { return (400, json_error("url must be a string")) } }
+        let model_s = try { cur.opt_str("model")? ?? "" } catch { std.json.Bad { .. } => { return (400, json_error("model must be a string")) } }
+        let tag_s = try { cur.opt_str("tag")? ?? "" } catch { std.json.Bad { .. } => { return (400, json_error("tag must be a string")) } }
+        let quick = try { cur.opt_bool("quick")? ?? false } catch { std.json.Bad { .. } => { return (400, json_error("quick must be a boolean")) } }
+        let extra: Vec<str> = []
+        let t_trim = tool_id.trim().clone()
+        if t_trim.is_empty() {
+            return (400, json_error("tool is required"))
+        }
+        let u_trim = url_s.trim().clone()
+        if !u_trim.is_empty() {
+            match resolve_chat_or_smoke_target("", u_trim) {
+                .Ok(_) => (),
+                .Err((code, msg)) => return (code, json_error(msg)),
+            }
+        }
+        let tool = match bernie.harness.get_tool(t_trim) {
+            .Ok(t) => t,
+            .Err(msg) => return (400, json_error(msg)),
+        }
+        if !tool.available {
+            return (400, json_error("harness '${tool.id}' is not installed (${tool.install_hint})"))
+        }
+        let opts = bernie.harness.RunOptions {
+            tool: t_trim,
+            url: u_trim,
+            model: model_s.trim().clone(),
+            tag: tag_s.trim().clone(),
+            quick,
+            extra_args: extra,
+        }
+        match bernie.harness.run_harness(tool, opts) {
+            .Ok(rec) => return (202, std.json.encode(rec)),
+            .Err(msg) => return (500, json_error(msg)),
+        }
+    }
+    if path.starts_with("/api/harness/runs/") && path.ends_with("/cancel") && path.len() > 25 {
+        let id = path[18..path.len() - 7].clone()
+        match bernie.harness.cancel_run(id) {
+            .Ok(rec) => return (200, "{\"id\":${std.json.encode(rec.id)},\"cancelled\":true}"),
+            .Err(msg) => return (404, json_error(msg)),
+        }
     }
     if path == "/api/bench/run" {
         return handle_bench_run_job(body)
@@ -652,6 +748,289 @@ priv fn parse_bench_options_json(body: str) -> Result<bernie.bench.BenchOptions,
         tag: tag,
         allow_remote: false,
     })
+}
+
+/// Queued background benchmark job executed by a worker task in `serve_dashboard_opts`.
+pub struct BgBenchJob {
+    pub id: str,
+    pub kind: str,
+    pub base_opts: bernie.bench.BenchOptions,
+    pub cand_opts: bernie.bench.BenchOptions,
+    pub has_cand: bool = false,
+    pub has_harness: bool = false,
+    pub harness_tool: bernie.harness.Tool = bernie.harness.Tool { id: "" },
+    pub harness_opts: bernie.harness.RunOptions = bernie.harness.RunOptions { tool: "" },
+}
+
+/// Validates a `POST /api/harness/runs` request and prepares a background job.
+pub fn enqueue_harness_job(body: str) -> Result<(str, BgBenchJob), (u64, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let raw_b = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(raw_b.view_of())
+    let tool_id = try { cur.opt_str("tool")? ?? "" } catch { std.json.Bad { .. } => { return .Err((400, "invalid JSON body")) } }
+    let url_s = try { cur.opt_str("url")? ?? "" } catch { std.json.Bad { .. } => { return .Err((400, "url must be a string")) } }
+    let model_s = try { cur.opt_str("model")? ?? "" } catch { std.json.Bad { .. } => { return .Err((400, "model must be a string")) } }
+    let tag_s = try { cur.opt_str("tag")? ?? "" } catch { std.json.Bad { .. } => { return .Err((400, "tag must be a string")) } }
+    let quick = try { cur.opt_bool("quick")? ?? false } catch { std.json.Bad { .. } => { return .Err((400, "quick must be a boolean")) } }
+    let t_trim = tool_id.trim().clone()
+    if t_trim.is_empty() {
+        return .Err((400, "tool is required"))
+    }
+    let u_trim = url_s.trim().clone()
+    if !u_trim.is_empty() {
+        match resolve_chat_or_smoke_target("", u_trim) {
+            .Ok(_) => (),
+            .Err(pair) => return .Err(pair),
+        }
+    }
+    let tool = match bernie.harness.get_tool(t_trim) {
+        .Ok(t) => t,
+        .Err(msg) => return .Err((400, msg)),
+    }
+    if !tool.available {
+        return .Err((400, "harness '${tool.id}' is not installed (${tool.install_hint})"))
+    }
+    let job_id = bernie.benchjobs.new_job_id("harness")
+    let _ = bernie.benchjobs.save_job(bernie.benchjobs.BenchJobDoc {
+        id: job_id.clone(),
+        kind: "harness",
+        status: bernie.benchjobs.STATUS_RUNNING,
+        phase: "queued",
+        done: 0,
+        total: 1,
+    })
+    let job = BgBenchJob {
+        id: job_id.clone(),
+        kind: "harness",
+        base_opts: bernie.bench.BenchOptions { url: "", model: "", concurrency: [] },
+        cand_opts: bernie.bench.BenchOptions { url: "", model: "", concurrency: [] },
+        has_harness: true,
+        harness_tool: tool,
+        harness_opts: bernie.harness.RunOptions {
+            tool: t_trim,
+            url: u_trim,
+            model: model_s.trim().clone(),
+            tag: tag_s.trim().clone(),
+            quick,
+        },
+    }
+    .Ok((job_id, job))
+}
+
+/// Validates and creates a `status: "running"` job record for `POST /api/bench/run`.
+pub fn enqueue_bench_run_job(body: str) -> Result<(str, BgBenchJob), (u64, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let bo = match parse_bench_options_json(body) {
+        .Ok(o) => o,
+        .Err(pair) => return .Err(pair),
+    }
+    let job_id = bernie.benchjobs.new_job_id("bench")
+    let total_cells: u64 = bo.concurrency.len()
+    let _ = bernie.benchjobs.save_job(bernie.benchjobs.BenchJobDoc {
+        id: job_id.clone(),
+        kind: "run",
+        status: bernie.benchjobs.STATUS_RUNNING,
+        phase: "queued",
+        done: 0,
+        total: total_cells,
+    })
+    let job = BgBenchJob {
+        id: job_id.clone(),
+        kind: "run",
+        base_opts: bo,
+        cand_opts: bernie.bench.BenchOptions { url: "", model: "", concurrency: [] },
+        has_cand: false,
+    }
+    .Ok((job_id, job))
+}
+
+/// Validates and creates a `status: "running"` job record for `POST /api/bench/ab`.
+pub fn enqueue_bench_ab_job(body: str) -> Result<(str, BgBenchJob), (u64, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let raw_b = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(raw_b.view_of())
+    let base_arm = try { cur.opt_str("base")? ?? "" } catch { std.json.Bad { .. } => { return .Err((400, "invalid JSON body")) } }
+    let cand_arm = try { cur.opt_str("cand")? ?? "" } catch { std.json.Bad { .. } => { return .Err((400, "invalid JSON body")) } }
+    let model = try { cur.opt_str("model")? ?? "" } catch { std.json.Bad { .. } => { return .Err((400, "model must be a string")) } }
+    let num_prompts = try { cur.opt_u64("num_prompts")? ?? 4 } catch { std.json.Bad { .. } => { return .Err((400, "num_prompts must be a non-negative integer")) } }
+    let seed = try { cur.opt_u64("seed")? ?? 42 } catch { std.json.Bad { .. } => { return .Err((400, "seed must be a non-negative integer")) } }
+    let b = base_arm.trim().clone()
+    let c = cand_arm.trim().clone()
+    if b.is_empty() || c.is_empty() {
+        return .Err((400, "base and cand must name the two arms of the run"))
+    }
+    let b_url = if b.contains("://") { b.clone() } else { "" }
+    let c_url = if c.contains("://") { c.clone() } else { "" }
+    let b_run = if b.contains("://") { "" } else { b.clone() }
+    let c_run = if c.contains("://") { "" } else { c.clone() }
+    let base_target = match resolve_chat_or_smoke_target(b_run, b_url) {
+        .Ok(u) => u,
+        .Err(pair) => return .Err(pair),
+    }
+    let cand_target = match resolve_chat_or_smoke_target(c_run, c_url) {
+        .Ok(u) => u,
+        .Err(pair) => return .Err(pair),
+    }
+    let job_id = bernie.benchjobs.new_job_id("ab")
+    let _ = bernie.benchjobs.save_job(bernie.benchjobs.BenchJobDoc {
+        id: job_id.clone(),
+        kind: "ab",
+        status: bernie.benchjobs.STATUS_RUNNING,
+        phase: "queued",
+        done: 0,
+        total: 2,
+    })
+    let bo_base = bernie.bench.BenchOptions {
+        url: base_target,
+        model: model.trim().clone(),
+        concurrency: [1],
+        num_prompts,
+        seed,
+        tag: "ab-base",
+        allow_remote: false,
+    }
+    let bo_cand = bernie.bench.BenchOptions {
+        url: cand_target,
+        model: model.trim().clone(),
+        concurrency: [1],
+        num_prompts,
+        seed,
+        tag: "ab-cand",
+        allow_remote: false,
+    }
+    let job = BgBenchJob {
+        id: job_id.clone(),
+        kind: "ab",
+        base_opts: bo_base,
+        cand_opts: bo_cand,
+        has_cand: true,
+    }
+    .Ok((job_id, job))
+}
+
+/// Executes one queued background benchmark or harness job and persists its final status.
+pub fn run_bg_bench_job(job: BgBenchJob) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if job.has_harness {
+        match bernie.harness.run_harness(job.harness_tool, job.harness_opts) {
+            .Ok(rec) => {
+                let st = if rec.status == bernie.harness.STATUS_DONE {
+                    bernie.benchjobs.STATUS_DONE
+                } else {
+                    bernie.benchjobs.STATUS_FAILED
+                }
+                let _ = bernie.benchjobs.save_job(bernie.benchjobs.BenchJobDoc {
+                    id: job.id.clone(),
+                    kind: "harness",
+                    status: st,
+                    phase: rec.status.clone(),
+                    done: 1,
+                    total: 1,
+                    result_id: rec.id.clone(),
+                    error: rec.error.clone(),
+                })
+            }
+            .Err(msg) => {
+                let _ = bernie.benchjobs.save_job(bernie.benchjobs.BenchJobDoc {
+                    id: job.id.clone(),
+                    kind: "harness",
+                    status: bernie.benchjobs.STATUS_FAILED,
+                    phase: "failed",
+                    done: 0,
+                    total: 1,
+                    error: bernie.support.redact.scrub_text(msg),
+                })
+            }
+        }
+        return
+    }
+    if !job.has_cand {
+        let total_cells = job.base_opts.concurrency.len()
+        match bernie.bench.run_bench(job.base_opts) {
+            .Ok(r) => {
+                let _ = bernie.benchjobs.save_job(bernie.benchjobs.BenchJobDoc {
+                    id: job.id.clone(),
+                    kind: "run",
+                    status: bernie.benchjobs.STATUS_DONE,
+                    phase: "done",
+                    done: total_cells,
+                    total: total_cells,
+                    result_id: r.id.clone(),
+                })
+            }
+            .Err(msg) => {
+                let _ = bernie.benchjobs.save_job(bernie.benchjobs.BenchJobDoc {
+                    id: job.id.clone(),
+                    kind: "run",
+                    status: bernie.benchjobs.STATUS_FAILED,
+                    phase: "failed",
+                    done: 0,
+                    total: total_cells,
+                    error: bernie.support.redact.scrub_text(msg),
+                })
+            }
+        }
+        return
+    }
+    let _ = bernie.benchjobs.save_job(bernie.benchjobs.BenchJobDoc {
+        id: job.id.clone(),
+        kind: "ab",
+        status: bernie.benchjobs.STATUS_RUNNING,
+        phase: "base",
+        done: 0,
+        total: 2,
+    })
+    let r1 = match bernie.bench.run_bench(job.base_opts) {
+        .Ok(r) => r,
+        .Err(msg) => {
+            let _ = bernie.benchjobs.save_job(bernie.benchjobs.BenchJobDoc {
+                id: job.id.clone(),
+                kind: "ab",
+                status: bernie.benchjobs.STATUS_FAILED,
+                phase: "failed",
+                done: 0,
+                total: 2,
+                error: bernie.support.redact.scrub_text(msg),
+            })
+            return
+        }
+    }
+    // Respect cancellation requested while arm A was running.
+    if bernie.benchjobs.load_job(job.id) is .Ok(cur) {
+        if cur.status != bernie.benchjobs.STATUS_RUNNING {
+            return
+        }
+    }
+    let _ = bernie.benchjobs.save_job(bernie.benchjobs.BenchJobDoc {
+        id: job.id.clone(),
+        kind: "ab",
+        status: bernie.benchjobs.STATUS_RUNNING,
+        phase: "cand",
+        done: 1,
+        total: 2,
+        result_id: r1.id.clone(),
+    })
+    match bernie.bench.run_bench(job.cand_opts) {
+        .Ok(r2) => {
+            let _ = bernie.benchjobs.save_job(bernie.benchjobs.BenchJobDoc {
+                id: job.id.clone(),
+                kind: "ab",
+                status: bernie.benchjobs.STATUS_DONE,
+                phase: "done:${r1.id}:${r2.id}",
+                done: 2,
+                total: 2,
+                result_id: r2.id.clone(),
+            })
+        }
+        .Err(msg) => {
+            let _ = bernie.benchjobs.save_job(bernie.benchjobs.BenchJobDoc {
+                id: job.id.clone(),
+                kind: "ab",
+                status: bernie.benchjobs.STATUS_FAILED,
+                phase: "failed",
+                done: 1,
+                total: 2,
+                result_id: r1.id.clone(),
+                error: bernie.support.redact.scrub_text(msg),
+            })
+        }
+    }
 }
 
 priv fn handle_bench_run_job(body: str) -> (u64, str) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
@@ -916,6 +1295,18 @@ pub fn route_api_delete_with_body(path: str, body: str) -> (u64, str) needs { st
         match bernie.runner.stop_run(name) {
             .Ok(rec) => return (200, std.json.encode(rec)),
             .Err(msg) => return (404, json_error(msg)),
+        }
+    }
+    if path.starts_with("/api/harness/runs/") && path.len() > 18 {
+        let id = path[18..path.len()].clone()
+        match bernie.harness.delete_run(id) {
+            .Ok(del_id) => return (200, "{\"deleted\":${std.json.encode(del_id)}}"),
+            .Err(msg) => {
+                if msg.contains("running") {
+                    return (409, json_error(msg))
+                }
+                return (404, json_error(msg))
+            }
         }
     }
     if path.starts_with("/api/bench/") && path.len() > 11 {

@@ -33,7 +33,7 @@ jobs:
       - name: shellcheck
         run: |
           sudo apt-get install -y --no-install-recommends shellcheck >/dev/null
-          shellcheck scripts/install.sh scripts/test-install.sh scripts/check-blood.sh
+          shellcheck scripts/install.sh scripts/test-install.sh scripts/check-blood.sh scripts/test-dash-blood.sh
       - name: linux static build
         run: make linux
       - name: version stamp
@@ -112,10 +112,12 @@ jobs:
             | "${bin}" mcp --root /nonexistent \
             | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); print(len(d["result"]["tools"]))')"
           echo "MCP tools: ${tool_count}"
-          test "${tool_count}" -eq 19
+          test "${tool_count}" -eq 22
+
+          scripts/test-dash-blood.sh
 
           port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
-          "${bin}" dash --listen "127.0.0.1:${port}" --web-dir "${PWD}/dashboard/web" --root /nonexistent > "${ci_root}/dash.log" 2>&1 &
+          "${bin}" dash --listen "127.0.0.1:${port}" --root /nonexistent > "${ci_root}/dash.log" 2>&1 &
           dash_pid=$!
           trap 'kill "${dash_pid}" 2>/dev/null || true; wait "${dash_pid}" 2>/dev/null || true' EXIT
           for _ in $(seq 1 30); do
@@ -124,14 +126,25 @@ jobs:
             fi
             sleep 0.2
           done
-          for ep in /api/hw /api/glossary /api/bench/suites /api/onboarding /api/prefs /api/fleet /api/topo/check /api/download/limit /api/gpus/history /api/runs /api/bench /api/discover /api/recipes; do
+          curl -fsS "http://127.0.0.1:${port}/" | grep -qi '<html'
+          echo "GET / (embedded HTML) OK"
+          curl -fsS "http://127.0.0.1:${port}/js/boot.js" > /dev/null
+          echo "GET /js/boot.js (embedded JS) OK"
+          for ep in /api/hw /api/glossary /api/bench/suites /api/onboarding /api/prefs /api/fleet /api/topo/check /api/download/limit /api/gpus/history /api/runs /api/bench /api/discover /api/recipes /api/harness/tools /api/harness/runs; do
             body="$(curl -fsS "http://127.0.0.1:${port}${ep}")"
             case "${ep}" in
               /api/discover) grep -q '"servers"' <<< "${body}" ;;
               /api/recipes) grep -q '"recipes"' <<< "${body}" ;;
+              /api/harness/tools) grep -q '"betterbench"' <<< "${body}" ;;
             esac
             echo "GET ${ep} OK"
           done
+      - name: upload bernie-blood-linux-amd64 artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: bernie-blood-linux-amd64
+          path: bin/bernie-blood
+          if-no-files-found: error
 
   # Separate job so a vulnerability report never hides a build failure. The tool
   # version is pinned; bump it on purpose (Dependabot cannot see this line).

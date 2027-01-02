@@ -1,0 +1,521 @@
+/// Background dashboard service manager (`bernie dash start|status|stop`).
+/// Mirrors Go `internal/app/dashsvc/`. State lives strictly under `<state>/dashboard/` (never `/tmp`).
+namespace bernie.dashsvc
+
+pub const REDACTED_TOKEN: str = "<redacted>"
+pub const DEFAULT_LISTEN: str = "127.0.0.1:7860"
+
+/// Files owned by the dashboard service under `<state>/dashboard/`.
+pub struct ServicePaths {
+    pub dir: str,
+    pub token: str,
+    pub pid: str,
+    pub log: str,
+    pub startup: str,
+}
+
+/// Persisted `<state>/dashboard/startup.json` written by `--child` once bound.
+@derive(std.Json)
+pub struct StartupRecord {
+    pub pid: u64 = 0,
+    pub listen: str = "",
+    pub loopback_url: str = "",
+    pub lan_urls: Vec<str> = [],
+    pub hostname: str = "",
+    pub started_at: str = "",
+    pub version: str = "",
+    pub manager: str = "process",
+}
+
+/// Service status returned by `start`, `status`, and `stop`.
+@derive(std.Json)
+pub struct DashStatus {
+    pub state: str = "stopped",
+    pub pid: u64 = 0,
+    pub listen: str = "",
+    pub token: str = "",
+    pub started_at: str = "",
+    pub version: str = "",
+    pub manager: str = "",
+    pub loopback_url: str = "",
+    pub lan_urls: Vec<str> = [],
+    pub hostname: str = "",
+    pub log_path: str = "",
+    pub token_path: str = "",
+}
+
+/// Options for `start()`.
+pub struct StartOptions {
+    pub listen: str = "",
+    pub token: str = "",
+    pub rotate_token: bool = false,
+    pub version: str = "",
+    pub no_systemd: bool = false,
+    pub show_token: bool = false,
+    pub web_dir: str = "",
+    pub root: str = "/",
+    pub self_bin: str = "",
+}
+
+/// Returns service file paths rooted at `dir`.
+pub fn service_paths_in(dir: str) -> ServicePaths {
+    ServicePaths {
+        token: std.path.join(dir, "token"),
+        pid: std.path.join(dir, "dash.pid"),
+        log: std.path.join(dir, "dash.log"),
+        startup: std.path.join(dir, "startup.json"),
+        dir: dir.clone(),
+    }
+}
+
+/// Returns service file paths under `<state>/dashboard/`.
+pub fn service_paths() -> ServicePaths needs { std.sys.Env } {
+    service_paths_in(std.path.join(bernie.support.paths.state_dir(), "dashboard"))
+}
+
+/// Validates a dashboard token string (no whitespace/control bytes, <= 256 bytes).
+pub fn is_safe_token(tok: str) -> bool {
+    if tok.len() > 256 {
+        return false
+    }
+    for i in 0..tok.len() {
+        let b = tok.byte(i)
+        if b <= 32 || b >= 127 {
+            return false
+        }
+    }
+    true
+}
+
+/// Generates a 32-character lowercase hex bearer token from OS CSPRNG (`std.sys.Random`).
+pub fn generate_token() -> Result<str, str> needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(16) catch {
+        _ => return .Err("failed to read OS random bytes for token"),
+    }
+    .Ok(std.enc.hex_str(raw.view_of()))
+}
+
+priv fn chmod_mode(mode: str, path: str) -> Result<(), str> needs { std.sys.Process } {
+    // BSD/macOS `chmod` rejects `--`; prefix `./` when path begins with `-`.
+    let target = if path.starts_with("-") { "./$path" } else { path.clone() }
+    let argv: Vec<str> = ["/bin/chmod", mode.clone(), target]
+    let out = match bernie.runner.run_command_vec(argv.view_of(), 5_000_000_000) {
+        .Ok(o) => o,
+        .Err(e) => return .Err(e),
+    }
+    if out.timed_out || !bernie.runner.exit_ok(out.status) {
+        return .Err("chmod $mode failed")
+    }
+    .Ok(())
+}
+
+priv fn ensure_private_dir(dir: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    bernie.support.paths.ensure_dir(dir) catch {
+        e => return .Err("create dir '$dir': ${std.text.show(e)}"),
+    }
+    chmod_mode("700", dir)
+}
+
+priv fn write_private_file(path: str, payload: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let q_path = match bernie.runner.sh_quote(path) {
+        .Ok(q) => q,
+        .Err(e) => return .Err(e),
+    }
+    let pre = bernie.runner.run_command_vec(["/bin/sh", "-c", "umask 077 && : >> $q_path"], 5_000_000_000)
+    if pre is .Err(e) { return .Err(e) }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(payload).view_of()) catch {
+        e => return .Err("write '$path': ${std.text.show(e)}"),
+    }
+    chmod_mode("600", path)
+}
+
+/// Atomically writes a secret token file with mode `0600`.
+pub fn write_token_file(path: str, tok: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    if tok.is_empty() || !is_safe_token(tok) {
+        return .Err("invalid token value")
+    }
+    let parent = try { std.path.parent(path)? } catch { std.NotFound {} => "" }
+    if !parent.is_empty() && parent != "." {
+        if ensure_private_dir(parent) is .Err(e) {
+            return .Err(e)
+        }
+    }
+    write_private_file(path, "$tok\n")
+}
+
+/// Reads and trims a token file if it exists and is readable.
+pub fn read_token_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { _ => return .None }
+    let tok = text.trim()
+    if tok.is_empty() || !is_safe_token(tok) {
+        return .None
+    }
+    .Some(tok.clone())
+}
+
+/// Returns the readable persisted token from `<state>/dashboard/token`, if present.
+pub fn readable_token() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    read_token_file(service_paths().token)
+}
+
+priv fn read_pid_file(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { _ => return .None }
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let pid = std.num.parse_u64(trimmed) catch { _ => return .None }
+    if pid == 0 { .None } else { .Some(pid) }
+}
+
+priv fn write_pid_file(path: str, pid: u64) -> Result<(), str> needs { std.sys.Fs } {
+    let payload = "$pid\n"
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(payload).view_of()) catch {
+        e => return .Err("write pid '$path': ${std.text.show(e)}"),
+    }
+    .Ok(())
+}
+
+priv fn read_startup(path: str) -> Option<StartupRecord> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { _ => return .None }
+    let rec = std.json.decode<StartupRecord>(text) catch { _ => return .None }
+    .Some(rec)
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.remove(path) catch { _ => () }
+}
+
+/// Checks whether `pid` is alive using `kill -0`.
+pub fn is_pid_alive(pid: u64) -> bool needs { std.sys.Process } {
+    if pid == 0 {
+        return false
+    }
+    let argv: Vec<str> = ["/bin/kill", "-0", "$pid"]
+    match bernie.runner.run_command_vec(argv.view_of(), 2_000_000_000) {
+        .Ok(o) => !o.timed_out && bernie.runner.exit_ok(o.status),
+        .Err(_) => false,
+    }
+}
+
+priv fn send_signal(pid: u64, sig: str) -> bool needs { std.sys.Process } {
+    if pid == 0 {
+        return false
+    }
+    let argv: Vec<str> = ["/bin/kill", sig.clone(), "$pid"]
+    match bernie.runner.run_command_vec(argv.view_of(), 2_000_000_000) {
+        .Ok(o) => !o.timed_out && bernie.runner.exit_ok(o.status),
+        .Err(_) => false,
+    }
+}
+
+priv fn split_listen_port(listen: str) -> (str, str) {
+    let trimmed = listen.trim()
+    let colon = trimmed.len()
+    for i in 0..trimmed.len() {
+        if trimmed.byte(i) == ':' {
+            colon = i
+        }
+    }
+    if colon >= trimmed.len() {
+        return ("127.0.0.1", "7860")
+    }
+    (trimmed[0..colon].clone(), trimmed[colon + 1..trimmed.len()].clone())
+}
+
+priv fn build_urls(listen: str) -> (str, Vec<str>) needs { std.sys.Net } {
+    let (host, port) = split_listen_port(listen)
+    let loopback_url = if host == "0.0.0.0" || host.is_empty() || host == "127.0.0.1" || host == "localhost" {
+        "http://127.0.0.1:$port/"
+    } else {
+        "http://$host:$port/"
+    }
+    let lan_urls: Vec<str> = []
+    if host == "0.0.0.0" || host.is_empty() {
+        let addrs = std.sys.Net.local_addrs() catch { _ => [] }
+        for i in 0..addrs.len() {
+            let ip = std.text.show(addrs[i])
+            if ip.starts_with("127.") || ip == "0.0.0.0" {
+                continue
+            }
+            lan_urls.push("http://$ip:$port/")
+        }
+    }
+    (loopback_url, lan_urls)
+}
+
+priv fn current_hostname() -> str needs { std.sys.Process } {
+    let argv: Vec<str> = ["/bin/hostname"]
+    match bernie.runner.run_command_vec(argv.view_of(), 2_000_000_000) {
+        .Ok(o) => if bernie.runner.exit_ok(o.status) { o.stdout.trim().clone() } else { "" },
+        .Err(_) => "",
+    }
+}
+
+priv fn current_pid_via_sh() -> u64 needs { std.sys.Process } {
+    let argv: Vec<str> = ["/bin/sh", "-c", "echo $$PPID"]
+    match bernie.runner.run_command_vec(argv.view_of(), 2_000_000_000) {
+        .Ok(o) => {
+            if bernie.runner.exit_ok(o.status) {
+                std.num.parse_u64(o.stdout.trim()) ?? 0
+            } else {
+                0
+            }
+        }
+        .Err(_) => 0,
+    }
+}
+
+/// Writes `dash.pid` and `startup.json` from the child process right after `Net.listen` succeeds.
+pub fn write_child_startup(listen: str, version: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net } {
+    let p = service_paths()
+    if ensure_private_dir(p.dir) is .Err(e) {
+        return .Err(e)
+    }
+    let pid = current_pid_via_sh()
+    let (loopback_url, lan_urls) = build_urls(listen)
+    let hostname = current_hostname()
+    let started_at = std.time.format_rfc3339(std.sys.Clock.wall())
+    let rec = StartupRecord {
+        pid,
+        listen: listen.clone(),
+        loopback_url,
+        lan_urls,
+        hostname,
+        started_at,
+        version: version.clone(),
+        manager: "process",
+    }
+    if pid > 0 {
+        let _ = write_pid_file(p.pid, pid)
+    }
+    let payload = "${std.json.encode_pretty(rec)}\n"
+    write_private_file(p.startup, payload)
+}
+
+/// Strips `http://` or `https://` and any trailing `/` for `ssh -L` hints.
+pub fn strip_scheme(u: str) -> str {
+    let s = u.clone()
+    if s.starts_with("http://") {
+        s = s[7..s.len()].clone()
+    } else if s.starts_with("https://") {
+        s = s[8..s.len()].clone()
+    }
+    if s.ends_with("/") {
+        s = s[0..s.len() - 1].clone()
+    }
+    s
+}
+
+/// Returns the dashboard service status for `p`. Redacts `token` unless `show_token` is true.
+pub fn get_status_in(p: ServicePaths, show_token: bool) -> DashStatus needs { std.sys.Fs, std.sys.Process } {
+    let st = DashStatus {
+        state: "stopped",
+        token: REDACTED_TOKEN.clone(),
+        token_path: p.token.clone(),
+        log_path: p.log.clone(),
+    }
+    let .Some(pid) = read_pid_file(p.pid) else {
+        return st
+    }
+    st.pid = pid
+    if !is_pid_alive(pid) {
+        st.state = "stale"
+        return st
+    }
+    st.state = "running"
+    if read_startup(p.startup) is .Some(rec) {
+        st.listen = rec.listen
+        st.loopback_url = rec.loopback_url
+        st.lan_urls = rec.lan_urls
+        st.hostname = rec.hostname
+        st.started_at = rec.started_at
+        st.version = rec.version
+        st.manager = rec.manager
+    } else {
+        st.manager = "process"
+    }
+    if show_token {
+        if read_token_file(p.token) is .Some(tok) {
+            st.token = tok
+        }
+    }
+    st
+}
+
+/// Returns the current dashboard service status. Redacts `token` unless `show_token` is true.
+pub fn get_status(show_token: bool) -> DashStatus needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    get_status_in(service_paths(), show_token)
+}
+
+priv fn resolve_self_bin(explicit: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let e = explicit.trim()
+    let cand = if !e.is_empty() {
+        e.clone()
+    } else if std.sys.Env.arg0_bytes() is .Some(b) {
+        std.text.from_utf8_lossy(b.view_of()).trim().clone()
+    } else {
+        "bernie"
+    }
+    if cand.contains("/") {
+        return std.path.resolve(cand) catch { _ => cand }
+    }
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    let parts = path_env.split(":")
+    for i in 0..parts.len() {
+        let dir = parts[i].trim()
+        if dir.is_empty() { continue }
+        let full = std.path.join(dir, cand)
+        let st = std.sys.Fs.stat(full) catch { _ => continue }
+        if st.kind == .File {
+            return full
+        }
+    }
+    cand
+}
+
+priv fn resolve_or_create_token(p: ServicePaths, opts: StartOptions) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    if !opts.token.trim().is_empty() {
+        let t = opts.token.trim()
+        if write_token_file(p.token, t) is .Err(e) {
+            return .Err(e)
+        }
+        return .Ok(t.clone())
+    }
+    if !opts.rotate_token {
+        if read_token_file(p.token) is .Some(existing) {
+            return .Ok(existing)
+        }
+    }
+    let gen = match generate_token() {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    if write_token_file(p.token, gen) is .Err(e) {
+        return .Err(e)
+    }
+    .Ok(gen)
+}
+
+/// Starts the dashboard as a detached background process, waits for `startup.json`,
+/// and returns its status. Refuses a second start when already running.
+pub fn start(opts: StartOptions) -> Result<DashStatus, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let p = service_paths()
+    if ensure_private_dir(p.dir) is .Err(e) {
+        return .Err(e)
+    }
+    if read_pid_file(p.pid) is .Some(cur) {
+        if is_pid_alive(cur) {
+            return .Err("dashboard is already running (pid $cur): run `bernie dash stop` first")
+        }
+    }
+    remove_quiet(p.pid)
+    remove_quiet(p.startup)
+
+    let tok = match resolve_or_create_token(p, opts) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let listen = if opts.listen.trim().is_empty() { DEFAULT_LISTEN.clone() } else { opts.listen.trim().clone() }
+    let self_bin = resolve_self_bin(opts.self_bin)
+
+    let cmd_parts: Vec<str> = [
+        self_bin,
+        "dash",
+        "--child",
+        "--listen",
+        listen.clone(),
+        "--token-file",
+        p.token.clone(),
+        "--root",
+        if opts.root.trim().is_empty() { "/" } else { opts.root.trim().clone() },
+    ]
+    if !opts.web_dir.trim().is_empty() {
+        cmd_parts.push("--web-dir")
+        cmd_parts.push(opts.web_dir.trim().clone())
+    }
+
+    let q_parts: Vec<str> = []
+    for i in 0..cmd_parts.len() {
+        match bernie.runner.sh_quote(cmd_parts[i]) {
+            .Ok(q) => q_parts.push(q),
+            .Err(e) => return .Err(e),
+        }
+    }
+    let q_log = match bernie.runner.sh_quote(p.log) {
+        .Ok(q) => q,
+        .Err(e) => return .Err(e),
+    }
+    let script = "umask 077; nohup -- ${std.text.join(q_parts, " ")} >>$q_log 2>&1 </dev/null & echo $$!"
+    let sh_argv: Vec<str> = ["/bin/sh", "-c", script]
+    let out = match bernie.runner.run_command_vec(sh_argv.view_of(), 10_000_000_000) {
+        .Ok(o) => o,
+        .Err(e) => return .Err(e),
+    }
+    if out.timed_out || !bernie.runner.exit_ok(out.status) {
+        return .Err("failed to spawn dashboard: ${bernie.support.redact.scrub_text(out.stderr.trim())}")
+    }
+    let spawned_pid = std.num.parse_u64(out.stdout.trim()) ?? 0
+    if spawned_pid == 0 {
+        return .Err("failed to parse spawned dashboard PID")
+    }
+    let _ = write_pid_file(p.pid, spawned_pid)
+
+    let ready = false
+    for _ in 0..50 {
+        if read_startup(p.startup) is .Some(rec) {
+            if rec.pid == spawned_pid {
+                ready = true
+                break
+            }
+        }
+        if !is_pid_alive(spawned_pid) {
+            remove_quiet(p.pid)
+            return .Err("dashboard exited before binding $listen (check ${p.log})")
+        }
+        let _ = try { std.tasks.sleep(std.time.millis(100))? } catch { std.tasks.Cancelled { .. } => { break } }
+    }
+    if !ready {
+        return .Err("dashboard did not report ready within 5s (check ${p.log})")
+    }
+    let st = get_status(opts.show_token)
+    if opts.show_token {
+        st.token = tok
+    }
+    .Ok(st)
+}
+
+/// Stops the running dashboard service (SIGTERM, then SIGKILL after 5s) and clears pid/startup files.
+/// Idempotent: returns `state: "stopped"` when already stopped.
+pub fn stop() -> Result<DashStatus, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let p = service_paths()
+    let pid = read_pid_file(p.pid) ?? 0
+    if pid > 0 && is_pid_alive(pid) {
+        let _ = send_signal(pid, "-TERM")
+        let alive = true
+        for _ in 0..50 {
+            if !is_pid_alive(pid) {
+                alive = false
+                break
+            }
+            let _ = try { std.tasks.sleep(std.time.millis(100))? } catch { std.tasks.Cancelled { .. } => { break } }
+        }
+        if alive && is_pid_alive(pid) {
+            let _ = send_signal(pid, "-KILL")
+            for _ in 0..20 {
+                if !is_pid_alive(pid) {
+                    break
+                }
+                let _ = try { std.tasks.sleep(std.time.millis(50))? } catch { std.tasks.Cancelled { .. } => { break } }
+            }
+        }
+    }
+    remove_quiet(p.pid)
+    remove_quiet(p.startup)
+    .Ok(DashStatus {
+        state: "stopped",
+        token: REDACTED_TOKEN.clone(),
+        token_path: p.token.clone(),
+        log_path: p.log.clone(),
+    })
+}

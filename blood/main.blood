@@ -13,8 +13,15 @@ pub struct CliOpts {
     pub source: str = ""
     pub format: str = "v2"
     pub listen: str = "127.0.0.1:7860"
-    pub web_dir: str = "../dashboard/web"
+    pub web_dir: str = ""
     pub token: str = ""
+    pub token_file: str = ""
+    pub host_bind: bool = false
+    pub rotate_token: bool = false
+    pub no_systemd: bool = false
+    pub show_token: bool = false
+    pub child: bool = false
+    pub self_bin: str = ""
     pub engine: str = ""
     pub name: str = ""
     pub model: str = ""
@@ -74,6 +81,24 @@ fn parse_opts(args: [str]) -> CliOpts {
         } else if (a == "--token" && i + 1 < args.len()) {
             opts.token = args[i + 1].clone()
             i += 2
+        } else if (a == "--token-file" && i + 1 < args.len()) {
+            opts.token_file = args[i + 1].clone()
+            i += 2
+        } else if (a == "--host") {
+            opts.host_bind = true
+            i += 1
+        } else if (a == "--rotate-token") {
+            opts.rotate_token = true
+            i += 1
+        } else if (a == "--no-systemd") {
+            opts.no_systemd = true
+            i += 1
+        } else if (a == "--show-token") {
+            opts.show_token = true
+            i += 1
+        } else if (a == "--child") {
+            opts.child = true
+            i += 1
         } else if (a == "--engine" && i + 1 < args.len()) {
             opts.engine = args[i + 1].clone()
             i += 2
@@ -136,6 +161,9 @@ fn parse_opts(args: [str]) -> CliOpts {
             i += 1
         } else if (a.starts_with("--token=")) {
             opts.token = a[8..a.len()].clone()
+            i += 1
+        } else if (a.starts_with("--token-file=")) {
+            opts.token_file = a[13..a.len()].clone()
             i += 1
         } else if (a.starts_with("--engine=")) {
             opts.engine = a[9..a.len()].clone()
@@ -377,17 +405,21 @@ fn run_recipe_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
     }
     if (sub == "plan") {
         let gpus = bernie.machine.list_gpus(opts.root)
+        let (hf_home, _hf_src) = bernie.models.resolve_hf_home()
+        let cached = bernie.models.read_cached_models(hf_home)
+        let (resolved_sets, auto_warns) = bernie.recipe.auto_resolve_sets(r, opts.sets.view_of(), cached.view_of())
         let po = bernie.recipe.PlanOptions {
             mode: resolve_effective_mode(opts.mode)
             name: id.clone()
             variant: opts.variant.clone()
             use_latest_tag: opts.latest
-            sets: opts.sets.clone()
+            sets: resolved_sets
             gpus: gpus.clone()
             has_gpu_data: !gpus.is_empty()
         }
         match bernie.recipe.build_plan(r, po) {
             .Ok(plan) => {
+                for w in auto_warns { plan.warnings.push(w.clone()) }
                 if (opts.json) {
                     writeln(std.json.encode(bernie.recipe.redact_plan(plan)))
                 } else {
@@ -422,12 +454,15 @@ fn run_serve_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
         return 1
     }
     let gpus = bernie.machine.list_gpus(opts.root)
+    let (hf_home, _hf_src) = bernie.models.resolve_hf_home()
+    let cached = bernie.models.read_cached_models(hf_home)
+    let (resolved_sets, _auto_warns) = bernie.recipe.auto_resolve_sets(r, opts.sets.view_of(), cached.view_of())
     let po = bernie.recipe.PlanOptions {
         mode: resolve_effective_mode(opts.mode),
         name: if (opts.name.is_empty()) { id.clone() } else { opts.name.clone() },
         variant: opts.variant.clone(),
         use_latest_tag: opts.latest,
-        sets: opts.sets.clone(),
+        sets: resolved_sets,
         gpus: gpus.clone(),
         has_gpu_data: !gpus.is_empty(),
     }
@@ -569,12 +604,15 @@ fn run_compose_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
         return 1
     }
     let gpus = bernie.machine.list_gpus(opts.root)
+    let (hf_home, _hf_src) = bernie.models.resolve_hf_home()
+    let cached = bernie.models.read_cached_models(hf_home)
+    let (resolved_sets, _auto_warns) = bernie.recipe.auto_resolve_sets(r, opts.sets.view_of(), cached.view_of())
     let po = bernie.recipe.PlanOptions {
         mode: bernie.recipe.MODE_CONTAINER,
         name: if (opts.name.is_empty()) { id.clone() } else { opts.name.clone() },
         variant: opts.variant.clone(),
         use_latest_tag: opts.latest,
-        sets: opts.sets.clone(),
+        sets: resolved_sets,
         gpus: gpus.clone(),
         has_gpu_data: !gpus.is_empty(),
     }
@@ -748,8 +786,91 @@ fn run_tune_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
     2
 }
 
-fn run_bench_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+fn run_bench_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     let sub = if (opts.pos.len() > 1) { opts.pos[1].clone() } else { "list" }
+    if (sub == "tools") {
+        let tools = bernie.harness.list_tools()
+        if (opts.json) {
+            writeln(std.json.encode(tools))
+        } else {
+            for t in tools {
+                let mark = if (t.available) { "OK  " } else { "MISS" }
+                writeln("${mark}  ${t.id}  [${t.kind}]  ${t.name}")
+            }
+        }
+        return 0
+    }
+    if (sub == "runs") {
+        let rsub = if (opts.pos.len() > 2) { opts.pos[2].clone() } else { "list" }
+        if (rsub == "list") {
+            let runs = bernie.harness.list_runs()
+            if (opts.json) { writeln(std.json.encode(runs)) } else { for r in runs { writeln("${r.id}  ${r.tool}  ${r.status}  ${r.model}") } }
+            return 0
+        }
+        if (rsub == "show") {
+            if (opts.pos.len() < 4) { std.sys.Stdio.eprintln("bench runs show requires an id"); return 2 }
+            match bernie.harness.get_run(opts.pos[3]) {
+                .Ok(r) => { writeln(std.json.encode(r)); return 0 }
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+            }
+        }
+        if (rsub == "logs") {
+            if (opts.pos.len() < 4) { std.sys.Stdio.eprintln("bench runs logs requires an id"); return 2 }
+            match bernie.harness.read_logs(opts.pos[3], opts.tail) {
+                .Ok((lines, _trunc)) => {
+                    if (opts.json) { writeln(std.json.encode(lines)) } else { for l in lines { writeln(l) } }
+                    return 0
+                }
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+            }
+        }
+        if (rsub == "compare") {
+            if (opts.pos.len() < 5) { std.sys.Stdio.eprintln("bench runs compare requires two ids"); return 2 }
+            let .Ok(a) = bernie.harness.get_run(opts.pos[3]) else { std.sys.Stdio.eprintln("unknown harness run: ${opts.pos[3]}"); return 1 }
+            let .Ok(b) = bernie.harness.get_run(opts.pos[4]) else { std.sys.Stdio.eprintln("unknown harness run: ${opts.pos[4]}"); return 1 }
+            writeln(std.json.encode(bernie.harness.compare_runs(a, b)))
+            return 0
+        }
+        if (rsub == "delete") {
+            if (opts.pos.len() < 4) { std.sys.Stdio.eprintln("bench runs delete requires an id"); return 2 }
+            match bernie.harness.delete_run(opts.pos[3]) {
+                .Ok(del_id) => { if (opts.json) { writeln("{\"deleted\":${std.json.encode(del_id)}}") } else { writeln("deleted ${del_id}") }; return 0 }
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+            }
+        }
+        std.sys.Stdio.eprintln("unknown bench runs subcommand: ${rsub}")
+        return 2
+    }
+    if (sub == "ab") {
+        if (opts.pos.len() < 4) {
+            std.sys.Stdio.eprintln("usage: bernie bench ab <urlA> <urlB> [--model M] [--allow-remote] [--json]")
+            return 2
+        }
+        let bo_a = bernie.bench.BenchOptions {
+            url: opts.pos[2].clone(),
+            model: opts.model.clone(),
+            concurrency: [1],
+            tag: "ab-base",
+            allow_remote: opts.allow_remote,
+        }
+        let bo_b = bernie.bench.BenchOptions {
+            url: opts.pos[3].clone(),
+            model: opts.model.clone(),
+            concurrency: [1],
+            tag: "ab-cand",
+            allow_remote: opts.allow_remote,
+        }
+        let .Ok(ra) = bernie.bench.run_bench(bo_a) else {
+            std.sys.Stdio.eprintln("bench ab base arm failed")
+            return 1
+        }
+        let .Ok(rb) = bernie.bench.run_bench(bo_b) else {
+            std.sys.Stdio.eprintln("bench ab cand arm failed")
+            return 1
+        }
+        writeln(std.json.encode(bernie.bench.compare_results(ra, rb)))
+        return 0
+    }
     if (sub == "suites") {
         let suites = bernie.flow.bench_suites()
         if (opts.json) {
@@ -789,6 +910,27 @@ fn run_bench_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.N
     }
     if (sub == "run") {
         let target = if (!opts.url.is_empty()) { opts.url.clone() } else { "http://127.0.0.1:8000" }
+        if (opts.pos.len() > 2 && !opts.pos[2].contains("://")) {
+            let tool_id = opts.pos[2].clone()
+            let tool = match bernie.harness.get_tool(tool_id) {
+                .Ok(t) => t,
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+            }
+            if (!tool.available) {
+                std.sys.Stdio.eprintln("harness '${tool.id}' is not installed (${tool.install_hint})")
+                return 1
+            }
+            let ho = bernie.harness.RunOptions {
+                tool: tool_id,
+                url: target,
+                model: opts.model.clone(),
+                quick: opts.quick,
+            }
+            match bernie.harness.run_harness(tool, ho) {
+                .Ok(rec) => { writeln(std.json.encode(rec)); return if (rec.status == bernie.harness.STATUS_DONE) { 0 } else { 1 } }
+                .Err(msg) => { std.sys.Stdio.eprintln("harness run failed: ${msg}"); return 1 }
+            }
+        }
         let bo = bernie.bench.BenchOptions {
             url: target,
             model: opts.model.clone(),
@@ -1077,12 +1219,15 @@ fn run_up_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Proc
         return 1
     }
     let name = if (opts.name.is_empty()) { r.id.clone() } else { opts.name.clone() }
+    let (hf_home, _hf_src) = bernie.models.resolve_hf_home()
+    let cached = bernie.models.read_cached_models(hf_home)
+    let (resolved_sets, _auto_warns) = bernie.recipe.auto_resolve_sets(r, opts.sets.view_of(), cached.view_of())
     let po = bernie.recipe.PlanOptions {
         mode: resolve_effective_mode(opts.mode),
         name: name,
         variant: opts.variant.clone(),
         use_latest_tag: opts.latest,
-        sets: opts.sets.clone(),
+        sets: resolved_sets,
         gpus: gpus.clone(),
         has_gpu_data: !gpus.is_empty(),
     }
@@ -1113,6 +1258,146 @@ fn run_up_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Proc
             1
         }
     }
+}
+
+fn print_dash_status_text(st: bernie.dashsvc.DashStatus) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if (st.state == "running") {
+        writeln("bernie dash: running (pid ${st.pid}, manager ${st.manager})")
+        if (!st.listen.is_empty()) { writeln("  listen:    ${st.listen}") }
+        let display_tok = if (!st.token.is_empty() && st.token != bernie.dashsvc.REDACTED_TOKEN) {
+            st.token.clone()
+        } else {
+            bernie.dashsvc.readable_token() ?? ""
+        }
+        if (!st.loopback_url.is_empty()) {
+            let u = if (!display_tok.is_empty()) { "${st.loopback_url}?token=${display_tok}" } else { st.loopback_url.clone() }
+            writeln("  open:      ${u}")
+        }
+        for u in st.lan_urls {
+            let lan = if (!display_tok.is_empty()) { "${u}?token=${display_tok}" } else { u.clone() }
+            writeln("  lan:       ${lan}")
+        }
+        if (st.lan_urls.is_empty() && !st.loopback_url.is_empty()) {
+            let hn = if (st.hostname.is_empty()) { "localhost" } else { st.hostname.clone() }
+            writeln("  ssh -L:    ssh -L 7860:${bernie.dashsvc.strip_scheme(st.loopback_url)} ${hn}")
+        }
+        if (!st.started_at.is_empty()) { writeln("  since:     ${st.started_at}") }
+        if (!st.token_path.is_empty()) { writeln("  token:     ${st.token_path} (mode 0600)") }
+        if (!st.log_path.is_empty()) { writeln("  log:       ${st.log_path}") }
+        writeln("  status:    bernie dash status    stop: bernie dash stop")
+    } else if (st.state == "stale") {
+        writeln("bernie dash: stale pidfile (pid ${st.pid} is gone); run `bernie dash stop` to clear")
+    } else {
+        writeln("bernie dash: not running")
+        writeln("  start: bernie dash start [--listen ADDR]")
+    }
+}
+
+fn resolve_dash_token(opts: CliOpts) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    if (!opts.token.is_empty()) {
+        return .Ok(opts.token.clone())
+    }
+    if (!opts.token_file.is_empty()) {
+        return match bernie.dashsvc.read_token_file(opts.token_file) {
+            .Some(t) => .Ok(t),
+            .None => .Err("failed to read token file: ${opts.token_file}"),
+        }
+    }
+    if (std.sys.Env.var("BERNIE_DASH_TOKEN") is .Some(t) && !t.trim().is_empty()) {
+        return .Ok(t.trim().clone())
+    }
+    .Ok("")
+}
+
+fn run_dash_cmd(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let sub = if (opts.pos.len() > 1) { opts.pos[1].clone() } else { "serve" }
+    let eff_listen = if (opts.host_bind && opts.listen == "127.0.0.1:7860") {
+        "0.0.0.0:7860"
+    } else {
+        opts.listen.clone()
+    }
+    if (sub == "status") {
+        let st = bernie.dashsvc.get_status(opts.show_token)
+        if (opts.json) { writeln(std.json.encode(st)) } else { print_dash_status_text(st) }
+        return 0
+    }
+    if (sub == "stop") {
+        let code: u8 = 0
+        match bernie.dashsvc.stop() {
+            .Ok(st) => {
+                if (opts.json) {
+                    writeln(std.json.encode(st))
+                } else {
+                    writeln("bernie dash: stopped")
+                }
+            }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("bernie dash stop: ${msg}")
+                code = 1
+            }
+        }
+        return code
+    }
+    if (sub == "start") {
+        let code: u8 = 0
+        let so = bernie.dashsvc.StartOptions {
+            listen: eff_listen.clone(),
+            token: opts.token.clone(),
+            rotate_token: opts.rotate_token,
+            version: VERSION,
+            no_systemd: opts.no_systemd,
+            show_token: opts.show_token,
+            web_dir: opts.web_dir.clone(),
+            root: opts.root.clone(),
+            self_bin: opts.self_bin.clone(),
+        }
+        match bernie.dashsvc.start(so) {
+            .Ok(st) => {
+                if (opts.json) { writeln(std.json.encode(st)) } else { print_dash_status_text(st) }
+            }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("bernie dash: ${msg}")
+                code = 1
+            }
+        }
+        return code
+    }
+    if (sub != "serve") {
+        std.sys.Stdio.eprintln("unknown dash subcommand: ${sub}")
+        return 2
+    }
+    let tok = match resolve_dash_token(opts) {
+        .Ok(t) => t,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("bernie dash: ${msg}")
+            return 1
+        }
+    }
+    let err_msg = ""
+    let ok = true
+    let res = bernie.dash.serve_dashboard_opts(bernie.dash.ServeOptions {
+        listen: eff_listen.clone(),
+        web_dir: opts.web_dir.clone(),
+        token: tok,
+        root: opts.root.clone(),
+        version: VERSION,
+        write_startup: opts.child,
+    }) catch {
+        std.sys.IoError { .. } => {
+            ok = false
+            err_msg = "failed to bind or serve on ${eff_listen}"
+            .Ok(())
+        }
+    }
+    if res is .Err(m) {
+        ok = false
+        err_msg = m
+    }
+    if (!ok) {
+        std.sys.Stdio.eprintln("bernie dash: ${err_msg}")
+        return 1
+    }
+    0
 }
 
 fn run_status(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
@@ -1177,30 +1462,17 @@ pub fn main() -> u8 {
         }
         if (cmd == "mcp") { return run_mcp(opts) }
         if (cmd == "dash") {
-            if (opts.pos.len() > 1 && opts.pos[1] != "serve") {
-                std.sys.Stdio.eprintln("unknown dash subcommand: ${opts.pos[1]}")
-                return 2
+            let a0 = match std.sys.Env.arg0_bytes() {
+                .Some(b) => std.text.from_utf8_lossy(b.view_of()),
+                .None => "bernie",
             }
-            let err_msg = ""
-            let ok = true
-            provide { std.tasks.PoolTasks } {
-                let res = bernie.dash.serve_dashboard(opts.listen, opts.web_dir, opts.token, opts.root) catch {
-                    std.sys.IoError { .. } => {
-                        ok = false
-                        err_msg = "failed to bind or serve on ${opts.listen}"
-                        .Ok(())
-                    }
-                }
-                if res is .Err(m) {
-                    ok = false
-                    err_msg = m
-                }
+            opts.self_bin = a0
+            let env_snap = std.sys.Env.snapshot()
+            let code: u8 = 0
+            provide { std.tasks.PoolTasks, std.sys.Env.Fixed(move env_snap) } {
+                code = run_dash_cmd(opts)
             }
-            if (!ok) {
-                std.sys.Stdio.eprintln("bernie dash: ${err_msg}")
-                return 1
-            }
-            return 0
+            return code
         }
         std.sys.Stdio.eprintln("unknown command: ${cmd}")
         print_help()

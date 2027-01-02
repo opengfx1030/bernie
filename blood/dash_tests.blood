@@ -98,7 +98,7 @@ test "dash route_api_get serves static and MemFs endpoints" {
 }
 
 test "dash handle_http_request enforces auth csrf loopback and serves static asset" {
-    provide { std.sys.Env.Empty, std.sys.MemFs(), std.sys.Net.Live, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+    provide { std.sys.Env.Empty, std.sys.MemFs(), std.sys.Net.Live, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
         std.sys.Fs.make_dir_all("/web")?
         std.sys.Fs.write("/web/index.html", std.bytes.of_str("<h1>bernie</h1>"))?
 
@@ -208,7 +208,7 @@ test "dash handle_http_request enforces auth csrf loopback and serves static ass
 }
 
 test "dash serves binary static asset and redacts plan secrets" {
-    provide { std.sys.Env.Empty, std.sys.MemFs(), std.sys.Net.Live, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+    provide { std.sys.Env.Empty, std.sys.MemFs(), std.sys.Net.Live, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
         std.sys.Fs.make_dir_all("/web")?
         let png: Vec<u8> = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0xFF]
         std.sys.Fs.write("/web/logo.png", png)?
@@ -250,7 +250,7 @@ test "dash serves binary static asset and redacts plan secrets" {
 }
 
 test "dash wave 2 routes handle runs power tuning bench attach and csrf" {
-    provide { std.sys.Env.Test, std.sys.MemFs(), std.sys.Net.Live, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+    provide { std.sys.Env.Test, std.sys.MemFs(), std.sys.Net.Live, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
         std.sys.Env.Test.set("BERNIE_CONFIG_DIR", "/cfg")
         std.sys.Env.Test.set("BERNIE_STATE_DIR", "/state")
         std.sys.Fs.make_dir_all("/web")?
@@ -367,7 +367,7 @@ test "dash wave 2 routes handle runs power tuning bench attach and csrf" {
 }
 
 test "dash wave 5 routes cover prefs fleet history onboarding glossary csv refresh and ssrf" {
-    provide { std.sys.Env.Test, std.sys.MemFs(), std.sys.Net.Live, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+    provide { std.sys.Env.Test, std.sys.MemFs(), std.sys.Net.Live, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
         std.sys.Env.Test.set("BERNIE_CONFIG_DIR", "/cfg")
         std.sys.Env.Test.set("BERNIE_STATE_DIR", "/state")
         std.sys.Env.Test.set("BERNIE_CACHE_DIR", "/cache")
@@ -483,7 +483,7 @@ test "dash wave 5 routes cover prefs fleet history onboarding glossary csv refre
 }
 
 test "dash wave 6 routes cover logdoc download limit bench jobs and markdown receipt" {
-    provide { std.sys.Env.Test, std.sys.MemFs(), std.sys.Net.Live, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+    provide { std.sys.Env.Test, std.sys.MemFs(), std.sys.Net.Live, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
         std.sys.Env.Test.set("BERNIE_CONFIG_DIR", "/cfg")
         std.sys.Env.Test.set("BERNIE_STATE_DIR", "/state")
         std.sys.Env.Test.set("BERNIE_CACHE_DIR", "/cache")
@@ -555,5 +555,67 @@ test "dash wave 6 routes cover logdoc download limit bench jobs and markdown rec
             true,
         )
         assert del_unconfirmed.starts_with("HTTP/1.1 400 Bad Request\r\n")
+    }
+}
+
+test "embedded web assets serve index, js, woff2 and block traversal" {
+    assert bernie.webassets.asset_count() >= 60
+    let .Some((ct_idx, raw_idx)) = bernie.webassets.get_asset("/") else {
+        assert false
+        return
+    }
+    assert ct_idx == "text/html; charset=utf-8"
+    let html = std.text.from_utf8_lossy(raw_idx.view_of())
+    assert html.contains("<!doctype html>") || html.contains("<!DOCTYPE html>") || html.contains("<html")
+
+    let .Some((ct_js, raw_js)) = bernie.webassets.get_asset("/js/boot.js") else {
+        assert false
+        return
+    }
+    assert ct_js == "application/javascript; charset=utf-8"
+    assert raw_js.len() > 0
+
+    let .Some((ct_font, raw_font)) = bernie.webassets.get_asset("/fonts/inter-latin.woff2") else {
+        assert false
+        return
+    }
+    assert ct_font == "font/woff2"
+    assert raw_font.len() > 1000
+
+    assert bernie.webassets.get_asset("/../etc/passwd").is_none()
+    assert bernie.webassets.get_asset("/js/../../secret").is_none()
+
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let resp: str = bernie.dash.handle_http_request(
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:7860\r\n\r\n",
+            "",
+            "",
+            "/nonexistent",
+            true,
+        )
+        assert resp.starts_with("HTTP/1.1 200 OK\r\n")
+        assert resp.contains("Content-Type: text/html; charset=utf-8")
+        assert resp.contains("X-Content-Type-Options: nosniff")
+    }
+}
+
+test "concurrent enqueue_bench_run_job persists running status and rejects invalid targets" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let bad = bernie.dash.enqueue_bench_run_job("{\"url\":\"http://169.254.169.254/latest\"}")
+        assert bad is .Err((400, _))
+        let good = bernie.dash.enqueue_bench_run_job("{\"url\":\"http://127.0.0.1:9\",\"model\":\"demo\",\"concurrency\":[1],\"num_prompts\":1}")
+        let .Ok((job_id, job)) = good else {
+            assert false
+            return
+        }
+        assert !job_id.is_empty()
+        assert job.kind == "run"
+        let .Ok(doc) = bernie.benchjobs.load_job(job_id) else {
+            assert false
+            return
+        }
+        assert doc.status == bernie.benchjobs.STATUS_RUNNING
+        assert doc.phase == "queued"
+        let _ = bernie.benchjobs.cancel_job(job_id)
     }
 }

@@ -259,3 +259,34 @@ test "chat_once and smoke_test validate prompts urls and schemes" {
         assert bernie.runner.smoke_test("http://127.0.0.1:8000\n", "m").is_err()
     }
 }
+
+test "container_command uses plan shm_size and mounts local model read-only" {
+    let p = bernie.recipe.Plan {
+        recipe: "local-demo",
+        name: "local-demo",
+        mode: bernie.recipe.MODE_CONTAINER,
+        engine: "vllm",
+        model: "/data/models/qwen",
+        image: "ghcr.io/opengfx1030/vllm:v1",
+        shm_size: "32g",
+        port: 8000,
+        env: Map.new(),
+        args: ["/data/models/qwen"],
+        command: [],
+        warnings: [],
+    }
+    let .Ok(argv) = bernie.runner.container_command(p, "docker") else {
+        assert false
+        return
+    }
+    let joined = std.text.join(argv, " ")
+    assert joined.contains("--shm-size 32g")
+    assert joined.contains("-v /data/models/qwen:/data/models/qwen:ro")
+
+    let .Ok(yaml) = bernie.runner.render_compose(p) else {
+        assert false
+        return
+    }
+    assert yaml.contains("shm_size: \"32g\"")
+    assert yaml.contains("/data/models/qwen:/data/models/qwen:ro")
+}

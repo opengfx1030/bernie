@@ -50,6 +50,26 @@ priv fn sorted_env_entries(env: Map<str, str>) -> Vec<str> {
     out
 }
 
+/// Resolves the host vLLM virtualenv directory in priority order:
+/// explicit `--venv` -> `$BERNIE_VENV` -> `config.yaml` `venv` -> `$VIRTUAL_ENV`.
+pub fn resolve_venv(explicit: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let e = explicit.trim()
+    if !e.is_empty() {
+        return e.clone()
+    }
+    if std.sys.Env.var("BERNIE_VENV") is .Some(v) && !v.trim().is_empty() {
+        return v.trim().clone()
+    }
+    let cfg = bernie.support.config.load()
+    if !cfg.venv.trim().is_empty() {
+        return cfg.venv.trim().clone()
+    }
+    if std.sys.Env.var("VIRTUAL_ENV") is .Some(v) && !v.trim().is_empty() {
+        return v.trim().clone()
+    }
+    ""
+}
+
 /// Builds `(argv, env_entries)` for launching a host-mode plan.
 /// Uses `plan.command` directly when present (e.g. `hix2 serve` or `radiance`),
 /// otherwise defaults to vLLM (`<venv>/bin/python3 -m vllm.entrypoints.cli.main serve`
@@ -129,8 +149,13 @@ pub fn container_command(plan: bernie.recipe.Plan, engine: str) -> Result<Vec<st
         argv.push("-p")
         argv.push("127.0.0.1:${plan.port}:${plan.port}")
     }
+    let shm = if !plan.shm_size.trim().is_empty() {
+        plan.shm_size.trim().clone()
+    } else {
+        bernie.recipe.DEFAULT_SHM_SIZE.clone()
+    }
     argv.push("--shm-size")
-    argv.push(bernie.recipe.DEFAULT_SHM_SIZE.clone())
+    argv.push(shm)
     argv.push("--device")
     argv.push("/dev/kfd")
     argv.push("--device")
@@ -139,6 +164,10 @@ pub fn container_command(plan: bernie.recipe.Plan, engine: str) -> Result<Vec<st
     argv.push("seccomp=unconfined")
     argv.push("--security-opt")
     argv.push("label=disable")
+    if plan.model.starts_with("/") && !plan.model.contains(":") {
+        argv.push("-v")
+        argv.push("${plan.model}:${plan.model}:ro")
+    }
     let env_entries = sorted_env_entries(plan.env)
     for i in 0..env_entries.len() {
         argv.push("-e")
@@ -276,14 +305,23 @@ pub fn render_compose(plan: bernie.recipe.Plan) -> Result<str, str> {
         out.push("    ports:\n")
         out.push("      - ${compose_yaml_quote("127.0.0.1:${plan.port}:${plan.port}")}\n")
     }
+    let shm = if !plan.shm_size.trim().is_empty() {
+        plan.shm_size.trim().clone()
+    } else {
+        bernie.recipe.DEFAULT_SHM_SIZE.clone()
+    }
     out.push("    ipc: host\n")
-    out.push("    shm_size: ${compose_yaml_quote(bernie.recipe.DEFAULT_SHM_SIZE)}\n")
+    out.push("    shm_size: ${compose_yaml_quote(shm)}\n")
     out.push("    devices:\n")
     out.push("      - /dev/kfd\n")
     out.push("      - /dev/dri\n")
     out.push("    security_opt:\n")
     out.push("      - seccomp=unconfined\n")
     out.push("      - label=disable\n")
+    if plan.model.starts_with("/") && !plan.model.contains(":") {
+        out.push("    volumes:\n")
+        out.push("      - ${compose_yaml_quote("${plan.model}:${plan.model}:ro")}\n")
+    }
     if env_keys.len() > 0 {
         out.push("    environment:\n")
         for i in 0..env_keys.len() {
@@ -545,7 +583,7 @@ pub fn attach_server(url: str, name: str, model: str) -> Result<Record, str> nee
     .Ok(rec)
 }
 
-priv fn exit_ok(status: std.sys.Exit) -> bool {
+pub fn exit_ok(status: std.sys.Exit) -> bool {
     match status {
         .Code { code } => code == 0,
         .Signal { .. } => false,
@@ -553,7 +591,7 @@ priv fn exit_ok(status: std.sys.Exit) -> bool {
     }
 }
 
-priv fn sh_quote(s: str) -> Result<str, str> {
+pub fn sh_quote(s: str) -> Result<str, str> {
     for i in 0..s.len() {
         if s.byte(i) == 0 {
             return .Err("shell argument contains NUL byte")
@@ -563,7 +601,7 @@ priv fn sh_quote(s: str) -> Result<str, str> {
     .Ok("'$escaped'")
 }
 
-priv fn run_command_vec(argv: [str], timeout_ns: u64) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+pub fn run_command_vec(argv: [str], timeout_ns: u64) -> Result<std.sys.Output, str> needs { std.sys.Process } {
     if argv.len() == 0 {
         return .Err("command argv is empty")
     }
@@ -603,6 +641,20 @@ pub fn start_run(
             .Ok(a) => a,
             .Err(e) => return .Err(e),
         }
+        let (hf_home, _hf_src) = bernie.models.resolve_hf_home()
+        if hf_home.starts_with("/") && !hf_home.contains(":") && (std.sys.Fs.exists(hf_home) catch { _ => false }) {
+            let injected: Vec<str> = []
+            let inserted = false
+            for i in 0..argv.len() {
+                injected.push(argv[i].clone())
+                if !inserted && argv[i] == "label=disable" {
+                    injected.push("-v")
+                    injected.push("${hf_home}:/root/.cache/huggingface")
+                    inserted = true
+                }
+            }
+            argv = injected
+        }
         let out = match run_command_vec(argv.view_of(), 60_000_000_000) {
             .Ok(o) => o,
             .Err(e) => return .Err(e),
@@ -634,7 +686,8 @@ pub fn start_run(
         return .Ok(rec)
     }
 
-    let (argv, env_entries) = match host_command(plan, opts.venv) {
+    let eff_venv = resolve_venv(opts.venv)
+    let (argv, env_entries) = match host_command(plan, eff_venv) {
         .Ok(res) => res,
         .Err(e) => return .Err(e),
     }
