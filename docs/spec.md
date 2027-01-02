@@ -1156,6 +1156,10 @@ variant and receipt blocks:
 | `variants` | Named configuration overrides selectable with `--variant <name>`. |
 | `receipts` | Benchmark and stability receipts (`stage`, `max_seq_len`, throughput, power cap and `kfd_evicted_ms_delta`). |
 
+Schema v2 also accepts `model.download_gb` (GB, `10^9` bytes) and copies it
+into `requires.download_gb` during normalization when `requires.download_gb`
+is unset.
+
 Qualification tiers follow the `hix2` standard:
 
 | Status | Qualification rule |

@@ -43,6 +43,7 @@ model:
   source: org/qwen
   format: awq
   max_seq_len: 204800
+  download_gb: 28.5
 hardware:
   arch: [gfx1030]
   gpus: 2
@@ -94,8 +95,13 @@ variants:
 	if r.EnginePin == nil || r.EnginePin.Commit != "deadbeef" {
 		t.Errorf("EnginePin = %+v, want commit deadbeef", r.EnginePin)
 	}
-	if r.Requires.GPUs != 2 || r.Requires.VRAMGiB != 24 || r.Requires.Topology != "same_switch" || r.Requires.ROCmMin != "6.4" {
+	if r.Requires.GPUs != 2 || r.Requires.VRAMGiB != 24 || r.Requires.Topology != "same_switch" || r.Requires.ROCmMin != "6.4" || r.Requires.DownloadGB != 28.5 {
 		t.Errorf("Requires = %+v", r.Requires)
+	}
+	neg := *r
+	neg.Model.DownloadGB = -1
+	if errs := Validate(&neg); len(errs) == 0 {
+		t.Errorf("expected error for negative model.download_gb")
 	}
 	if r.Container == nil || r.Container.Digest != "sha256:1234567890abcdef" || r.Container.ShmSize != "32g" {
 		t.Errorf("Container = %+v", r.Container)
